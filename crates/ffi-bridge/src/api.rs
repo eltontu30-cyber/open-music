@@ -573,11 +573,14 @@ pub async fn hydrate_source_tokens(entries: Vec<TokenHydrationEntryDto>) -> Resu
 
 pub async fn export_source_tokens() -> Result<Vec<TokenHydrationEntryDto>, String> {
     let app = require_app()?;
-    Ok(app
-        .export_source_tokens()
-        .into_iter()
-        .map(TokenHydrationEntryDto::from)
-        .collect())
+    app.export_source_tokens()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(TokenHydrationEntryDto::from)
+                .collect()
+        })
+        .map_err(|e| e.to_string())
 }
 
 pub async fn scan_source(

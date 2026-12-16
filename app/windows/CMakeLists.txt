@@ -49,14 +49,6 @@ endfunction()
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
 
-# Application build; see runner/CMakeLists.txt.
-add_subdirectory("runner")
-
-
-# Generated plugin build rules, which manage building the plugins and adding
-# them to the application.
-include(flutter/generated_plugins.cmake)
-
 # === Rust FFI Bridge (`ffi_bridge.dll`) ===
 get_filename_component(OPEN_MUSIC_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 find_program(CARGO_EXECUTABLE cargo
@@ -80,12 +72,14 @@ add_custom_target(rust_ffi_bridge ALL
   COMMAND_EXPAND_LISTS
   VERBATIM
 )
-add_dependencies(${BINARY_NAME} rust_ffi_bridge)
-add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${FFI_BRIDGE_DLL}" "$<TARGET_FILE_DIR:${BINARY_NAME}>/ffi_bridge.dll"
-  COMMENT "Copying ffi_bridge.dll beside ${BINARY_NAME}"
-  VERBATIM
-)
+
+# Application build; see runner/CMakeLists.txt.
+add_subdirectory("runner")
+
+
+# Generated plugin build rules, which manage building the plugins and adding
+# them to the application.
+include(flutter/generated_plugins.cmake)
 
 
 # === Installation ===

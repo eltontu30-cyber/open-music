@@ -32,7 +32,6 @@ use stream_cache::{
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc};
-use url::Url;
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -50,6 +49,17 @@ pub enum AppError {
     NotFound(String),
     #[error("invalid config: {0}")]
     InvalidConfig(String),
+}
+
+#[cfg(feature = "youtube-source")]
+impl From<youtube::YouTubeBridgeError> for AppError {
+    fn from(err: youtube::YouTubeBridgeError) -> Self {
+        match err {
+            youtube::YouTubeBridgeError::Source(e) => Self::Source(e),
+            youtube::YouTubeBridgeError::Storage(e) => Self::Storage(e),
+            youtube::YouTubeBridgeError::InvalidConfig(msg) => Self::InvalidConfig(msg),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -112,37 +122,11 @@ struct LocalConfig {
     root_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CloudSourceConfig {
-    client_id: String,
-    root_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct S3SourceConfig {
-    endpoint: String,
-    region: String,
-    bucket: String,
-    prefix: Option<String>,
-    access_key_id: String,
-    path_style: bool,
-}
-
 #[derive(Debug, Clone)]
-struct PendingPkceSession {
-    kind: SourceKind,
+struct PendingCloudMeta {
     name: String,
-    client_id: String,
-    redirect_uri: String,
     root_path: Option<String>,
-    state: String,
-    code_verifier: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredCloudToken {
-    kind: SourceKind,
-    token_json: String,
+    oauth_config: source_cloud::OAuthConfig,
 }
 
 #[derive(Clone)]
@@ -158,8 +142,9 @@ struct OpenMusicAppInner {
     queue: Mutex<PlaybackQueue>,
     app_events_tx: broadcast::Sender<AppPlaybackEvent>,
     auto_advance_started: AtomicBool,
-    pending_pkce: Mutex<HashMap<String, PendingPkceSession>>,
-    token_store: Mutex<HashMap<SourceId, StoredCloudToken>>,
+    token_provider: Arc<cloud::InMemoryTokenProvider>,
+    cloud_auth: Arc<cloud::CloudAuthManager>,
+    pending_oauth_meta: Mutex<HashMap<String, PendingCloudMeta>>,
 }
 
 /// Resolve a Symphonia probe extension hint from `remote_key` (only if in
@@ -204,6 +189,8 @@ impl OpenMusicApp {
         let scanner = MetadataScanner::new(db.clone());
         let audio = Arc::new(AudioEngine::new());
         let (app_events_tx, _) = broadcast::channel(256);
+        let token_provider = Arc::new(cloud::InMemoryTokenProvider::new());
+        let cloud_auth = Arc::new(cloud::CloudAuthManager::new(token_provider.clone()));
 
         let app = Self {
             inner: Arc::new(OpenMusicAppInner {
@@ -214,8 +201,9 @@ impl OpenMusicApp {
                 queue: Mutex::new(PlaybackQueue::default()),
                 app_events_tx,
                 auto_advance_started: AtomicBool::new(false),
-                pending_pkce: Mutex::new(HashMap::new()),
-                token_store: Mutex::new(HashMap::new()),
+                token_provider,
+                cloud_auth,
+                pending_oauth_meta: Mutex::new(HashMap::new()),
             }),
         };
 
@@ -228,6 +216,17 @@ impl OpenMusicApp {
 
     pub fn db(&self) -> &Arc<LibraryDb> {
         &self.inner.db
+    }
+
+    pub fn token_provider(&self) -> &Arc<cloud::InMemoryTokenProvider> {
+        &self.inner.token_provider
+    }
+
+    pub fn build_fs_source(
+        &self,
+        record: &SourceRecord,
+    ) -> Result<Arc<dyn FileSystemSource>, AppError> {
+        self.inner.build_fs_source(record)
     }
 
     pub fn subscribe_playback(&self) -> broadcast::Receiver<PlaybackEvent> {
@@ -301,7 +300,7 @@ impl OpenMusicApp {
 
     pub fn delete_source(&self, source_id: &SourceId) -> Result<(), AppError> {
         self.inner.db.delete_source(source_id)?;
-        self.inner.token_store.lock().remove(source_id);
+        self.inner.token_provider.remove_tokens(source_id);
         Ok(())
     }
 
@@ -317,22 +316,28 @@ impl OpenMusicApp {
         redirect_uri: String,
         root_path: Option<String>,
     ) -> Result<PkceStartResult, AppError> {
-        if client_id.trim().is_empty() {
+        let trimmed_cid = client_id.trim();
+        if trimmed_cid.is_empty() {
             return Err(AppError::InvalidConfig(
                 "client_id must not be empty".to_string(),
             ));
         }
-        if redirect_uri.trim().is_empty() {
+        let trimmed_redirect = redirect_uri.trim();
+        if trimmed_redirect.is_empty() {
             return Err(AppError::InvalidConfig(
                 "redirect_uri must not be empty".to_string(),
             ));
         }
-        let auth_base = match kind {
-            SourceKind::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth",
-            SourceKind::OneDrive => {
-                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+        let oauth_config = match kind {
+            SourceKind::GoogleDrive => {
+                source_cloud::OAuthConfig::google_drive(trimmed_cid, trimmed_redirect)
             }
-            SourceKind::Dropbox => "https://www.dropbox.com/oauth2/authorize",
+            SourceKind::OneDrive => {
+                source_cloud::OAuthConfig::onedrive(trimmed_cid, trimmed_redirect)
+            }
+            SourceKind::Dropbox => {
+                source_cloud::OAuthConfig::dropbox(trimmed_cid, trimmed_redirect)
+            }
             other => {
                 return Err(AppError::InvalidConfig(format!(
                     "{other:?} does not support OAuth2 PKCE"
@@ -340,48 +345,35 @@ impl OpenMusicApp {
             }
         };
 
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let state = uuid::Uuid::new_v4().to_string();
-        let code_verifier = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let challenge_token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        self.start_cloud_oauth_with_config(kind, name, oauth_config, root_path)
+    }
 
-        let mut url = Url::parse(auth_base)
-            .map_err(|e| AppError::InvalidConfig(format!("invalid auth base URL: {e}")))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("client_id", client_id.trim());
-            pairs.append_pair("redirect_uri", redirect_uri.trim());
-            pairs.append_pair("response_type", "code");
-            pairs.append_pair("state", &state);
-            pairs.append_pair("code_challenge_method", "S256");
-            pairs.append_pair("code_challenge", &challenge_token[..43]);
-        }
+    pub fn start_cloud_oauth_with_config(
+        &self,
+        kind: SourceKind,
+        name: String,
+        oauth_config: source_cloud::OAuthConfig,
+        root_path: Option<String>,
+    ) -> Result<PkceStartResult, AppError> {
+        let source_id = SourceId::new();
+        let started =
+            self.inner
+                .cloud_auth
+                .start_cloud_pkce(source_id, kind, oauth_config.clone())?;
 
-        self.inner.pending_pkce.lock().insert(
-            session_id.clone(),
-            PendingPkceSession {
-                kind,
+        self.inner.pending_oauth_meta.lock().insert(
+            started.session_id.clone(),
+            PendingCloudMeta {
                 name,
-                client_id,
-                redirect_uri,
                 root_path,
-                state: state.clone(),
-                code_verifier,
+                oauth_config,
             },
         );
 
         Ok(PkceStartResult {
-            session_id,
-            authorize_url: url.to_string(),
-            state,
+            session_id: started.session_id,
+            authorize_url: started.authorize_url,
+            state: started.state,
         })
     }
 
@@ -391,52 +383,50 @@ impl OpenMusicApp {
         returned_state: String,
         code: String,
     ) -> Result<SourceRecord, AppError> {
-        let pending = self
+        let meta = self.inner.pending_oauth_meta.lock().remove(&session_id);
+        let (source_id, kind, _tokens) = self
             .inner
-            .pending_pkce
-            .lock()
-            .remove(&session_id)
-            .ok_or_else(|| AppError::NotFound(format!("pending PKCE session {session_id}")))?;
+            .cloud_auth
+            .finish_cloud_pkce(&session_id, &returned_state, &code)
+            .await?;
+        let meta = meta.ok_or_else(|| {
+            AppError::NotFound(format!("pending PKCE metadata for session {session_id}"))
+        })?;
 
-        if pending.state != returned_state {
-            return Err(SourceError::Auth("OAuth state mismatch".to_string()).into());
+        let config_json = match kind {
+            SourceKind::GoogleDrive => serde_json::to_string(&source_cloud::GoogleDriveConfig {
+                client_id: meta.oauth_config.client_id,
+                root_folder_id: meta.root_path,
+                api_base_url: None,
+            }),
+            SourceKind::OneDrive => serde_json::to_string(&source_cloud::OneDriveConfig {
+                client_id: meta.oauth_config.client_id,
+                root_path: meta.root_path,
+                api_base_url: None,
+            }),
+            SourceKind::Dropbox => serde_json::to_string(&source_cloud::DropboxConfig {
+                client_id: meta.oauth_config.client_id,
+                root_path: meta.root_path,
+                api_base_url: None,
+                content_base_url: None,
+            }),
+            other => {
+                return Err(AppError::InvalidConfig(format!(
+                    "{other:?} does not support OAuth2 PKCE"
+                )));
+            }
         }
-        if code.trim().is_empty() {
-            return Err(SourceError::Auth("empty authorization code".to_string()).into());
-        }
-
-        let id = SourceId::new();
-        let cfg = serde_json::to_string(&CloudSourceConfig {
-            client_id: pending.client_id.clone(),
-            root_path: pending.root_path.clone(),
-        })
         .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
 
         let record = SourceRecord {
-            id: id.clone(),
-            kind: pending.kind,
-            name: pending.name,
-            config_json: cfg,
+            id: source_id,
+            kind,
+            name: meta.name,
+            config_json,
             created_at: Utc::now(),
             last_synced_at: None,
         };
         self.inner.db.upsert_source(&record)?;
-
-        let token_payload = serde_json::json!({
-            "kind": pending.kind.as_str(),
-            "client_id": pending.client_id,
-            "redirect_uri": pending.redirect_uri,
-            "code": code,
-            "code_verifier_present": !pending.code_verifier.is_empty(),
-        });
-        self.inner.token_store.lock().insert(
-            id,
-            StoredCloudToken {
-                kind: pending.kind,
-                token_json: token_payload.to_string(),
-            },
-        );
-
         Ok(record)
     }
 
@@ -464,15 +454,23 @@ impl OpenMusicApp {
         }
 
         let id = SourceId::new();
-        let cfg = serde_json::to_string(&S3SourceConfig {
+        let s3_cfg = source_cloud::S3Config {
             endpoint,
             region,
             bucket,
             prefix,
             access_key_id,
             path_style,
-        })
-        .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        };
+        // Validate S3Config without performing network I/O.
+        let _ = source_cloud::S3Source::new(
+            id.clone(),
+            s3_cfg.clone(),
+            self.inner.token_provider.clone(),
+        )?;
+
+        let cfg =
+            serde_json::to_string(&s3_cfg).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
 
         let record = SourceRecord {
             id: id.clone(),
@@ -483,49 +481,38 @@ impl OpenMusicApp {
             last_synced_at: None,
         };
         self.inner.db.upsert_source(&record)?;
-        self.inner.token_store.lock().insert(
-            id,
-            StoredCloudToken {
-                kind: SourceKind::S3,
-                token_json: serde_json::json!({ "secret_access_key": secret_access_key })
-                    .to_string(),
-            },
-        );
+        self.inner
+            .token_provider
+            .set_s3_secret(id, secret_access_key);
 
         Ok(record)
     }
 
     pub fn hydrate_source_tokens(&self, entries: Vec<TokenHydrationEntry>) -> Result<(), AppError> {
-        let mut store = self.inner.token_store.lock();
         for entry in entries {
-            let sid = SourceId(entry.source_id);
-            let kind = self
-                .inner
-                .db
-                .get_source(&sid)?
-                .map(|r| r.kind)
-                .unwrap_or(SourceKind::GoogleDrive);
-            store.insert(
-                sid,
-                StoredCloudToken {
-                    kind,
-                    token_json: entry.token_json,
-                },
-            );
+            self.inner
+                .token_provider
+                .hydrate_source_tokens_json(SourceId(entry.source_id), &entry.token_json)?;
         }
         Ok(())
     }
 
-    pub fn export_source_tokens(&self) -> Vec<TokenHydrationEntry> {
-        self.inner
-            .token_store
-            .lock()
-            .iter()
-            .map(|(id, tok)| TokenHydrationEntry {
-                source_id: id.0.clone(),
-                token_json: tok.token_json.clone(),
-            })
-            .collect()
+    pub fn export_source_tokens(&self) -> Result<Vec<TokenHydrationEntry>, AppError> {
+        let sources = self.inner.db.list_sources()?;
+        let mut out = Vec::new();
+        for src in sources {
+            if let Some(token_json) = self
+                .inner
+                .token_provider
+                .export_source_tokens_json(&src.id)?
+            {
+                out.push(TokenHydrationEntry {
+                    source_id: src.id.0,
+                    token_json,
+                });
+            }
+        }
+        Ok(out)
     }
 
     // ========================================================================
@@ -550,40 +537,26 @@ impl OpenMusicApp {
         }
         #[cfg(feature = "youtube-source")]
         {
-            let playlist_id_str = parse_youtube_playlist_id(&url_or_id)?;
-            let source_id = SourceId::new();
-            let now = Utc::now();
-            let display_name = name
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("YouTube Playlist ({playlist_id_str})"));
-
-            let record = SourceRecord {
-                id: source_id.clone(),
-                kind: SourceKind::YouTube,
-                name: display_name.clone(),
-                config_json: serde_json::json!({
-                    "playlist_id": playlist_id_str,
-                    "url": url_or_id,
-                })
-                .to_string(),
-                created_at: now,
-                last_synced_at: Some(now),
-            };
-            self.inner.db.upsert_source(&record)?;
-
-            let playlist = Playlist {
-                id: PlaylistId::new(),
-                name: display_name,
-                description: Some("Imported YouTube playlist".to_string()),
-                source_id: Some(source_id),
-                external_id: Some(playlist_id_str),
-                artwork_hash: None,
-                created_at: now,
-                updated_at: now,
-            };
-            self.inner.db.upsert_playlist(&playlist)?;
-            Ok(playlist)
+            self.import_youtube_playlist_with_config(
+                source_youtube::YouTubeConfig::default(),
+                url_or_id,
+                name,
+            )
+            .await
         }
+    }
+
+    #[cfg(feature = "youtube-source")]
+    pub async fn import_youtube_playlist_with_config(
+        &self,
+        config: source_youtube::YouTubeConfig,
+        url_or_id: String,
+        name: Option<String>,
+    ) -> Result<Playlist, AppError> {
+        let yt_source = source_youtube::YouTubeSource::new(SourceId::new(), config)?;
+        let (_source_record, playlist, _tracks) =
+            youtube::import_youtube_playlist(&self.inner.db, &yt_source, name, &url_or_id).await?;
+        Ok(playlist)
     }
 
     // ========================================================================
@@ -835,9 +808,24 @@ impl OpenMusicAppInner {
                     .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
                 Ok(Arc::new(WebDavSource::new(record.id.clone(), cfg)?))
             }
-            other => Err(AppError::InvalidConfig(format!(
-                "source kind {other:?} adapter awaits coordinator cloud/youtube wiring"
-            ))),
+            SourceKind::GoogleDrive
+            | SourceKind::OneDrive
+            | SourceKind::Dropbox
+            | SourceKind::S3 => Ok(cloud::build_cloud_fs_source(
+                record,
+                self.token_provider.clone(),
+            )?),
+            #[cfg(feature = "youtube-source")]
+            SourceKind::YouTube => {
+                let cfg: source_youtube::YouTubeConfig =
+                    serde_json::from_str(&record.config_json).unwrap_or_default();
+                let yt = Arc::new(source_youtube::YouTubeSource::new(record.id.clone(), cfg)?);
+                Ok(Arc::new(youtube::YouTubeRangeSource::new(yt)))
+            }
+            #[cfg(not(feature = "youtube-source"))]
+            SourceKind::YouTube => Err(AppError::InvalidConfig(
+                "youtube-source feature is disabled".to_string(),
+            )),
         }
     }
 
@@ -1025,27 +1013,6 @@ fn pick_next_index(len: usize, current: usize, shuffle: bool, wrap: bool) -> usi
     } else {
         current
     }
-}
-
-#[cfg(feature = "youtube-source")]
-fn parse_youtube_playlist_id(url_or_id: &str) -> Result<String, AppError> {
-    let trimmed = url_or_id.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::InvalidConfig(
-            "YouTube playlist URL or ID must not be empty".to_string(),
-        ));
-    }
-    if let Ok(parsed) = Url::parse(trimmed) {
-        if let Some((_, list_id)) = parsed.query_pairs().find(|(k, _)| k == "list") {
-            if !list_id.trim().is_empty() {
-                return Ok(list_id.into_owned());
-            }
-        }
-        return Err(AppError::InvalidConfig(
-            "YouTube URL missing 'list=' playlist query parameter".to_string(),
-        ));
-    }
-    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]

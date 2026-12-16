@@ -1,7 +1,27 @@
-use core_model::{PlaylistId, SourceId, TrackId};
+use axum::extract::Form;
+#[cfg(feature = "youtube-source")]
+use axum::extract::{Query, Request};
+#[cfg(feature = "youtube-source")]
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+#[cfg(feature = "youtube-source")]
+use axum::response::Response;
+#[cfg(feature = "youtube-source")]
+use axum::routing::get;
+use axum::routing::post;
+use axum::{Json, Router};
+use core_model::{PlaylistId, SourceId, SourceKind, TokenProvider, TrackId};
 use ffi_bridge::{api, resolve_extension_hint, OpenMusicApp, RepeatMode};
+use serde_json::json;
+use source_cloud::OAuthConfig;
+use std::collections::HashMap;
+#[cfg(feature = "youtube-source")]
+use std::io::Read;
 use std::path::Path;
+#[cfg(feature = "youtube-source")]
+use std::sync::Arc;
 use tempfile::tempdir;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 fn write_demo_wav(path: &Path, freq_hz: f32) {
@@ -158,20 +178,87 @@ async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
     .await;
     assert!(mismatch.is_err());
 
-    // Valid completion succeeds (using a fresh session since failed attempt consumed it, or re-start)
-    let pkce2 = api::start_cloud_oauth(
-        api::SourceKindDto::Dropbox,
-        "My Dropbox".into(),
-        "dbx-client".into(),
-        "http://127.0.0.1:42069/callback".into(),
-        None,
-    )
-    .await
-    .unwrap();
-    let dbx_src = api::complete_cloud_oauth(pkce2.session_id, pkce2.state, "auth-code-ok".into())
+    // Valid completion via local Axum mock OAuth token endpoint + build_fs_source
+    let oauth_app = Router::new().route(
+        "/oauth/token",
+        post(|Form(form): Form<HashMap<String, String>>| async move {
+            assert_eq!(
+                form.get("grant_type").map(String::as_str),
+                Some("authorization_code")
+            );
+            assert!(
+                form.get("code_verifier")
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false),
+                "PKCE token exchange must send code_verifier"
+            );
+            assert!(!form.contains_key("client_secret"));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "access_token": "mock-dbx-access",
+                    "refresh_token": "mock-dbx-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                })),
+            )
+        }),
+    );
+    let oauth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let oauth_addr = oauth_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(oauth_listener, oauth_app).await.unwrap();
+    });
+
+    let pkce2 = app
+        .start_cloud_oauth_with_config(
+            SourceKind::Dropbox,
+            "My Dropbox".into(),
+            OAuthConfig {
+                client_id: "dbx-client".into(),
+                auth_endpoint: format!("http://{oauth_addr}/oauth/authorize"),
+                token_endpoint: format!("http://{oauth_addr}/oauth/token"),
+                redirect_uri: "http://127.0.0.1:42069/callback".into(),
+                scopes: vec!["files.metadata.read".into()],
+            },
+            None,
+        )
+        .unwrap();
+    let dbx_src = app
+        .complete_cloud_oauth(pkce2.session_id, pkce2.state, "auth-code-ok".into())
         .await
         .unwrap();
-    assert_eq!(dbx_src.kind, api::SourceKindDto::Dropbox);
+    assert_eq!(dbx_src.kind, SourceKind::Dropbox);
+    assert_eq!(
+        app.token_provider()
+            .get_access_token(&dbx_src.id)
+            .await
+            .unwrap(),
+        "mock-dbx-access"
+    );
+    let dbx_fs = app.build_fs_source(&dbx_src).unwrap();
+    assert_eq!(dbx_fs.kind(), SourceKind::Dropbox);
+
+    // Export -> reopen -> hydrate -> build_fs_source for Dropbox
+    let app_exported = app.export_source_tokens().unwrap();
+    assert_eq!(app_exported.len(), 1);
+    assert_eq!(app_exported[0].source_id, dbx_src.id.0);
+    let app_reopened = OpenMusicApp::open(data_dir.path()).unwrap();
+    assert!(app_reopened.export_source_tokens().unwrap().is_empty());
+    app_reopened.hydrate_source_tokens(app_exported).unwrap();
+    assert_eq!(app_reopened.export_source_tokens().unwrap().len(), 1);
+    assert_eq!(
+        app_reopened
+            .token_provider()
+            .get_access_token(&dbx_src.id)
+            .await
+            .unwrap(),
+        "mock-dbx-access"
+    );
+    assert_eq!(
+        app_reopened.build_fs_source(&dbx_src).unwrap().kind(),
+        SourceKind::Dropbox
+    );
 
     let s3_src = api::add_s3_source(
         "My S3".into(),
@@ -198,7 +285,8 @@ async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
         .contains("super-secret-key-never-in-sqlite"));
 
     let exported = api::export_source_tokens().await.unwrap();
-    assert_eq!(exported.len(), 2);
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].source_id, s3_src.id);
 
     // Re-init app and hydrate tokens
     api::init_app(data_dir.path().to_string_lossy().into_owned())
@@ -206,21 +294,171 @@ async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
         .unwrap();
     assert!(api::export_source_tokens().await.unwrap().is_empty());
     api::hydrate_source_tokens(exported.clone()).await.unwrap();
-    assert_eq!(api::export_source_tokens().await.unwrap().len(), 2);
+    assert_eq!(api::export_source_tokens().await.unwrap().len(), 1);
+    api::delete_source(s3_src.id).await.unwrap();
+    assert!(api::export_source_tokens().await.unwrap().is_empty());
 
     // 5. YouTube feature flag behavior
     #[cfg(feature = "youtube-source")]
-    {
+    let yt_source_id_for_cleanup: Option<SourceId> = {
         assert!(api::is_youtube_enabled());
-        let yt_pl = api::import_youtube_playlist(
-            "https://www.youtube.com/playlist?list=PL1234567890".into(),
-            Some("YT Mix".into()),
-        )
-        .await
-        .unwrap();
+
+        let yt_payload = Arc::new(
+            (0..(128 * 1024usize))
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        let yt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let yt_addr = yt_listener.local_addr().unwrap();
+        let yt_base = format!("http://{yt_addr}");
+        let yt_base_watch = yt_base.clone();
+        let yt_payload_watch = yt_payload.clone();
+        let yt_payload_cdn = yt_payload.clone();
+
+        let yt_router = Router::new()
+            .route(
+                "/playlist",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    assert_eq!(params.get("list").map(String::as_str), Some("PL1234567890"));
+                    let data = json!({
+                        "metadata": {
+                            "playlistMetadataRenderer": {
+                                "title": "YT Server Mix",
+                                "description": "Offline mock YT playlist"
+                            }
+                        },
+                        "contents": {
+                            "twoColumnBrowseResultsRenderer": {
+                                "tabs": [{
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [{
+                                                    "itemSectionRenderer": {
+                                                        "contents": [{
+                                                            "playlistVideoListRenderer": {
+                                                                "contents": [{
+                                                                    "playlistVideoRenderer": {
+                                                                        "videoId": "yt_vid_01",
+                                                                        "title": { "simpleText": "Mock YT Track" },
+                                                                        "shortBylineText": { "runs": [{ "text": "Mock Artist" }] },
+                                                                        "lengthSeconds": "60"
+                                                                    }
+                                                                }]
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }
+                    });
+                    format!("<html><script>var ytInitialData = {data};</script></html>")
+                }),
+            )
+            .route(
+                "/watch",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let base = yt_base_watch.clone();
+                    let len_str = yt_payload_watch.len().to_string();
+                    async move {
+                        let vid = params.get("v").cloned().unwrap_or_default();
+                        let expire_ts = chrono::Utc::now().timestamp() + 3600;
+                        let player = json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "streamingData": {
+                                "adaptiveFormats": [{
+                                    "itag": 140,
+                                    "url": format!("{base}/cdn/{vid}?expire={expire_ts}"),
+                                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                    "bitrate": 128000,
+                                    "contentLength": len_str
+                                }]
+                            }
+                        });
+                        format!("<html><script>var ytInitialPlayerResponse = {player};</script></html>")
+                    }
+                }),
+            )
+            .route(
+                "/cdn/:vid",
+                get(move |req: Request| {
+                    let data = yt_payload_cdn.clone();
+                    async move {
+                        let headers: &HeaderMap = req.headers();
+                        if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) {
+                            let spec = range.trim_start_matches("bytes=");
+                            let mut parts = spec.split('-');
+                            let start: usize = parts.next().unwrap().parse().unwrap();
+                            let end: usize = parts
+                                .next()
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap()
+                                .min(data.len() - 1);
+                            let slice = data[start..=end].to_vec();
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header("Content-Range", format!("bytes {start}-{end}/{}", data.len()))
+                                .header("Content-Length", slice.len().to_string())
+                                .body(axum::body::Body::from(slice))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Length", data.len().to_string())
+                            .body(axum::body::Body::from(data.as_ref().clone()))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            axum::serve(yt_listener, yt_router).await.unwrap();
+        });
+
+        let yt_pl = app
+            .import_youtube_playlist_with_config(
+                source_youtube::YouTubeConfig {
+                    base_url: Some(yt_base),
+                    user_agent: None,
+                },
+                "https://www.youtube.com/playlist?list=PL1234567890".into(),
+                Some("YT Mix".into()),
+            )
+            .await
+            .unwrap();
         assert_eq!(yt_pl.name, "YT Mix");
         assert_eq!(yt_pl.external_id.as_deref(), Some("PL1234567890"));
-    }
+
+        let yt_tracks = app.list_playlist_tracks(&yt_pl.id).unwrap();
+        assert_eq!(yt_tracks.len(), 1);
+        assert_eq!(yt_tracks[0].remote_key, "yt_vid_01");
+
+        let yt_src_id = yt_pl.source_id.clone().unwrap();
+        let yt_src_rec = app.db().get_source(&yt_src_id).unwrap().unwrap();
+        let yt_fs = app.build_fs_source(&yt_src_rec).unwrap();
+        assert_eq!(yt_fs.kind(), SourceKind::YouTube);
+
+        let yt_scan = app.scan_source(&yt_src_id, None).await.unwrap();
+        assert!(yt_scan.is_done);
+
+        let (mut reader, loaded_track) = app.open_track_reader(&yt_tracks[0].id).await.unwrap();
+        assert_eq!(loaded_track.id, yt_tracks[0].id);
+        let read_back = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).unwrap();
+            out
+        })
+        .await
+        .unwrap();
+        assert_eq!(read_back, *yt_payload);
+
+        Some(yt_src_id)
+    };
     #[cfg(not(feature = "youtube-source"))]
     {
         assert!(!api::is_youtube_enabled());
@@ -234,6 +472,10 @@ async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
 
     // 6. Delete source cascades tracks
     api::delete_source(local_src.id).await.unwrap();
+    #[cfg(feature = "youtube-source")]
+    if let Some(yt_sid) = yt_source_id_for_cleanup {
+        api::delete_source(yt_sid.0).await.unwrap();
+    }
     assert!(api::list_tracks(50, 0).await.unwrap().is_empty());
 }
 

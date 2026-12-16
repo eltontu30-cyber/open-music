@@ -38,3 +38,11 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+# Ensure ffi_bridge.dll is built and copied beside ${BINARY_NAME}.
+add_dependencies(${BINARY_NAME} rust_ffi_bridge)
+add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${FFI_BRIDGE_DLL}" "$<TARGET_FILE_DIR:${BINARY_NAME}>/ffi_bridge.dll"
+  COMMENT "Copying ffi_bridge.dll beside ${BINARY_NAME}"
+  VERBATIM
+)
