@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -24,6 +27,8 @@ class NowPlayingPage extends ConsumerWidget {
         final maxMs = (snap.durationMs > 0 ? snap.durationMs : 1).toDouble();
         final curMs = snap.positionMs.clamp(0, maxMs.toInt()).toDouble();
         final artPath = engine.artworkPathForHash(track?.artworkHash);
+        final isYouTube = engine.isYouTubeTrack(track);
+        final isIOS = !kIsWeb && Platform.isIOS;
 
         return Scaffold(
           appBar: AppBar(
@@ -64,12 +69,19 @@ class NowPlayingPage extends ConsumerWidget {
                           mainAxisAlignment: MainAxisAlignment.center,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            ArtworkBox(
-                              artworkPath: artPath,
-                              size: isWide ? 200 : 180,
-                              borderRadius: 20,
-                              icon: Icons.album_rounded,
-                            ),
+                            if (isYouTube && track != null)
+                              _YouTubeOfficialStage(
+                                videoId: track.remoteKey,
+                                isIOS: isIOS,
+                                onReopenWindow: engine.reopenYouTubePlayerWindow,
+                              )
+                            else
+                              ArtworkBox(
+                                artworkPath: artPath,
+                                size: isWide ? 200 : 180,
+                                borderRadius: 20,
+                                icon: Icons.album_rounded,
+                              ),
                             const SizedBox(height: 20),
                       Text(
                         track?.title ?? '未在播放',
@@ -92,10 +104,16 @@ class NowPlayingPage extends ConsumerWidget {
                           runSpacing: 6,
                           alignment: WrapAlignment.center,
                           children: [
-                            Chip(label: Text(track.audioQualityLabel)),
-                            if (track.channels != null)
+                            Chip(
+                              label: Text(
+                                isYouTube
+                                    ? 'YouTube 官方播放器'
+                                    : track.audioQualityLabel,
+                              ),
+                            ),
+                            if (!isYouTube && track.channels != null)
                               Chip(label: Text('${track.channels} ch')),
-                            if (track.bitrateKbps != null)
+                            if (!isYouTube && track.bitrateKbps != null)
                               Chip(label: Text('${track.bitrateKbps} kbps')),
                           ],
                         ),
@@ -228,5 +246,95 @@ class NowPlayingPage extends ConsumerWidget {
     final mins = totalSecs ~/ 60;
     final secs = totalSecs % 60;
     return '$mins:${secs.toString().padLeft(2, '0')}';
+  }
+}
+
+class _YouTubeOfficialStage extends StatelessWidget {
+  const _YouTubeOfficialStage({
+    required this.videoId,
+    required this.isIOS,
+    required this.onReopenWindow,
+  });
+
+  final String videoId;
+  final bool isIOS;
+  final Future<void> Function() onReopenWindow;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: SizedBox(
+            width: 340,
+            height: 192,
+            child: isIOS
+                ? const UiKitView(
+                    viewType: 'dev.openmusic.openMusic/youtube_player_view',
+                  )
+                : Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Container(
+                        color: const Color(0xFF161B22),
+                        child: const Center(
+                          child: Icon(
+                            Icons.play_circle_outline_rounded,
+                            size: 64,
+                            color: Colors.redAccent,
+                          ),
+                        ),
+                      ),
+                      if (videoId.isNotEmpty)
+                        Image.network(
+                          'https://i.ytimg.com/vi/$videoId/hqdefault.jpg',
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                        ),
+                      Positioned(
+                        left: 10,
+                        bottom: 10,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.ondemand_video_rounded,
+                                size: 14,
+                                color: Colors.redAccent,
+                              ),
+                              SizedBox(width: 6),
+                              Text(
+                                'YouTube 官方播放器驱动中',
+                                style: TextStyle(fontSize: 12),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+          ),
+        ),
+        if (!isIOS) ...[
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () => onReopenWindow(),
+            icon: const Icon(Icons.open_in_new_rounded, size: 16),
+            label: const Text('显示 / 重开 YouTube 官方播放器窗口'),
+          ),
+        ],
+      ],
+    );
   }
 }

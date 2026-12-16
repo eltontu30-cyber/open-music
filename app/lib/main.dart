@@ -257,7 +257,7 @@ class _NowPlayingBar extends StatelessWidget {
                         ),
                         if (track != null)
                           Text(
-                            '${track.artist ?? "Unknown"} · ${track.audioQualityLabel}',
+                            '${track.artist ?? "Unknown"} · ${engine.isYouTubeTrack(track) ? "YouTube 官方播放器" : track.audioQualityLabel}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodySmall,

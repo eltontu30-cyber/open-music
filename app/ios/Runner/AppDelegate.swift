@@ -3,6 +3,7 @@ import AuthenticationServices
 import Flutter
 import Security
 import UIKit
+import WebKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate,
@@ -26,6 +27,11 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+
+    engineBridge.applicationRegistrar.register(
+      OpenMusicYouTubeViewFactory(),
+      withId: "dev.openmusic.openMusic/youtube_player_view"
+    )
 
     let channel = FlutterMethodChannel(
       name: channelName,
@@ -106,6 +112,29 @@ import UIKit
 
     case "configureAudioSession":
       configurePlaybackAudioSession()
+      result(nil)
+
+    case "loadYouTubePlayer":
+      guard
+        let args = call.arguments as? [String: Any],
+        let urlString = args["url"] as? String,
+        let playerURL = URL(string: urlString)
+      else {
+        result(
+          FlutterError(
+            code: "INVALID_ARGS",
+            message: "loadYouTubePlayer requires a valid url",
+            details: nil
+          )
+        )
+        return
+      }
+      configurePlaybackAudioSession()
+      OpenMusicYouTubeWebViewManager.shared.load(url: playerURL)
+      result(nil)
+
+    case "unloadYouTubePlayer":
+      OpenMusicYouTubeWebViewManager.shared.unload()
       result(nil)
 
     default:
@@ -332,5 +361,129 @@ import UIKit
         userInfo: [NSLocalizedDescriptionKey: "Keychain write failed (OSStatus \(status))"]
       )
     }
+  }
+}
+
+// MARK: - Persistent Native WKWebView for Official YouTube IFrame Player
+
+private final class OpenMusicYouTubeWebViewManager {
+  static let shared = OpenMusicYouTubeWebViewManager()
+
+  private var webView: WKWebView?
+  private weak var mountedContainer: UIView?
+  private var parkedHostView: UIView?
+
+  private init() {}
+
+  private func ensureWebViewOnMain() -> WKWebView {
+    if let existing = webView {
+      return existing
+    }
+    let config = WKWebViewConfiguration()
+    config.allowsInlineMediaPlayback = true
+    config.mediaTypesRequiringUserActionForPlayback = []
+    config.allowsPictureInPictureMediaPlayback = true
+
+    let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 180), configuration: config)
+    view.isOpaque = false
+    view.backgroundColor = .black
+    view.scrollView.backgroundColor = .black
+    view.scrollView.isScrollEnabled = false
+    view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    webView = view
+    return view
+  }
+
+  func load(url: URL) {
+    DispatchQueue.main.async {
+      let wv = self.ensureWebViewOnMain()
+      if self.mountedContainer == nil {
+        self.parkInBackgroundWindow(wv)
+      }
+      wv.load(URLRequest(url: url))
+    }
+  }
+
+  func unload() {
+    DispatchQueue.main.async {
+      self.webView?.load(URLRequest(url: URL(string: "about:blank")!))
+    }
+  }
+
+  func attach(to container: UIView) {
+    DispatchQueue.main.async {
+      let wv = self.ensureWebViewOnMain()
+      self.mountedContainer = container
+      wv.removeFromSuperview()
+      wv.frame = container.bounds
+      wv.alpha = 1.0
+      wv.isUserInteractionEnabled = true
+      container.addSubview(wv)
+    }
+  }
+
+  func detach(from container: UIView) {
+    DispatchQueue.main.async {
+      guard self.mountedContainer === container, let wv = self.webView else { return }
+      self.mountedContainer = nil
+      self.parkInBackgroundWindow(wv)
+    }
+  }
+
+  private func parkInBackgroundWindow(_ wv: WKWebView) {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    guard let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first else {
+      return
+    }
+    let host: UIView
+    if let existing = parkedHostView, existing.superview === window {
+      host = existing
+    } else {
+      let newHost = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+      newHost.alpha = 0.01
+      newHost.isUserInteractionEnabled = false
+      window.insertSubview(newHost, at: 0)
+      parkedHostView = newHost
+      host = newHost
+    }
+    wv.removeFromSuperview()
+    wv.frame = host.bounds
+    wv.alpha = 1.0
+    wv.isUserInteractionEnabled = false
+    host.addSubview(wv)
+  }
+}
+
+private final class OpenMusicYouTubePlatformView: NSObject, FlutterPlatformView {
+  private let container: UIView
+
+  init(frame: CGRect) {
+    self.container = UIView(frame: frame.isEmpty ? CGRect(x: 0, y: 0, width: 320, height: 180) : frame)
+    self.container.backgroundColor = .black
+    super.init()
+    OpenMusicYouTubeWebViewManager.shared.attach(to: container)
+  }
+
+  deinit {
+    OpenMusicYouTubeWebViewManager.shared.detach(from: container)
+  }
+
+  func view() -> UIView {
+    return container
+  }
+}
+
+private final class OpenMusicYouTubeViewFactory: NSObject, FlutterPlatformViewFactory {
+  func create(
+    withFrame frame: CGRect,
+    viewIdentifier viewId: Int64,
+    arguments args: Any?
+  ) -> FlutterPlatformView {
+    return OpenMusicYouTubePlatformView(frame: frame)
+  }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    return FlutterStandardMessageCodec.sharedInstance()
   }
 }

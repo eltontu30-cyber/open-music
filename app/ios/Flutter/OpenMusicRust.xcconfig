@@ -8,4 +8,4 @@
 OPEN_MUSIC_RUST_LIB[sdk=iphoneos*] = $(SRCROOT)/Frameworks/iphoneos/libffi_bridge.a
 OPEN_MUSIC_RUST_LIB[sdk=iphonesimulator*] = $(SRCROOT)/Frameworks/iphonesimulator/libffi_bridge.a
 DEAD_CODE_STRIPPING = NO
-OTHER_LDFLAGS = $(inherited) -force_load "$(OPEN_MUSIC_RUST_LIB)" -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework AVFoundation -framework Security -framework AuthenticationServices -framework SystemConfiguration -liconv -lc++
+OTHER_LDFLAGS = $(inherited) -force_load "$(OPEN_MUSIC_RUST_LIB)" -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework AVFoundation -framework Security -framework AuthenticationServices -framework WebKit -framework SystemConfiguration -liconv -lc++

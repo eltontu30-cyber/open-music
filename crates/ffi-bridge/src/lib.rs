@@ -890,6 +890,16 @@ impl OpenMusicApp {
 }
 
 impl OpenMusicAppInner {
+    fn is_youtube_track(&self, track_id: &TrackId) -> bool {
+        let Ok(Some(track)) = self.db.get_track(track_id) else {
+            return false;
+        };
+        matches!(
+            self.db.get_source(&track.source_id),
+            Ok(Some(src)) if src.kind == SourceKind::YouTube
+        )
+    }
+
     fn ensure_auto_advance_started(self: &Arc<Self>, handle: &Handle) {
         if self
             .auto_advance_started
@@ -913,14 +923,19 @@ impl OpenMusicAppInner {
 
                             if let Some(tid) = finished_id {
                                 if let Some(next_id) = inner.advance_on_track_finished(&tid) {
-                                    if let Err(err) =
-                                        inner.play_track_internal(&next_id, false).await
-                                    {
-                                        let _ = inner.app_events_tx.send(
-                                            AppPlaybackEvent::Playback(PlaybackEvent::Error(
-                                                format!("auto-advance failed: {err}"),
-                                            )),
-                                        );
+                                    // YouTube tracks are played via the official YouTube IFrame
+                                    // player on the Flutter side; skip Rust cpal auto-advance so
+                                    // mixed Lossless -> YouTube queues hand off cleanly.
+                                    if !inner.is_youtube_track(&next_id) {
+                                        if let Err(err) =
+                                            inner.play_track_internal(&next_id, false).await
+                                        {
+                                            let _ = inner.app_events_tx.send(
+                                                AppPlaybackEvent::Playback(PlaybackEvent::Error(
+                                                    format!("auto-advance failed: {err}"),
+                                                )),
+                                            );
+                                        }
                                     }
                                 }
                             }
