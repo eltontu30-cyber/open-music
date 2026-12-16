@@ -1,0 +1,760 @@
+use crate::frb_generated::StreamSink;
+use crate::{
+    AppPlaybackEvent, OpenMusicApp, PkceStartResult, QueueSnapshot, RepeatMode, TokenHydrationEntry,
+};
+use core_model::{
+    AudioCommand, PlaybackEvent, PlaybackState, Playlist, PlaylistId, ScanProgress, SourceId,
+    SourceKind, SourceRecord, Track, TrackId, TrackPlaybackMeta,
+};
+use parking_lot::RwLock;
+use source_webdav::WebDavConfig;
+use std::sync::OnceLock;
+use tokio::sync::mpsc;
+
+static APP: OnceLock<RwLock<Option<OpenMusicApp>>> = OnceLock::new();
+
+fn app_slot() -> &'static RwLock<Option<OpenMusicApp>> {
+    APP.get_or_init(|| RwLock::new(None))
+}
+
+fn require_app() -> Result<OpenMusicApp, String> {
+    app_slot()
+        .read()
+        .clone()
+        .ok_or_else(|| "OpenMusicApp is not initialized; call init_app first".to_string())
+}
+
+#[flutter_rust_bridge::frb(init)]
+pub fn init_utils() {
+    flutter_rust_bridge::setup_default_user_utils();
+}
+
+// ============================================================================
+// FRB v2 DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKindDto {
+    Local,
+    WebDav,
+    GoogleDrive,
+    OneDrive,
+    Dropbox,
+    S3,
+    YouTube,
+}
+
+impl From<SourceKind> for SourceKindDto {
+    fn from(k: SourceKind) -> Self {
+        match k {
+            SourceKind::Local => Self::Local,
+            SourceKind::WebDav => Self::WebDav,
+            SourceKind::GoogleDrive => Self::GoogleDrive,
+            SourceKind::OneDrive => Self::OneDrive,
+            SourceKind::Dropbox => Self::Dropbox,
+            SourceKind::S3 => Self::S3,
+            SourceKind::YouTube => Self::YouTube,
+        }
+    }
+}
+
+impl From<SourceKindDto> for SourceKind {
+    fn from(k: SourceKindDto) -> Self {
+        match k {
+            SourceKindDto::Local => Self::Local,
+            SourceKindDto::WebDav => Self::WebDav,
+            SourceKindDto::GoogleDrive => Self::GoogleDrive,
+            SourceKindDto::OneDrive => Self::OneDrive,
+            SourceKindDto::Dropbox => Self::Dropbox,
+            SourceKindDto::S3 => Self::S3,
+            SourceKindDto::YouTube => Self::YouTube,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceDto {
+    pub id: String,
+    pub kind: SourceKindDto,
+    pub name: String,
+    pub endpoint: String,
+    pub track_count: u64,
+    pub created_at_ms: i64,
+    pub last_synced_at_ms: Option<i64>,
+}
+
+fn extract_endpoint(record: &SourceRecord) -> String {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&record.config_json).unwrap_or(serde_json::Value::Null);
+    match record.kind {
+        SourceKind::Local => parsed
+            .get("root_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/")
+            .to_string(),
+        SourceKind::WebDav => parsed
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        SourceKind::GoogleDrive => parsed
+            .get("root_path")
+            .or_else(|| parsed.get("root_folder_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Google Drive")
+            .to_string(),
+        SourceKind::OneDrive => parsed
+            .get("root_path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("OneDrive")
+            .to_string(),
+        SourceKind::Dropbox => parsed
+            .get("root_path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Dropbox")
+            .to_string(),
+        SourceKind::S3 => {
+            let endpoint = parsed
+                .get("endpoint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let bucket = parsed.get("bucket").and_then(|v| v.as_str()).unwrap_or("");
+            if bucket.is_empty() {
+                endpoint.to_string()
+            } else {
+                format!("{}/{}", endpoint.trim_end_matches('/'), bucket)
+            }
+        }
+        SourceKind::YouTube => parsed
+            .get("url")
+            .or_else(|| parsed.get("playlist_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("YouTube")
+            .to_string(),
+    }
+}
+
+fn source_to_dto(app: &OpenMusicApp, record: SourceRecord) -> SourceDto {
+    let track_count = app.count_tracks_by_source(&record.id).unwrap_or(0);
+    let endpoint = extract_endpoint(&record);
+    SourceDto {
+        id: record.id.0,
+        kind: record.kind.into(),
+        name: record.name,
+        endpoint,
+        track_count,
+        created_at_ms: record.created_at.timestamp_millis(),
+        last_synced_at_ms: record.last_synced_at.map(|d| d.timestamp_millis()),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackDto {
+    pub id: String,
+    pub source_id: String,
+    pub remote_key: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub year: Option<i32>,
+    pub genre: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub codec: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+    pub bitrate_kbps: Option<u32>,
+    pub artwork_hash: Option<String>,
+}
+
+impl From<Track> for TrackDto {
+    fn from(t: Track) -> Self {
+        Self {
+            id: t.id.0,
+            source_id: t.source_id.0,
+            remote_key: t.remote_key,
+            title: t.title,
+            artist: t.artist,
+            album: t.album,
+            album_artist: t.album_artist,
+            track_number: t.track_number,
+            disc_number: t.disc_number,
+            year: t.year,
+            genre: t.genre,
+            duration_ms: t.duration_ms,
+            codec: t.codec,
+            sample_rate: t.sample_rate,
+            bit_depth: t.bit_depth,
+            channels: t.channels,
+            bitrate_kbps: t.bitrate_kbps,
+            artwork_hash: t.artwork_hash,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaylistDto {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub source_id: Option<String>,
+    pub external_id: Option<String>,
+    pub artwork_hash: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl From<Playlist> for PlaylistDto {
+    fn from(p: Playlist) -> Self {
+        Self {
+            id: p.id.0,
+            name: p.name,
+            description: p.description,
+            source_id: p.source_id.map(|s| s.0),
+            external_id: p.external_id,
+            artwork_hash: p.artwork_hash,
+            created_at_ms: p.created_at.timestamp_millis(),
+            updated_at_ms: p.updated_at.timestamp_millis(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanProgressDto {
+    pub source_id: String,
+    pub scanned_files: u64,
+    pub updated_tracks: u64,
+    pub skipped_files: u64,
+    pub failed_files: u64,
+    pub current_path: Option<String>,
+    pub is_done: bool,
+}
+
+impl From<ScanProgress> for ScanProgressDto {
+    fn from(p: ScanProgress) -> Self {
+        Self {
+            source_id: p.source_id.0,
+            scanned_files: p.scanned_files,
+            updated_tracks: p.updated_tracks,
+            skipped_files: p.skipped_files,
+            failed_files: p.failed_files,
+            current_path: p.current_path,
+            is_done: p.is_done,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackStateDto {
+    Idle,
+    Buffering,
+    Playing,
+    Paused,
+    Stopped,
+    Error,
+}
+
+impl From<PlaybackState> for PlaybackStateDto {
+    fn from(s: PlaybackState) -> Self {
+        match s {
+            PlaybackState::Idle => Self::Idle,
+            PlaybackState::Buffering => Self::Buffering,
+            PlaybackState::Playing => Self::Playing,
+            PlaybackState::Paused => Self::Paused,
+            PlaybackState::Stopped => Self::Stopped,
+            PlaybackState::Error => Self::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackPlaybackMetaDto {
+    pub track_id: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub extension_hint: Option<String>,
+}
+
+impl From<TrackPlaybackMeta> for TrackPlaybackMetaDto {
+    fn from(m: TrackPlaybackMeta) -> Self {
+        Self {
+            track_id: m.track_id.0,
+            title: m.title,
+            artist: m.artist,
+            album: m.album,
+            duration_ms: m.duration_ms,
+            extension_hint: m.extension_hint,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatModeDto {
+    Off,
+    All,
+    One,
+}
+
+impl From<RepeatMode> for RepeatModeDto {
+    fn from(r: RepeatMode) -> Self {
+        match r {
+            RepeatMode::Off => Self::Off,
+            RepeatMode::All => Self::All,
+            RepeatMode::One => Self::One,
+        }
+    }
+}
+
+impl From<RepeatModeDto> for RepeatMode {
+    fn from(r: RepeatModeDto) -> Self {
+        match r {
+            RepeatModeDto::Off => Self::Off,
+            RepeatModeDto::All => Self::All,
+            RepeatModeDto::One => Self::One,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueSnapshotDto {
+    pub tracks: Vec<TrackDto>,
+    pub current_index: Option<u32>,
+    pub shuffle: bool,
+    pub repeat_mode: RepeatModeDto,
+}
+
+impl From<QueueSnapshot> for QueueSnapshotDto {
+    fn from(q: QueueSnapshot) -> Self {
+        Self {
+            tracks: q.tracks.into_iter().map(TrackDto::from).collect(),
+            current_index: q.current_index.map(|i| i as u32),
+            shuffle: q.shuffle,
+            repeat_mode: q.repeat_mode.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PlaybackEventDto {
+    StateChanged {
+        state: PlaybackStateDto,
+    },
+    PositionUpdated {
+        position_ms: u64,
+        duration_ms: Option<u64>,
+        buffered_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    TrackChanged {
+        meta: Option<TrackPlaybackMetaDto>,
+    },
+    TrackFinished {
+        track_id: String,
+    },
+    QueueUpdated {
+        queue: QueueSnapshotDto,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl From<AppPlaybackEvent> for PlaybackEventDto {
+    fn from(ev: AppPlaybackEvent) -> Self {
+        match ev {
+            AppPlaybackEvent::Playback(pe) => match pe {
+                PlaybackEvent::StateChanged(s) => Self::StateChanged { state: s.into() },
+                PlaybackEvent::PositionUpdated {
+                    position_ms,
+                    duration_ms,
+                    buffered_bytes,
+                    total_bytes,
+                } => Self::PositionUpdated {
+                    position_ms,
+                    duration_ms,
+                    buffered_bytes,
+                    total_bytes,
+                },
+                PlaybackEvent::TrackChanged(meta) => Self::TrackChanged {
+                    meta: meta.map(TrackPlaybackMetaDto::from),
+                },
+                PlaybackEvent::TrackFinished(id) => Self::TrackFinished { track_id: id.0 },
+                PlaybackEvent::Error(message) => Self::Error { message },
+            },
+            AppPlaybackEvent::QueueUpdated(q) => Self::QueueUpdated { queue: q.into() },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AudioCommandDto {
+    Pause,
+    Resume,
+    Stop,
+    SeekMs { position_ms: u64 },
+    SetVolume { volume: f32 },
+}
+
+impl From<AudioCommandDto> for AudioCommand {
+    fn from(c: AudioCommandDto) -> Self {
+        match c {
+            AudioCommandDto::Pause => Self::Pause,
+            AudioCommandDto::Resume => Self::Resume,
+            AudioCommandDto::Stop => Self::Stop,
+            AudioCommandDto::SeekMs { position_ms } => Self::SeekMs(position_ms),
+            AudioCommandDto::SetVolume { volume } => Self::SetVolume(volume),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PkceStartResultDto {
+    pub session_id: String,
+    pub authorize_url: String,
+    pub state: String,
+}
+
+impl From<PkceStartResult> for PkceStartResultDto {
+    fn from(r: PkceStartResult) -> Self {
+        Self {
+            session_id: r.session_id,
+            authorize_url: r.authorize_url,
+            state: r.state,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenHydrationEntryDto {
+    pub source_id: String,
+    pub token_json: String,
+}
+
+impl From<TokenHydrationEntryDto> for TokenHydrationEntry {
+    fn from(e: TokenHydrationEntryDto) -> Self {
+        Self {
+            source_id: e.source_id,
+            token_json: e.token_json,
+        }
+    }
+}
+
+impl From<TokenHydrationEntry> for TokenHydrationEntryDto {
+    fn from(e: TokenHydrationEntry) -> Self {
+        Self {
+            source_id: e.source_id,
+            token_json: e.token_json,
+        }
+    }
+}
+
+// ============================================================================
+// FRB v2 Exported Async / Sync API
+// ============================================================================
+
+pub async fn init_app(data_dir: String) -> Result<(), String> {
+    let app = OpenMusicApp::open(data_dir).map_err(|e| e.to_string())?;
+    *app_slot().write() = Some(app);
+    Ok(())
+}
+
+pub async fn list_sources() -> Result<Vec<SourceDto>, String> {
+    let app = require_app()?;
+    let records = app.list_sources().map_err(|e| e.to_string())?;
+    Ok(records
+        .into_iter()
+        .map(|r| source_to_dto(&app, r))
+        .collect())
+}
+
+pub async fn delete_source(source_id: String) -> Result<(), String> {
+    let app = require_app()?;
+    app.delete_source(&SourceId(source_id))
+        .map_err(|e| e.to_string())
+}
+
+pub async fn add_local_source(name: String, root_path: String) -> Result<SourceDto, String> {
+    let app = require_app()?;
+    let rec = app
+        .add_local_source(name, root_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(source_to_dto(&app, rec))
+}
+
+pub async fn add_webdav_source(
+    name: String,
+    base_url: String,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<SourceDto, String> {
+    let app = require_app()?;
+    let rec = app
+        .add_webdav_source(
+            name,
+            WebDavConfig {
+                base_url,
+                username,
+                password,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(source_to_dto(&app, rec))
+}
+
+pub async fn start_cloud_oauth(
+    kind: SourceKindDto,
+    name: String,
+    client_id: String,
+    redirect_uri: String,
+    root_path: Option<String>,
+) -> Result<PkceStartResultDto, String> {
+    let app = require_app()?;
+    app.start_cloud_oauth(kind.into(), name, client_id, redirect_uri, root_path)
+        .map(PkceStartResultDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn complete_cloud_oauth(
+    session_id: String,
+    returned_state: String,
+    code: String,
+) -> Result<SourceDto, String> {
+    let app = require_app()?;
+    let rec = app
+        .complete_cloud_oauth(session_id, returned_state, code)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(source_to_dto(&app, rec))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn add_s3_source(
+    name: String,
+    endpoint: String,
+    region: String,
+    bucket: String,
+    prefix: Option<String>,
+    access_key_id: String,
+    secret_access_key: String,
+    path_style: bool,
+) -> Result<SourceDto, String> {
+    let app = require_app()?;
+    let rec = app
+        .add_s3_source(
+            name,
+            endpoint,
+            region,
+            bucket,
+            prefix,
+            access_key_id,
+            secret_access_key,
+            path_style,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(source_to_dto(&app, rec))
+}
+
+pub async fn hydrate_source_tokens(entries: Vec<TokenHydrationEntryDto>) -> Result<(), String> {
+    let app = require_app()?;
+    let mapped = entries.into_iter().map(TokenHydrationEntry::from).collect();
+    app.hydrate_source_tokens(mapped).map_err(|e| e.to_string())
+}
+
+pub async fn export_source_tokens() -> Result<Vec<TokenHydrationEntryDto>, String> {
+    let app = require_app()?;
+    Ok(app
+        .export_source_tokens()
+        .into_iter()
+        .map(TokenHydrationEntryDto::from)
+        .collect())
+}
+
+pub async fn scan_source(
+    source_id: String,
+    sink: StreamSink<ScanProgressDto>,
+) -> Result<ScanProgressDto, String> {
+    let app = require_app()?;
+    let (tx, mut rx) = mpsc::channel::<ScanProgress>(32);
+    let forwarder = tokio::spawn(async move {
+        while let Some(progress) = rx.recv().await {
+            if sink.add(ScanProgressDto::from(progress)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let result = app
+        .scan_source(&SourceId(source_id), Some(tx))
+        .await
+        .map(ScanProgressDto::from)
+        .map_err(|e| e.to_string());
+
+    let _ = forwarder.await;
+    result
+}
+
+pub async fn list_tracks(limit: u32, offset: u32) -> Result<Vec<TrackDto>, String> {
+    let app = require_app()?;
+    app.list_tracks(limit, offset)
+        .map(|v| v.into_iter().map(TrackDto::from).collect())
+        .map_err(|e| e.to_string())
+}
+
+pub async fn search_tracks(query: String, limit: u32) -> Result<Vec<TrackDto>, String> {
+    let app = require_app()?;
+    app.search_tracks(&query, limit)
+        .map(|v| v.into_iter().map(TrackDto::from).collect())
+        .map_err(|e| e.to_string())
+}
+
+pub async fn list_playlists() -> Result<Vec<PlaylistDto>, String> {
+    let app = require_app()?;
+    app.list_playlists()
+        .map(|v| v.into_iter().map(PlaylistDto::from).collect())
+        .map_err(|e| e.to_string())
+}
+
+pub async fn create_playlist(
+    name: String,
+    description: Option<String>,
+) -> Result<PlaylistDto, String> {
+    let app = require_app()?;
+    app.create_playlist(name, description)
+        .map(PlaylistDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn delete_playlist(playlist_id: String) -> Result<(), String> {
+    let app = require_app()?;
+    app.delete_playlist(&PlaylistId(playlist_id))
+        .map_err(|e| e.to_string())
+}
+
+pub async fn list_playlist_tracks(playlist_id: String) -> Result<Vec<TrackDto>, String> {
+    let app = require_app()?;
+    app.list_playlist_tracks(&PlaylistId(playlist_id))
+        .map(|v| v.into_iter().map(TrackDto::from).collect())
+        .map_err(|e| e.to_string())
+}
+
+pub async fn add_track_to_playlist(playlist_id: String, track_id: String) -> Result<(), String> {
+    let app = require_app()?;
+    app.add_track_to_playlist(&PlaylistId(playlist_id), &TrackId(track_id))
+        .map_err(|e| e.to_string())
+}
+
+pub async fn remove_track_from_playlist(playlist_id: String, position: i64) -> Result<(), String> {
+    let app = require_app()?;
+    app.remove_track_from_playlist(&PlaylistId(playlist_id), position)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn artwork_file_path(artwork_hash: String) -> Result<Option<String>, String> {
+    let app = require_app()?;
+    Ok(app
+        .artwork_file_path(&artwork_hash)
+        .map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[flutter_rust_bridge::frb(sync)]
+pub fn is_youtube_enabled() -> bool {
+    cfg!(feature = "youtube-source")
+}
+
+pub async fn import_youtube_playlist(
+    url_or_id: String,
+    name: Option<String>,
+) -> Result<PlaylistDto, String> {
+    let app = require_app()?;
+    app.import_youtube_playlist(url_or_id, name)
+        .await
+        .map(PlaylistDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn subscribe_playback(sink: StreamSink<PlaybackEventDto>) -> Result<(), String> {
+    let app = require_app()?;
+    let mut rx = app.subscribe_app_playback();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if sink.add(PlaybackEventDto::from(ev)).is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("playback stream lagged by {n} events");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    Ok(())
+}
+
+pub async fn play_track(track_id: String) -> Result<(), String> {
+    let app = require_app()?;
+    app.play_track(&TrackId(track_id))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn send_audio_command(cmd: AudioCommandDto) -> Result<(), String> {
+    let app = require_app()?;
+    app.send_audio_command(cmd.into());
+    Ok(())
+}
+
+pub async fn set_queue(
+    track_ids: Vec<String>,
+    start_index: Option<u32>,
+) -> Result<QueueSnapshotDto, String> {
+    let app = require_app()?;
+    let ids: Vec<TrackId> = track_ids.into_iter().map(TrackId).collect();
+    app.set_queue(&ids, start_index.map(|i| i as usize))
+        .map(QueueSnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn next_track() -> Result<Option<TrackDto>, String> {
+    let app = require_app()?;
+    app.next_track()
+        .await
+        .map(|opt| opt.map(TrackDto::from))
+        .map_err(|e| e.to_string())
+}
+
+pub async fn previous_track() -> Result<Option<TrackDto>, String> {
+    let app = require_app()?;
+    app.previous_track()
+        .await
+        .map(|opt| opt.map(TrackDto::from))
+        .map_err(|e| e.to_string())
+}
+
+pub async fn set_playback_mode(
+    shuffle: bool,
+    repeat_mode: RepeatModeDto,
+) -> Result<QueueSnapshotDto, String> {
+    let app = require_app()?;
+    Ok(QueueSnapshotDto::from(
+        app.set_playback_mode(shuffle, repeat_mode.into()),
+    ))
+}
+
+pub async fn get_queue_snapshot() -> Result<QueueSnapshotDto, String> {
+    let app = require_app()?;
+    Ok(QueueSnapshotDto::from(app.get_queue_snapshot()))
+}
