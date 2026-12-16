@@ -7,13 +7,23 @@ description = "Public cloud FileSystemSource adapters (Google Drive, OneDrive, D
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 bytes.workspace = true
 chrono.workspace = true
 core-model.workspace = true
+hex = "0.4"
+hmac = "0.12"
+quick-xml.workspace = true
+rand = "0.10"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
