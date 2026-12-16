@@ -1,3 +1,1611 @@
 //! Optional isolated YouTube `CatalogSource` plugin.
 //!
-//! Scaffolded in Phase 2a behind the `youtube-source` feature flag; implemented by `worker-youtube` in Phase 2.
+//! Parses public YouTube playlists and resolves direct audio streams (preferring
+//! M4A/AAC over Opus/WebM for Symphonia compatibility), including expiration
+//! detection and transparent refresh helpers.
+
+use async_trait::async_trait;
+pub use bytes::Bytes;
+use chrono::{DateTime, Duration, Utc};
+use core_model::{
+    CatalogPlaylist, CatalogSource, CatalogTrack, ResolvedStream, SourceError, SourceId, SourceKind,
+};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_LANGUAGE, RANGE, USER_AGENT};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use url::Url;
+
+const DEFAULT_BASE_URL: &str = "https://www.youtube.com";
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_IOS_USER_AGENT: &str =
+    "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
+const MAX_CONTINUATION_PAGES: usize = 50;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YouTubeConfig {
+    pub base_url: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+impl Default for YouTubeConfig {
+    fn default() -> Self {
+        Self {
+            base_url: Some(DEFAULT_BASE_URL.to_string()),
+            user_agent: None,
+        }
+    }
+}
+
+pub struct YouTubeSource {
+    id: SourceId,
+    config: YouTubeConfig,
+    base_url: Url,
+    user_agent: String,
+    client: Client,
+}
+
+impl YouTubeSource {
+    pub fn new(id: SourceId, config: YouTubeConfig) -> Result<Self, SourceError> {
+        let raw_base = config
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_BASE_URL);
+        let normalized = raw_base.trim_end_matches('/');
+        let base_url = Url::parse(normalized)
+            .map_err(|e| SourceError::InvalidConfig(format!("invalid YouTube base_url: {e}")))?;
+        if base_url.scheme() != "http" && base_url.scheme() != "https" {
+            return Err(SourceError::InvalidConfig(
+                "YouTube base_url must use http or https".into(),
+            ));
+        }
+
+        let user_agent = config
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_USER_AGENT)
+            .to_string();
+
+        let client = Client::builder()
+            .build()
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        Ok(Self {
+            id,
+            config,
+            base_url,
+            user_agent,
+            client,
+        })
+    }
+
+    pub fn config(&self) -> &YouTubeConfig {
+        &self.config
+    }
+
+    /// Parse a YouTube playlist URL (youtube.com, music.youtube.com, watch?v=...&list=...)
+    /// or a raw playlist ID into a canonical playlist ID string.
+    pub fn parse_playlist_id(url_or_id: &str) -> Result<String, SourceError> {
+        let trimmed = url_or_id.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidConfig(
+                "playlist URL or ID cannot be empty".into(),
+            ));
+        }
+
+        let looks_like_url = trimmed.contains("://")
+            || trimmed.contains('?')
+            || trimmed.contains('/')
+            || trimmed.contains("youtube.com")
+            || trimmed.contains("youtu.be");
+
+        if looks_like_url {
+            let candidate = if trimmed.contains("://") {
+                trimmed.to_string()
+            } else {
+                format!("https://{trimmed}")
+            };
+            let parsed = Url::parse(&candidate).map_err(|e| {
+                SourceError::InvalidConfig(format!("invalid YouTube playlist URL: {e}"))
+            })?;
+
+            if let Some(host) = parsed.host_str() {
+                let lower = host.to_ascii_lowercase();
+                let allowed_host = lower == "youtube.com"
+                    || lower.ends_with(".youtube.com")
+                    || lower == "youtu.be"
+                    || lower == "localhost"
+                    || lower == "127.0.0.1"
+                    || lower == "::1";
+                if !allowed_host {
+                    return Err(SourceError::InvalidConfig(format!(
+                        "unsupported YouTube playlist host: {host}"
+                    )));
+                }
+            }
+
+            let list_param = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "list")
+                .map(|(_, v)| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+
+            return match list_param {
+                Some(id) if is_valid_id(&id) => Ok(id),
+                Some(id) => Err(SourceError::InvalidConfig(format!(
+                    "invalid playlist ID in URL: {id}"
+                ))),
+                None => Err(SourceError::InvalidConfig(
+                    "YouTube URL does not contain a 'list' playlist parameter".into(),
+                )),
+            };
+        }
+
+        if is_valid_id(trimmed) {
+            Ok(trimmed.to_string())
+        } else {
+            Err(SourceError::InvalidConfig(format!(
+                "invalid YouTube playlist ID: {trimmed}"
+            )))
+        }
+    }
+
+    /// Resolve a playable stream, reusing `cached` if it has not expired within `safety_margin_secs`.
+    pub async fn resolve_with_refresh(
+        &self,
+        item_key: &str,
+        cached: Option<&ResolvedStream>,
+        safety_margin_secs: i64,
+    ) -> Result<ResolvedStream, SourceError> {
+        if let Some(stream) = cached {
+            if !is_stream_expired(stream, safety_margin_secs) {
+                return Ok(stream.clone());
+            }
+        }
+        self.resolve_stream(item_key).await
+    }
+
+    /// Probe content length via HTTP `HEAD` or `GET Range: bytes=0-0` forwarding `stream.headers`.
+    pub async fn probe_stream_length(
+        &self,
+        stream: &ResolvedStream,
+    ) -> Result<Option<u64>, SourceError> {
+        if let Some(len) = stream.content_length {
+            return Ok(Some(len));
+        }
+
+        let headers = build_header_map(&stream.headers, &self.user_agent)?;
+        let head_resp = self
+            .client
+            .head(&stream.url)
+            .headers(headers.clone())
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        match head_resp.status() {
+            StatusCode::FORBIDDEN => {
+                return Err(SourceError::Auth(format!(
+                    "stream HEAD returned HTTP {}",
+                    head_resp.status()
+                )));
+            }
+            StatusCode::NOT_FOUND | StatusCode::GONE => {
+                return Err(SourceError::NotFound(format!(
+                    "stream HEAD returned HTTP {}",
+                    head_resp.status()
+                )));
+            }
+            s if s.is_success() => {
+                if let Some(len) = parse_content_length(head_resp.headers()) {
+                    return Ok(Some(len));
+                }
+            }
+            _ => {}
+        }
+
+        // Fall back to GET Range: bytes=0-0 and inspect Content-Range: bytes 0-0/<total>
+        let range_resp = self
+            .client
+            .get(&stream.url)
+            .headers(headers)
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        match range_resp.status() {
+            StatusCode::FORBIDDEN => Err(SourceError::Auth(format!(
+                "stream probe returned HTTP {}",
+                range_resp.status()
+            ))),
+            StatusCode::NOT_FOUND | StatusCode::GONE => Err(SourceError::NotFound(format!(
+                "stream probe returned HTTP {}",
+                range_resp.status()
+            ))),
+            StatusCode::PARTIAL_CONTENT => Ok(parse_content_range_total(range_resp.headers())
+                .or_else(|| parse_content_length(range_resp.headers()))),
+            StatusCode::OK => Ok(parse_content_length(range_resp.headers())),
+            s => Err(SourceError::Network(format!(
+                "stream length probe failed: HTTP {s}"
+            ))),
+        }
+    }
+
+    /// Fetch `[offset, offset + len)` bytes from a resolved stream URL, forwarding `stream.headers`.
+    pub async fn fetch_stream_range(
+        &self,
+        stream: &ResolvedStream,
+        offset: u64,
+        len: u64,
+    ) -> Result<Bytes, SourceError> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let end = offset.saturating_add(len - 1);
+        let headers = build_header_map(&stream.headers, &self.user_agent)?;
+        let range_val = HeaderValue::from_str(&format!("bytes={offset}-{end}"))
+            .map_err(|e| SourceError::InvalidConfig(e.to_string()))?;
+
+        let resp = self
+            .client
+            .get(&stream.url)
+            .headers(headers)
+            .header(RANGE, range_val)
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        match resp.status() {
+            StatusCode::PARTIAL_CONTENT => resp
+                .bytes()
+                .await
+                .map_err(|e| SourceError::Network(e.to_string())),
+            StatusCode::OK => {
+                let all = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| SourceError::Network(e.to_string()))?;
+                let start = offset as usize;
+                if start >= all.len() {
+                    return Ok(Bytes::new());
+                }
+                let stop = (start + len as usize).min(all.len());
+                Ok(all.slice(start..stop))
+            }
+            StatusCode::RANGE_NOT_SATISFIABLE => Ok(Bytes::new()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SourceError::Auth(format!(
+                "stream range returned HTTP {}",
+                resp.status()
+            ))),
+            StatusCode::NOT_FOUND | StatusCode::GONE => Err(SourceError::NotFound(format!(
+                "stream range returned HTTP {}",
+                resp.status()
+            ))),
+            s => Err(SourceError::Network(format!(
+                "stream range GET failed: HTTP {s}"
+            ))),
+        }
+    }
+
+    fn endpoint(&self, path: &str, query: &[(&str, &str)]) -> Result<Url, SourceError> {
+        let mut url = self.base_url.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| SourceError::InvalidConfig("base_url cannot be a base".into()))?;
+            segs.pop_if_empty();
+            for part in path.trim_start_matches('/').split('/') {
+                if !part.is_empty() {
+                    segs.push(part);
+                }
+            }
+        }
+        if !query.is_empty() {
+            let mut qp = url.query_pairs_mut();
+            for (k, v) in query {
+                qp.append_pair(k, v);
+            }
+        }
+        Ok(url)
+    }
+
+    async fn fetch_browse_continuation(
+        &self,
+        token: &str,
+        api_key: Option<&str>,
+    ) -> Result<Value, SourceError> {
+        let query: Vec<(&str, &str)> = match api_key {
+            Some(k) if !k.is_empty() => vec![("key", k)],
+            _ => vec![],
+        };
+        let url = self.endpoint("youtubei/v1/browse", &query)?;
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241126.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "continuation": token
+        });
+
+        let resp = self
+            .client
+            .post(url)
+            .header(USER_AGENT, &self.user_agent)
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        match resp.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                Err(SourceError::Auth(format!("HTTP {}", resp.status())))
+            }
+            StatusCode::NOT_FOUND => Err(SourceError::NotFound("browse continuation".into())),
+            s if !s.is_success() => Err(SourceError::Network(format!(
+                "browse continuation failed: HTTP {s}"
+            ))),
+            _ => resp
+                .json::<Value>()
+                .await
+                .map_err(|e| SourceError::Other(format!("invalid browse JSON: {e}"))),
+        }
+    }
+
+    async fn fetch_innertube_player(
+        &self,
+        video_id: &str,
+        api_key: Option<&str>,
+    ) -> Result<Value, SourceError> {
+        let query: Vec<(&str, &str)> = match api_key {
+            Some(k) if !k.is_empty() => vec![("key", k)],
+            _ => vec![],
+        };
+        let url = self.endpoint("youtubei/v1/player", &query)?;
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "IOS",
+                    "clientVersion": "19.29.1",
+                    "deviceModel": "iPhone16,2",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+
+        let resp = self
+            .client
+            .post(url)
+            .header(USER_AGENT, DEFAULT_IOS_USER_AGENT)
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        match resp.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                Err(SourceError::Auth(format!("HTTP {}", resp.status())))
+            }
+            StatusCode::NOT_FOUND => Err(SourceError::NotFound(video_id.to_string())),
+            s if !s.is_success() => Err(SourceError::Network(format!(
+                "player endpoint failed: HTTP {s}"
+            ))),
+            _ => resp
+                .json::<Value>()
+                .await
+                .map_err(|e| SourceError::Other(format!("invalid player JSON: {e}"))),
+        }
+    }
+}
+
+#[async_trait]
+impl CatalogSource for YouTubeSource {
+    fn source_id(&self) -> &SourceId {
+        &self.id
+    }
+
+    fn kind(&self) -> SourceKind {
+        SourceKind::YouTube
+    }
+
+    async fn fetch_playlist(&self, external_id: &str) -> Result<CatalogPlaylist, SourceError> {
+        let playlist_id = Self::parse_playlist_id(external_id)?;
+        let url = self.endpoint("playlist", &[("list", &playlist_id), ("hl", "en")])?;
+
+        let resp = self
+            .client
+            .get(url)
+            .header(USER_AGENT, &self.user_agent)
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        match resp.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Err(SourceError::Auth(format!("HTTP {}", resp.status())));
+            }
+            StatusCode::NOT_FOUND => {
+                return Err(SourceError::NotFound(format!("playlist {playlist_id}")));
+            }
+            s if !s.is_success() => {
+                return Err(SourceError::Network(format!(
+                    "playlist fetch failed: HTTP {s}"
+                )));
+            }
+            _ => {}
+        }
+
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        let initial_data: Value = if body.trim_start().starts_with('{') {
+            serde_json::from_str(&body)
+                .map_err(|e| SourceError::Other(format!("invalid playlist JSON: {e}")))?
+        } else {
+            extract_yt_json(&body, "ytInitialData").ok_or_else(|| {
+                SourceError::Other("unable to locate ytInitialData in playlist page".into())
+            })?
+        };
+
+        let api_key = extract_innertube_api_key(&body);
+        let mut parsed = parse_playlist_initial_data(&playlist_id, &initial_data)?;
+
+        let mut seen_tokens = HashSet::new();
+        let mut pages = 0usize;
+        while let Some(token) = parsed.continuation.take() {
+            if pages >= MAX_CONTINUATION_PAGES || !seen_tokens.insert(token.clone()) {
+                break;
+            }
+            pages += 1;
+            let cont_json = self
+                .fetch_browse_continuation(&token, api_key.as_deref())
+                .await?;
+            let (more_tracks, next_token) = parse_playlist_continuation(&cont_json);
+            parsed.playlist.tracks.extend(more_tracks);
+            parsed.continuation = next_token;
+        }
+
+        if parsed.playlist.tracks.is_empty() {
+            if let Some(alert_msg) = extract_error_alert(&initial_data) {
+                let lower = alert_msg.to_ascii_lowercase();
+                if lower.contains("private") || lower.contains("sign in") {
+                    return Err(SourceError::Auth(alert_msg));
+                }
+                return Err(SourceError::NotFound(alert_msg));
+            }
+        }
+
+        Ok(parsed.playlist)
+    }
+
+    async fn resolve_stream(&self, item_key: &str) -> Result<ResolvedStream, SourceError> {
+        let video_id = parse_video_id(item_key)?;
+        let watch_url = self.endpoint("watch", &[("v", &video_id), ("hl", "en")])?;
+
+        let watch_resp = self
+            .client
+            .get(watch_url)
+            .header(USER_AGENT, &self.user_agent)
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .send()
+            .await;
+
+        let mut watch_player_json: Option<Value> = None;
+        let mut api_key: Option<String> = None;
+        let mut watch_error: Option<SourceError> = None;
+
+        match watch_resp {
+            Ok(resp) => match resp.status() {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    watch_error = Some(SourceError::Auth(format!("HTTP {}", resp.status())));
+                }
+                StatusCode::NOT_FOUND => {
+                    watch_error = Some(SourceError::NotFound(video_id.clone()));
+                }
+                s if s.is_success() => {
+                    let body = resp
+                        .text()
+                        .await
+                        .map_err(|e| SourceError::Network(e.to_string()))?;
+                    api_key = extract_innertube_api_key(&body);
+                    if body.trim_start().starts_with('{') {
+                        watch_player_json = serde_json::from_str(&body).ok();
+                    } else {
+                        watch_player_json = extract_yt_json(&body, "ytInitialPlayerResponse");
+                    }
+                }
+                s => {
+                    watch_error = Some(SourceError::Network(format!("watch failed: HTTP {s}")));
+                }
+            },
+            Err(e) => {
+                watch_error = Some(SourceError::Network(e.to_string()));
+            }
+        }
+
+        if let Some(ref player) = watch_player_json {
+            if let Some(stream) = try_build_resolved_stream(player, &self.user_agent)? {
+                return Ok(stream);
+            }
+        }
+
+        // Fall back to InnerTube /youtubei/v1/player (handles ciphered WEB responses or player-only mocks).
+        match self
+            .fetch_innertube_player(&video_id, api_key.as_deref())
+            .await
+        {
+            Ok(player) => {
+                if let Some(stream) = try_build_resolved_stream(&player, &self.user_agent)? {
+                    return Ok(stream);
+                }
+                check_playability_status(&player, &video_id)?;
+                Err(SourceError::NotFound(format!(
+                    "no direct playable audio format for video {video_id}"
+                )))
+            }
+            Err(innertube_err) => {
+                if let Some(ref player) = watch_player_json {
+                    check_playability_status(player, &video_id)?;
+                }
+                if let Some(err) = watch_error {
+                    return Err(err);
+                }
+                Err(innertube_err)
+            }
+        }
+    }
+}
+
+/// Returns `true` if `stream.expires_at` is present and at or before `Utc::now() + safety_margin_secs`.
+pub fn is_stream_expired(stream: &ResolvedStream, safety_margin_secs: i64) -> bool {
+    match stream.expires_at {
+        Some(expires_at) => expires_at <= Utc::now() + Duration::seconds(safety_margin_secs),
+        None => false,
+    }
+}
+
+// ============================================================================
+// Parsing & Selection Helpers
+// ============================================================================
+
+fn is_valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_video_id(item_key: &str) -> Result<String, SourceError> {
+    let trimmed = item_key.trim();
+    if trimmed.is_empty() {
+        return Err(SourceError::InvalidConfig("video item_key is empty".into()));
+    }
+    if trimmed.contains("://") || trimmed.contains('?') {
+        let candidate = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://www.youtube.com/{trimmed}")
+        };
+        if let Ok(url) = Url::parse(&candidate) {
+            if let Some((_, v)) = url.query_pairs().find(|(k, _)| k == "v") {
+                let vid = v.trim();
+                if is_valid_id(vid) {
+                    return Ok(vid.to_string());
+                }
+            }
+        }
+    }
+    if is_valid_id(trimmed) {
+        Ok(trimmed.to_string())
+    } else {
+        Err(SourceError::InvalidConfig(format!(
+            "invalid YouTube video ID: {trimmed}"
+        )))
+    }
+}
+
+fn extract_innertube_api_key(html: &str) -> Option<String> {
+    let marker = "\"INNERTUBE_API_KEY\":\"";
+    let start = html.find(marker)? + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"')?;
+    let key = &rest[..end];
+    if key.is_empty() {
+        None
+    } else {
+        Some(key.to_string())
+    }
+}
+
+fn extract_yt_json(html: &str, var_name: &str) -> Option<Value> {
+    let patterns = [
+        format!("var {var_name}"),
+        format!("window[\"{var_name}\"]"),
+        format!("window['{var_name}']"),
+        var_name.to_string(),
+    ];
+
+    for pat in &patterns {
+        let mut search_from = 0usize;
+        while let Some(idx) = html[search_from..].find(pat) {
+            let after_pat = search_from + idx + pat.len();
+            let rest = &html[after_pat..];
+            let trimmed = rest.trim_start();
+            if let Some(after_eq) = trimmed.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if after_eq.starts_with('{') {
+                    if let Some(json_slice) = extract_balanced_json_object(after_eq) {
+                        if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+            search_from = after_pat;
+        }
+    }
+    None
+}
+
+fn extract_balanced_json_object(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+struct ParsedPlaylistPage {
+    playlist: CatalogPlaylist,
+    continuation: Option<String>,
+}
+
+fn parse_playlist_initial_data(
+    playlist_id: &str,
+    data: &Value,
+) -> Result<ParsedPlaylistPage, SourceError> {
+    let name = first_non_empty(&[
+        data.pointer("/metadata/playlistMetadataRenderer/title")
+            .and_then(extract_text),
+        data.pointer("/header/playlistHeaderRenderer/title")
+            .and_then(extract_text),
+        data.pointer("/header/musicDetailHeaderRenderer/title")
+            .and_then(extract_text),
+        data.pointer(
+            "/sidebar/playlistSidebarRenderer/items/0/playlistSidebarPrimaryInfoRenderer/title",
+        )
+        .and_then(extract_text),
+        data.pointer("/microformat/microformatDataRenderer/title")
+            .and_then(extract_text),
+    ])
+    .unwrap_or_else(|| format!("YouTube Playlist {playlist_id}"));
+
+    let description = first_non_empty(&[
+        data.pointer("/metadata/playlistMetadataRenderer/description")
+            .and_then(extract_text),
+        data.pointer("/header/playlistHeaderRenderer/descriptionText")
+            .and_then(extract_text),
+        data.pointer("/header/musicDetailHeaderRenderer/description")
+            .and_then(extract_text),
+        data.pointer("/microformat/microformatDataRenderer/description")
+            .and_then(extract_text),
+    ]);
+
+    let thumbnail_url = first_non_empty(&[
+        data.pointer("/header/playlistHeaderRenderer/playlistHeaderBanner/heroPlaylistThumbnailRenderer/thumbnail/thumbnails")
+            .and_then(extract_best_thumbnail),
+        data.pointer("/sidebar/playlistSidebarRenderer/items/0/playlistSidebarPrimaryInfoRenderer/thumbnailRenderer/playlistVideoThumbnailRenderer/thumbnail/thumbnails")
+            .and_then(extract_best_thumbnail),
+        data.pointer("/header/musicDetailHeaderRenderer/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")
+            .and_then(extract_best_thumbnail),
+        data.pointer("/microformat/microformatDataRenderer/thumbnail/thumbnails")
+            .and_then(extract_best_thumbnail),
+    ]);
+
+    let mut tracks = Vec::new();
+    let mut continuation = None;
+
+    if let Some(items) = find_playlist_items_array(data) {
+        parse_playlist_items(items, &mut tracks, &mut continuation);
+    }
+
+    Ok(ParsedPlaylistPage {
+        playlist: CatalogPlaylist {
+            external_id: playlist_id.to_string(),
+            name,
+            description,
+            thumbnail_url,
+            tracks,
+        },
+        continuation,
+    })
+}
+
+fn find_playlist_items_array(value: &Value) -> Option<&Vec<Value>> {
+    match value {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("playlistVideoListRenderer") {
+                if let Some(contents) = renderer.get("contents").and_then(Value::as_array) {
+                    return Some(contents);
+                }
+            }
+            if let Some(renderer) = map.get("musicShelfRenderer") {
+                if let Some(contents) = renderer.get("contents").and_then(Value::as_array) {
+                    return Some(contents);
+                }
+            }
+            if let Some(renderer) = map.get("musicPlaylistShelfRenderer") {
+                if let Some(contents) = renderer.get("contents").and_then(Value::as_array) {
+                    return Some(contents);
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_playlist_items_array(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_playlist_items_array(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_playlist_continuation(data: &Value) -> (Vec<CatalogTrack>, Option<String>) {
+    let mut tracks = Vec::new();
+    let mut continuation = None;
+
+    if let Some(actions) = data
+        .get("onResponseReceivedActions")
+        .and_then(Value::as_array)
+    {
+        for action in actions {
+            if let Some(items) = action
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .and_then(Value::as_array)
+            {
+                parse_playlist_items(items, &mut tracks, &mut continuation);
+            }
+        }
+    }
+
+    if tracks.is_empty() {
+        if let Some(items) = data
+            .pointer("/continuationContents/playlistVideoListContinuation/contents")
+            .and_then(Value::as_array)
+        {
+            parse_playlist_items(items, &mut tracks, &mut continuation);
+        }
+    }
+
+    (tracks, continuation)
+}
+
+fn parse_playlist_items(
+    items: &[Value],
+    tracks: &mut Vec<CatalogTrack>,
+    continuation: &mut Option<String>,
+) {
+    for item in items {
+        if let Some(video) = item.get("playlistVideoRenderer") {
+            if let Some(track) = parse_playlist_video_renderer(video) {
+                tracks.push(track);
+            }
+        } else if let Some(music_item) = item.get("musicResponsiveListItemRenderer") {
+            if let Some(track) = parse_music_list_item(music_item) {
+                tracks.push(track);
+            }
+        } else if let Some(token) = item
+            .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+            .and_then(Value::as_str)
+        {
+            if !token.is_empty() {
+                *continuation = Some(token.to_string());
+            }
+        }
+    }
+}
+
+fn parse_playlist_video_renderer(v: &Value) -> Option<CatalogTrack> {
+    let video_id = v.get("videoId").and_then(Value::as_str)?.trim();
+    if video_id.is_empty() {
+        return None;
+    }
+
+    let title = v
+        .get("title")
+        .and_then(extract_text)
+        .unwrap_or_else(|| video_id.to_string());
+
+    let artist = first_non_empty(&[
+        v.get("shortBylineText").and_then(extract_text),
+        v.get("longBylineText").and_then(extract_text),
+    ]);
+
+    let duration_ms = parse_json_u64(v.get("lengthSeconds"))
+        .map(|secs| secs * 1000)
+        .or_else(|| {
+            v.get("lengthText")
+                .and_then(extract_text)
+                .and_then(|s| parse_clock_duration_ms(&s))
+        });
+
+    let thumbnail_url = v
+        .pointer("/thumbnail/thumbnails")
+        .and_then(extract_best_thumbnail);
+
+    Some(CatalogTrack {
+        item_key: video_id.to_string(),
+        title,
+        artist,
+        album: None,
+        duration_ms,
+        thumbnail_url,
+    })
+}
+
+fn parse_music_list_item(v: &Value) -> Option<CatalogTrack> {
+    let video_id = first_non_empty(&[
+        v.pointer("/playlistItemData/videoId").and_then(extract_text),
+        v.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
+            .and_then(extract_text),
+    ])?;
+
+    let cols = v.get("flexColumns").and_then(Value::as_array);
+    let title = cols
+        .and_then(|c| c.first())
+        .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
+        .and_then(extract_text)
+        .unwrap_or_else(|| video_id.clone());
+
+    let artist = cols
+        .and_then(|c| c.get(1))
+        .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
+        .and_then(extract_text);
+
+    let thumbnail_url = v
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(extract_best_thumbnail);
+
+    Some(CatalogTrack {
+        item_key: video_id,
+        title,
+        artist,
+        album: None,
+        duration_ms: None,
+        thumbnail_url,
+    })
+}
+
+fn extract_error_alert(data: &Value) -> Option<String> {
+    let alerts = data.get("alerts")?.as_array()?;
+    for alert in alerts {
+        let renderer = alert.get("alertRenderer")?;
+        if renderer.get("type").and_then(Value::as_str) == Some("ERROR") {
+            if let Some(msg) = renderer.get("text").and_then(extract_text) {
+                return Some(msg);
+            }
+        }
+    }
+    None
+}
+
+fn extract_text(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    if let Some(s) = v.get("simpleText").and_then(Value::as_str) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(runs) = v.get("runs").and_then(Value::as_array) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect();
+        let t = joined.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+fn extract_best_thumbnail(v: &Value) -> Option<String> {
+    let arr = v.as_array()?;
+    arr.iter()
+        .filter_map(|t| {
+            let url = t.get("url").and_then(Value::as_str)?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let width = t.get("width").and_then(Value::as_u64).unwrap_or(0);
+            Some((width, url.to_string()))
+        })
+        .max_by_key(|(w, _)| *w)
+        .map(|(_, url)| url)
+}
+
+fn first_non_empty(candidates: &[Option<String>]) -> Option<String> {
+    candidates.iter().flatten().find(|s| !s.is_empty()).cloned()
+}
+
+fn parse_clock_duration_ms(s: &str) -> Option<u64> {
+    let parts: Vec<u64> = s
+        .trim()
+        .split(':')
+        .map(|p| p.trim().parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let secs = match parts.as_slice() {
+        [m, sec] => m * 60 + sec,
+        [h, m, sec] => h * 3600 + m * 60 + sec,
+        [sec] => *sec,
+        _ => return None,
+    };
+    Some(secs * 1000)
+}
+
+fn parse_json_u64(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn parse_json_i64(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+#[derive(Debug, Clone)]
+struct CandidateFormat {
+    itag: u64,
+    url: String,
+    mime_raw: String,
+    base_mime: String,
+    bitrate: u64,
+    content_length: Option<u64>,
+    is_audio_only: bool,
+    has_video: bool,
+    is_aac_mp4: bool,
+    is_opus_webm: bool,
+}
+
+fn try_build_resolved_stream(
+    player: &Value,
+    user_agent: &str,
+) -> Result<Option<ResolvedStream>, SourceError> {
+    let Some(streaming) = player.get("streamingData") else {
+        return Ok(None);
+    };
+
+    let mut candidates = Vec::new();
+    for array_key in ["adaptiveFormats", "formats"] {
+        if let Some(arr) = streaming.get(array_key).and_then(Value::as_array) {
+            for f in arr {
+                if let Some(c) = parse_format_candidate(f) {
+                    candidates.push(c);
+                }
+            }
+        }
+    }
+
+    let Some(best) = select_best_audio_format(&candidates) else {
+        return Ok(None);
+    };
+
+    let expires_at = parse_expire_from_url(&best.url).or_else(|| {
+        parse_json_i64(streaming.get("expiresInSeconds"))
+            .map(|secs| Utc::now() + Duration::seconds(secs))
+    });
+
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), user_agent.to_string());
+    headers.insert("Accept-Language".to_string(), "en-US,en;q=0.9".to_string());
+
+    Ok(Some(ResolvedStream {
+        url: best.url,
+        headers,
+        content_length: best.content_length,
+        mime_type: Some(best.base_mime),
+        expires_at,
+        supports_range: true,
+    }))
+}
+
+fn parse_format_candidate(f: &Value) -> Option<CandidateFormat> {
+    let url = f
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let itag = parse_json_u64(f.get("itag")).unwrap_or(0);
+    let mime_raw = f
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let lower_mime = mime_raw.to_ascii_lowercase();
+    let base_mime = mime_raw
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("audio/mp4")
+        .to_ascii_lowercase();
+
+    let has_video =
+        lower_mime.starts_with("video/") || f.get("width").is_some() || f.get("height").is_some();
+    let is_audio_only = lower_mime.starts_with("audio/") && !has_video;
+
+    let is_aac_mp4 = base_mime == "audio/mp4"
+        || lower_mime.contains("mp4a")
+        || matches!(itag, 139 | 140 | 141 | 256 | 258);
+    let is_opus_webm = base_mime == "audio/webm" || lower_mime.contains("opus");
+
+    let bitrate = parse_json_u64(f.get("bitrate"))
+        .or_else(|| parse_json_u64(f.get("averageBitrate")))
+        .unwrap_or(0);
+    let content_length = parse_json_u64(f.get("contentLength"));
+
+    Some(CandidateFormat {
+        itag,
+        url,
+        mime_raw,
+        base_mime,
+        bitrate,
+        content_length,
+        is_audio_only,
+        has_video,
+        is_aac_mp4,
+        is_opus_webm,
+    })
+}
+
+/// Prefer M4A/AAC (`audio/mp4` / `mp4a`, e.g. itag 140 / 139) over Opus/WebM (`audio/webm` / `opus`)
+/// because `symphonia` 0.5.5 includes AAC + ISOMP4 decoders and lacks an Opus decoder.
+fn select_best_audio_format(candidates: &[CandidateFormat]) -> Option<CandidateFormat> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    candidates
+        .iter()
+        .max_by_key(|c| {
+            let tier: u8 = if c.is_audio_only && c.is_aac_mp4 {
+                4
+            } else if c.is_audio_only && !c.is_opus_webm {
+                3
+            } else if c.is_audio_only && c.is_opus_webm {
+                2
+            } else if !c.has_video || c.is_aac_mp4 || c.mime_raw.contains("mp4a") {
+                1
+            } else {
+                0
+            };
+            let itag_bonus: u8 = match c.itag {
+                141 => 3,
+                140 => 2,
+                139 => 1,
+                _ => 0,
+            };
+            (tier, c.bitrate, itag_bonus)
+        })
+        .cloned()
+}
+
+fn check_playability_status(player: &Value, video_id: &str) -> Result<(), SourceError> {
+    let Some(ps) = player.get("playabilityStatus") else {
+        return Ok(());
+    };
+    let status = ps.get("status").and_then(Value::as_str).unwrap_or("");
+    let reason = ps
+        .get("reason")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            ps.pointer("/errorScreen/playerErrorMessageRenderer/reason")
+                .and_then(extract_text)
+                .map(|_| "")
+        })
+        .unwrap_or("video unavailable");
+    let full_reason = ps
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            ps.pointer("/errorScreen/playerErrorMessageRenderer/reason")
+                .and_then(extract_text)
+        })
+        .unwrap_or_else(|| format!("video {video_id} playability status {status}"));
+
+    match status {
+        "" | "OK" => Ok(()),
+        "LOGIN_REQUIRED" => Err(SourceError::Auth(full_reason)),
+        "ERROR" | "UNPLAYABLE" => Err(SourceError::NotFound(if reason.is_empty() {
+            full_reason
+        } else {
+            reason.to_string()
+        })),
+        _ => Err(SourceError::Other(full_reason)),
+    }
+}
+
+fn parse_expire_from_url(stream_url: &str) -> Option<DateTime<Utc>> {
+    let parsed = Url::parse(stream_url).ok()?;
+    let expire_raw = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "expire")
+        .map(|(_, v)| v.into_owned())?;
+    let ts = expire_raw.trim().parse::<i64>().ok()?;
+    DateTime::from_timestamp(ts, 0)
+}
+
+fn build_header_map(
+    headers: &HashMap<String, String>,
+    default_ua: &str,
+) -> Result<HeaderMap, SourceError> {
+    let mut map = HeaderMap::new();
+    for (k, v) in headers {
+        let name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| SourceError::InvalidConfig(format!("invalid header name '{k}': {e}")))?;
+        let val = HeaderValue::from_str(v)
+            .map_err(|e| SourceError::InvalidConfig(format!("invalid header value '{k}': {e}")))?;
+        map.insert(name, val);
+    }
+    if !map.contains_key(USER_AGENT) {
+        let val = HeaderValue::from_str(default_ua)
+            .map_err(|e| SourceError::InvalidConfig(format!("invalid user agent: {e}")))?;
+        map.insert(USER_AGENT, val);
+    }
+    Ok(map)
+}
+
+fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn parse_content_range_total(headers: &HeaderMap) -> Option<u64> {
+    let val = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())?;
+    let total_part = val.rsplit('/').next()?.trim();
+    if total_part == "*" {
+        None
+    } else {
+        total_part.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::{Query, Request};
+    use axum::http::StatusCode as AxumStatus;
+    use axum::response::Response;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_parse_playlist_id_formats() {
+        assert_eq!(
+            YouTubeSource::parse_playlist_id("PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf").unwrap(),
+            "PLrAXtmErZgOeiKm4sgNOknGvNjby9efdf"
+        );
+        assert_eq!(
+            YouTubeSource::parse_playlist_id(
+                "https://www.youtube.com/playlist?list=PLtest_123-abc"
+            )
+            .unwrap(),
+            "PLtest_123-abc"
+        );
+        assert_eq!(
+            YouTubeSource::parse_playlist_id(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ&index=1"
+            )
+            .unwrap(),
+            "RDdQw4w9WgXcQ"
+        );
+        assert_eq!(
+            YouTubeSource::parse_playlist_id(
+                "https://music.youtube.com/playlist?list=OLAK5uy_nTest123"
+            )
+            .unwrap(),
+            "OLAK5uy_nTest123"
+        );
+        assert_eq!(
+            YouTubeSource::parse_playlist_id("music.youtube.com/playlist?list=PLnoScheme").unwrap(),
+            "PLnoScheme"
+        );
+
+        assert!(YouTubeSource::parse_playlist_id("").is_err());
+        assert!(YouTubeSource::parse_playlist_id("https://www.youtube.com/watch?v=abc").is_err());
+        assert!(YouTubeSource::parse_playlist_id("https://example.com/playlist?list=PL1").is_err());
+    }
+
+    #[test]
+    fn test_is_stream_expired_and_margin() {
+        let now = Utc::now();
+        let fresh = ResolvedStream {
+            url: "https://cdn.example/audio".into(),
+            headers: HashMap::new(),
+            content_length: Some(1024),
+            mime_type: Some("audio/mp4".into()),
+            expires_at: Some(now + Duration::seconds(120)),
+            supports_range: true,
+        };
+        assert!(!is_stream_expired(&fresh, 30));
+        assert!(is_stream_expired(&fresh, 150));
+
+        let expired = ResolvedStream {
+            expires_at: Some(now - Duration::seconds(5)),
+            ..fresh.clone()
+        };
+        assert!(is_stream_expired(&expired, 0));
+
+        let no_expiry = ResolvedStream {
+            expires_at: None,
+            ..fresh
+        };
+        assert!(!is_stream_expired(&no_expiry, 30));
+    }
+
+    #[test]
+    fn test_extract_balanced_json_handles_embedded_semicolons() {
+        let html = r#"
+        <html><head><script>
+        var ytInitialData = {"metadata":{"playlistMetadataRenderer":{"title":"Semi;Colon;Test"}},"contents":{"note":"a;b;c"}};
+        </script></head></html>
+        "#;
+        let val = extract_yt_json(html, "ytInitialData").unwrap();
+        assert_eq!(
+            val.pointer("/metadata/playlistMetadataRenderer/title")
+                .and_then(Value::as_str),
+            Some("Semi;Colon;Test")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mock_playlist_continuation_and_m4a_preference_and_refresh() {
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let resolve_calls_clone = resolve_calls.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_watch = base_url.clone();
+
+        let router = Router::new()
+            .route(
+                "/playlist",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    let list_id = params.get("list").cloned().unwrap_or_default();
+                    if list_id != "PLmock123" {
+                        return Response::builder()
+                            .status(AxumStatus::NOT_FOUND)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    let initial_data = json!({
+                        "metadata": {
+                            "playlistMetadataRenderer": {
+                                "title": "Lossless Acoustic Sessions",
+                                "description": "Curated mock playlist"
+                            }
+                        },
+                        "header": {
+                            "playlistHeaderRenderer": {
+                                "playlistHeaderBanner": {
+                                    "heroPlaylistThumbnailRenderer": {
+                                        "thumbnail": {
+                                            "thumbnails": [
+                                                { "url": "https://img.example/small.jpg", "width": 160 },
+                                                { "url": "https://img.example/large.jpg", "width": 720 }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "contents": {
+                            "twoColumnBrowseResultsRenderer": {
+                                "tabs": [{
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [{
+                                                    "itemSectionRenderer": {
+                                                        "contents": [{
+                                                            "playlistVideoListRenderer": {
+                                                                "contents": [
+                                                                    {
+                                                                        "playlistVideoRenderer": {
+                                                                            "videoId": "vid_001",
+                                                                            "title": { "runs": [{ "text": "Track One" }] },
+                                                                            "shortBylineText": { "runs": [{ "text": "Artist A" }] },
+                                                                            "lengthSeconds": "195",
+                                                                            "thumbnail": { "thumbnails": [{ "url": "https://img.example/v1.jpg", "width": 480 }] }
+                                                                        }
+                                                                    },
+                                                                    {
+                                                                        "continuationItemRenderer": {
+                                                                            "continuationEndpoint": {
+                                                                                "continuationCommand": { "token": "CONT_PAGE_2" }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                ]
+                                                            }
+                                                        }]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }
+                    });
+                    let html = format!(
+                        r#"<html><script>ytcfg.set({{"INNERTUBE_API_KEY":"mock_key"}});</script><script>var ytInitialData = {};</script></html>"#,
+                        initial_data
+                    );
+                    Response::builder()
+                        .status(AxumStatus::OK)
+                        .body(axum::body::Body::from(html))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/youtubei/v1/browse",
+                post(|_req: Request| async move {
+                    let cont = json!({
+                        "onResponseReceivedActions": [{
+                            "appendContinuationItemsAction": {
+                                "continuationItems": [{
+                                    "playlistVideoRenderer": {
+                                        "videoId": "vid_002",
+                                        "title": { "simpleText": "Track Two" },
+                                        "shortBylineText": { "runs": [{ "text": "Artist B" }] },
+                                        "lengthText": { "simpleText": "4:02" },
+                                        "thumbnail": { "thumbnails": [{ "url": "https://img.example/v2.jpg", "width": 480 }] }
+                                    }
+                                }]
+                            }
+                        }]
+                    });
+                    Response::builder()
+                        .status(AxumStatus::OK)
+                        .header("Content-Type", "application/json")
+                        .body(axum::body::Body::from(cont.to_string()))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/watch",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let calls = resolve_calls_clone.clone();
+                    let base = base_for_watch.clone();
+                    async move {
+                        let vid = params.get("v").cloned().unwrap_or_default();
+                        if vid == "opus_only" {
+                            let player = json!({
+                                "playabilityStatus": { "status": "OK" },
+                                "streamingData": {
+                                    "expiresInSeconds": "3600",
+                                    "adaptiveFormats": [
+                                        {
+                                            "itag": 251,
+                                            "url": format!("{base}/cdn/opus_only.webm?expire={}", Utc::now().timestamp() + 3600),
+                                            "mimeType": "audio/webm; codecs=\"opus\"",
+                                            "bitrate": 160000,
+                                            "contentLength": "2048000"
+                                        }
+                                    ]
+                                }
+                            });
+                            let html = format!("<html><script>var ytInitialPlayerResponse = {player};</script></html>");
+                            return Response::builder()
+                                .status(AxumStatus::OK)
+                                .body(axum::body::Body::from(html))
+                                .unwrap();
+                        }
+
+                        let call_num = calls.fetch_add(1, Ordering::SeqCst);
+                        let expire_ts = if call_num == 0 {
+                            // Already near expiry so resolve_with_refresh triggers refresh
+                            Utc::now().timestamp() + 5
+                        } else {
+                            Utc::now().timestamp() + 7200
+                        };
+
+                        // Put higher-bitrate Opus alongside M4A itag 140/139 to verify M4A preference!
+                        let player = json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "itag": 251,
+                                        "url": format!("{base}/cdn/{vid}.webm?expire={expire_ts}"),
+                                        "mimeType": "audio/webm; codecs=\"opus\"",
+                                        "bitrate": 165000,
+                                        "contentLength": "333333"
+                                    },
+                                    {
+                                        "itag": 139,
+                                        "url": format!("{base}/cdn/{vid}_low.m4a?expire={expire_ts}"),
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                                        "bitrate": 48000,
+                                        "contentLength": "111111"
+                                    },
+                                    {
+                                        "itag": 140,
+                                        "url": format!("{base}/cdn/{vid}_140.m4a?expire={expire_ts}&gen={call_num}"),
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 129000,
+                                        "contentLength": "222222"
+                                    }
+                                ]
+                            }
+                        });
+                        let html = format!("<html><script>var ytInitialPlayerResponse = {player};</script></html>");
+                        Response::builder()
+                            .status(AxumStatus::OK)
+                            .body(axum::body::Body::from(html))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let yt = YouTubeSource::new(
+            SourceId::new(),
+            YouTubeConfig {
+                base_url: Some(base_url),
+                user_agent: Some("OpenMusicTestUA/1.0".into()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(yt.kind(), SourceKind::YouTube);
+
+        let playlist = yt
+            .fetch_playlist("https://www.youtube.com/playlist?list=PLmock123")
+            .await
+            .unwrap();
+        assert_eq!(playlist.external_id, "PLmock123");
+        assert_eq!(playlist.name, "Lossless Acoustic Sessions");
+        assert_eq!(
+            playlist.description.as_deref(),
+            Some("Curated mock playlist")
+        );
+        assert_eq!(
+            playlist.thumbnail_url.as_deref(),
+            Some("https://img.example/large.jpg")
+        );
+        assert_eq!(playlist.tracks.len(), 2);
+        assert_eq!(playlist.tracks[0].item_key, "vid_001");
+        assert_eq!(playlist.tracks[0].title, "Track One");
+        assert_eq!(playlist.tracks[0].artist.as_deref(), Some("Artist A"));
+        assert_eq!(playlist.tracks[0].duration_ms, Some(195_000));
+        assert_eq!(playlist.tracks[1].item_key, "vid_002");
+        assert_eq!(playlist.tracks[1].duration_ms, Some(242_000));
+
+        // 1st resolve returns itag 140 M4A (preferred over higher-bitrate Opus 251) near expiry
+        let first = yt.resolve_stream("vid_001").await.unwrap();
+        assert!(first.url.contains("vid_001_140.m4a"));
+        assert!(first.url.contains("gen=0"));
+        assert_eq!(first.mime_type.as_deref(), Some("audio/mp4"));
+        assert_eq!(first.content_length, Some(222_222));
+        assert!(first.supports_range);
+        assert!(first.expires_at.is_some());
+        assert_eq!(
+            first.headers.get("User-Agent").map(String::as_str),
+            Some("OpenMusicTestUA/1.0")
+        );
+        assert!(is_stream_expired(&first, 30));
+
+        // resolve_with_refresh detects near-expiry (<=30s) and refreshes to gen=1
+        let refreshed = yt
+            .resolve_with_refresh("vid_001", Some(&first), 30)
+            .await
+            .unwrap();
+        assert!(refreshed.url.contains("gen=1"));
+        assert!(!is_stream_expired(&refreshed, 30));
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent call within safety margin reuses cached stream without HTTP call
+        let cached = yt
+            .resolve_with_refresh("vid_001", Some(&refreshed), 30)
+            .await
+            .unwrap();
+        assert!(cached.url.contains("gen=1"));
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+
+        // Fallback to Opus/WebM only when no M4A/AAC stream exists
+        let opus_fallback = yt.resolve_stream("opus_only").await.unwrap();
+        assert_eq!(opus_fallback.mime_type.as_deref(), Some("audio/webm"));
+        assert_eq!(opus_fallback.content_length, Some(2_048_000));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live YouTube network access"]
+    async fn live_youtube_playlist_smoke() {
+        let yt = YouTubeSource::new(SourceId::new(), YouTubeConfig::default()).unwrap();
+        // Public YouTube playlist can be supplied via OPEN_MUSIC_YT_PLAYLIST or default sample
+        let target = std::env::var("OPEN_MUSIC_YT_PLAYLIST")
+            .unwrap_or_else(|_| "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI".to_string());
+        let playlist = yt.fetch_playlist(&target).await.unwrap();
+        assert!(!playlist.tracks.is_empty());
+        let first = &playlist.tracks[0];
+        let stream = yt.resolve_stream(&first.item_key).await.unwrap();
+        assert!(!stream.url.is_empty());
+    }
+}
