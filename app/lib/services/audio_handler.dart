@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
@@ -5,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models/music_models.dart' as models;
 import 'engine_client.dart';
+import 'oauth_bridge.dart';
 
 /// OS media session & mobile background audio bridge (`audio_service`).
 ///
@@ -146,6 +148,22 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
 Future<OpenMusicAudioHandler> initOpenMusicAudioHandler(
   OpenMusicEngineClient engine,
 ) async {
+  if (!kIsWeb && Platform.isIOS) {
+    await IosNativeBridge.configureAudioSession();
+    IosNativeBridge.registerAudioLifecycleCallbacks(
+      onInterruptionBegan: () {
+        if (engine.playback.state == models.PlaybackState.playing) {
+          unawaited(engine.pause());
+        }
+      },
+      onRouteUnavailable: () {
+        if (engine.playback.state == models.PlaybackState.playing) {
+          unawaited(engine.pause());
+        }
+      },
+    );
+  }
+
   final supportedPlatform = !kIsWeb &&
       (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
   if (supportedPlatform) {

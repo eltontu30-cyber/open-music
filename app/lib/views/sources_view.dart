@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/music_models.dart';
 import '../providers/app_providers.dart';
 import '../services/engine_client.dart';
+import '../services/oauth_bridge.dart';
 
 class SourcesView extends ConsumerWidget {
   const SourcesView({super.key});
@@ -209,9 +213,16 @@ class _ScanProgressCard extends StatelessWidget {
 }
 
 class SourceSetupWizardDialog extends StatefulWidget {
-  const SourceSetupWizardDialog({super.key, required this.engine});
+  const SourceSetupWizardDialog({
+    super.key,
+    required this.engine,
+    this.oauthAuthenticator = const DefaultOAuthAuthenticator(),
+    this.isIOSOverride,
+  });
 
   final OpenMusicEngineClient engine;
+  final OAuthAuthenticator oauthAuthenticator;
+  final bool? isIOSOverride;
 
   @override
   State<SourceSetupWizardDialog> createState() =>
@@ -221,7 +232,10 @@ class SourceSetupWizardDialog extends StatefulWidget {
 class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
   SourceKind _kind = SourceKind.local;
   bool _submitting = false;
+  bool _redirectEditedManually = false;
   String? _error;
+
+  bool get _isIOS => widget.isIOSOverride ?? (!kIsWeb && Platform.isIOS);
 
   // Common / Local / WebDAV
   final _nameCtrl = TextEditingController(text: 'My Music Source');
@@ -235,12 +249,29 @@ class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
   // Cloud PKCE (no hardcoded client_secret)
   final _clientIdCtrl = TextEditingController();
   final _redirectUriCtrl = TextEditingController(
-    text: 'http://127.0.0.1:42069/callback',
+    text: OAuthRedirectHelper.defaultDesktopRedirectUri,
   );
   final _cloudRootCtrl = TextEditingController();
   final _authCodeCtrl = TextEditingController();
   final _returnedStateCtrl = TextEditingController();
   CloudOAuthStart? _pkceSession;
+
+  void _syncRecommendedRedirectUri({bool force = false}) {
+    if (_redirectEditedManually && !force) return;
+    if (_kind != SourceKind.googleDrive &&
+        _kind != SourceKind.oneDrive &&
+        _kind != SourceKind.dropbox) {
+      return;
+    }
+    final recommended = OAuthRedirectHelper.recommendedRedirectUri(
+      kind: _kind,
+      isIOS: _isIOS,
+      clientId: _clientIdCtrl.text,
+    );
+    if (_redirectUriCtrl.text != recommended) {
+      _redirectUriCtrl.text = recommended;
+    }
+  }
 
   // S3
   final _s3EndpointCtrl = TextEditingController(
@@ -308,6 +339,8 @@ class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
                             _kind = v;
                             _error = null;
                             _pkceSession = null;
+                            _redirectEditedManually = false;
+                            _syncRecommendedRedirectUri(force: true);
                           });
                         }
                       },
@@ -403,6 +436,7 @@ class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
         return [
           TextField(
             controller: _clientIdCtrl,
+            onChanged: (_) => _syncRecommendedRedirectUri(),
             decoration: const InputDecoration(
               labelText: '自有 OAuth Client ID (PKCE 无 client_secret)',
               border: OutlineInputBorder(),
@@ -411,9 +445,13 @@ class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
           const SizedBox(height: 8),
           TextField(
             controller: _redirectUriCtrl,
-            decoration: const InputDecoration(
+            onChanged: (_) => _redirectEditedManually = true,
+            decoration: InputDecoration(
               labelText: 'Redirect URI',
-              border: OutlineInputBorder(),
+              helperText: _isIOS && _kind == SourceKind.googleDrive
+                  ? '填入 iOS Client ID 后会自动生成 Google 回调地址'
+                  : null,
+              border: const OutlineInputBorder(),
             ),
           ),
           const SizedBox(height: 8),
@@ -422,6 +460,17 @@ class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
             decoration: const InputDecoration(
               labelText: '根路径 / Folder ID (可选)',
               border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: _submitting ? null : _oneTapCloudLogin,
+              icon: const Icon(Icons.login_rounded, size: 18),
+              label: Text(
+                _isIOS ? '一键自动登录（推荐）' : '一键浏览器登录（自动回传）',
+              ),
             ),
           ),
           if (_pkceSession != null) ...[
@@ -568,6 +617,61 @@ class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
             ),
           ],
         ];
+    }
+  }
+
+  Future<void> _oneTapCloudLogin() async {
+    final clientId = _clientIdCtrl.text.trim();
+    if (clientId.isEmpty) {
+      setState(() => _error = '请先填写 OAuth Client ID');
+      return;
+    }
+
+    _syncRecommendedRedirectUri();
+    final redirectUri = _redirectUriCtrl.text.trim();
+    final name = _nameCtrl.text.trim();
+    final rootPath = _cloudRootCtrl.text.trim();
+
+    setState(() {
+      _submitting = true;
+      _error = null;
+      _pkceSession = null;
+    });
+
+    try {
+      final start = await widget.engine.startCloudOAuth(
+        kind: _kind,
+        name: name.isEmpty ? _kind.label : name,
+        clientId: clientId,
+        redirectUri: redirectUri,
+        rootPath: rootPath.isEmpty ? null : rootPath,
+      );
+
+      final callback = await widget.oauthAuthenticator.authenticate(
+        authorizeUrl: start.authorizeUrl,
+        redirectUri: redirectUri,
+      );
+
+      await widget.engine.completeCloudOAuth(
+        sessionId: start.sessionId,
+        returnedState: callback.state ?? start.state,
+        code: callback.code,
+      );
+
+      if (mounted) {
+        Navigator.pop(context);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _pkceSession = null;
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _submitting = false);
+      }
     }
   }
 

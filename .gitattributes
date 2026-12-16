@@ -1,0 +1,2 @@
+*.sh text eol=lf
+*.xcconfig text eol=lf

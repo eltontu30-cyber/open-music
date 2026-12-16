@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import '../models/music_models.dart';
 import '../src/rust/api.dart' as rust_api;
 import '../src/rust/frb_generated.dart';
+import 'oauth_bridge.dart';
 
 abstract class SecureTokenStore {
   Future<String?> read();
@@ -24,6 +25,68 @@ class RustVaultTokenStore implements SecureTokenStore {
 
   @override
   Future<void> write(String value) => rust_api.saveTokenVault(payload: value);
+}
+
+/// iOS Keychain-backed [SecureTokenStore] that persists encrypted cloud tokens
+/// in Apple Keychain (`Security.framework`) and mirrors them to the Rust vault
+/// so background 401 token refreshes inside Rust stay consistent across restarts.
+class IosKeychainTokenStore implements SecureTokenStore {
+  const IosKeychainTokenStore({
+    this.account = 'open_music_cloud_tokens_v1',
+    this.fallback = const RustVaultTokenStore(),
+  });
+
+  final String account;
+  final SecureTokenStore fallback;
+
+  @override
+  Future<String?> read() async {
+    String? keychainValue;
+    try {
+      keychainValue = await IosNativeBridge.keychainRead(account);
+    } catch (_) {
+      keychainValue = null;
+    }
+
+    String? vaultValue;
+    try {
+      vaultValue = await fallback.read();
+    } catch (_) {
+      vaultValue = null;
+    }
+
+    // Prefer the Rust vault when non-empty because Rust auto-persists 401
+    // refreshed tokens directly into it; sync any fresher vault payload back
+    // into iOS Keychain.
+    if (vaultValue != null && vaultValue.isNotEmpty) {
+      if (vaultValue != keychainValue) {
+        try {
+          await IosNativeBridge.keychainWrite(account, vaultValue);
+        } catch (_) {}
+      }
+      return vaultValue;
+    }
+
+    // Fall back to iOS Keychain (e.g. if app support files were cleared) and
+    // restore the local vault.
+    if (keychainValue != null && keychainValue.isNotEmpty) {
+      try {
+        await fallback.write(keychainValue);
+      } catch (_) {}
+      return keychainValue;
+    }
+    return null;
+  }
+
+  @override
+  Future<void> write(String value) async {
+    try {
+      await IosNativeBridge.keychainWrite(account, value);
+    } catch (_) {
+      // Keep vault fallback operational if Keychain is unavailable in tests.
+    }
+    await fallback.write(value);
+  }
 }
 
 class InMemorySecureTokenStore implements SecureTokenStore {
@@ -119,9 +182,16 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
 class RustFfiEngineClient extends OpenMusicEngineClient {
   RustFfiEngineClient._({
     SecureTokenStore? tokenStore,
-  }) : _tokenStore = tokenStore ?? const RustVaultTokenStore();
+  }) : _tokenStore = tokenStore ?? defaultTokenStore();
 
   static bool _rustLibInitialized = false;
+
+  static SecureTokenStore defaultTokenStore() {
+    if (!kIsWeb && Platform.isIOS) {
+      return const IosKeychainTokenStore();
+    }
+    return const RustVaultTokenStore();
+  }
 
   final SecureTokenStore _tokenStore;
   final List<MusicSource> _sources = [];
@@ -140,6 +210,15 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     if (kIsWeb) return null;
     if (Platform.isWindows) {
       return ExternalLibrary.open('ffi_bridge.dll');
+    }
+    if (Platform.isIOS) {
+      return ExternalLibrary.process(iKnowHowToUseIt: true);
+    }
+    if (Platform.isMacOS) {
+      return ExternalLibrary.open('libffi_bridge.dylib');
+    }
+    if (Platform.isAndroid || Platform.isLinux) {
+      return ExternalLibrary.open('libffi_bridge.so');
     }
     return null;
   }

@@ -1,0 +1,92 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Custom iOS Bundle Identifier (leave default or match your Google iOS OAuth client)'
+        required: false
+        default: 'dev.openmusic.openMusic'
+      enable_youtube:
+        description: 'Enable optional youtube-source plugin feature'
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'app/**'
+      - 'scripts/build_ios_rust.sh'
+      - '.github/workflows/ios-build.yml'
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Apply custom iOS Bundle ID (if specified)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_id != '' && inputs.bundle_id != 'dev.openmusic.openMusic' }}
+        env:
+          CUSTOM_BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          pbxproj = pathlib.Path("app/ios/Runner.xcodeproj/project.pbxproj")
+          text = pbxproj.read_text(encoding="utf-8")
+          custom = os.environ["CUSTOM_BUNDLE_ID"].strip()
+          text = text.replace("PRODUCT_BUNDLE_IDENTIFIER = dev.openmusic.openMusic;", f"PRODUCT_BUNDLE_IDENTIFIER = {custom};")
+          text = text.replace("PRODUCT_BUNDLE_IDENTIFIER = dev.openmusic.openMusic.RunnerTests;", f"PRODUCT_BUNDLE_IDENTIFIER = {custom}.RunnerTests;")
+          pbxproj.write_text(text, encoding="utf-8")
+          print(f"Updated iOS Bundle ID to {custom}")
+          PY
+
+      - name: Build Rust ffi-bridge staticlib for iOS (arm64)
+        run: |
+          if [[ "${{ github.event_name != 'workflow_dispatch' || inputs.enable_youtube }}" == "true" ]]; then
+            bash scripts/build_ios_rust.sh --device-only --youtube
+          else
+            bash scripts/build_ios_rust.sh --device-only
+          fi
+
+      - name: Fetch Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Build iOS Release (.app without code signing)
+        working-directory: app
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA for AltStore / SideStore / Sideloadly
+        working-directory: app/build/ios/iphoneos
+        run: |
+          rm -rf Payload OpenMusic-iOS-unsigned.ipa
+          mkdir -p Payload
+          cp -R Runner.app Payload/Runner.app
+          zip -qry OpenMusic-iOS-unsigned.ipa Payload
+          ls -lh OpenMusic-iOS-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMusic-iOS-unsigned-ipa
+          path: app/build/ios/iphoneos/OpenMusic-iOS-unsigned.ipa
+          retention-days: 14

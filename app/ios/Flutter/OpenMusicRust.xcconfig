@@ -1,0 +1,11 @@
+// Open Music Rust static library linking configuration for iOS.
+// Build `libffi_bridge.a` first via `scripts/build_ios_rust.sh`, which writes:
+//   - app/ios/Frameworks/iphoneos/libffi_bridge.a
+//   - app/ios/Frameworks/iphonesimulator/libffi_bridge.a
+//
+// `-force_load` + `DEAD_CODE_STRIPPING = NO` preserve all `frbgen_*` C-ABI
+// symbols so flutter_rust_bridge resolves them via `ExternalLibrary.process()`.
+OPEN_MUSIC_RUST_LIB[sdk=iphoneos*] = $(SRCROOT)/Frameworks/iphoneos/libffi_bridge.a
+OPEN_MUSIC_RUST_LIB[sdk=iphonesimulator*] = $(SRCROOT)/Frameworks/iphonesimulator/libffi_bridge.a
+DEAD_CODE_STRIPPING = NO
+OTHER_LDFLAGS = $(inherited) -force_load "$(OPEN_MUSIC_RUST_LIB)" -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -framework AVFoundation -framework Security -framework AuthenticationServices -framework SystemConfiguration -liconv -lc++
