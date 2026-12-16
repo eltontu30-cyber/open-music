@@ -90,6 +90,12 @@ Future<void> hydrateSourceTokens({
 Future<List<TokenHydrationEntryDto>> exportSourceTokens() =>
     RustLib.instance.api.crateApiExportSourceTokens();
 
+Future<void> saveTokenVault({required String payload}) =>
+    RustLib.instance.api.crateApiSaveTokenVault(payload: payload);
+
+Future<String?> loadTokenVault() =>
+    RustLib.instance.api.crateApiLoadTokenVault();
+
 Stream<ScanProgressDto> scanSource({required String sourceId}) =>
     RustLib.instance.api.crateApiScanSource(sourceId: sourceId);
 

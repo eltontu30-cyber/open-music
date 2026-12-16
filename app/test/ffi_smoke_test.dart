@@ -47,6 +47,13 @@ void _writeDemoWav(String filePath) {
 }
 
 void main() {
+  test('InMemorySecureTokenStore read/write round-trip', () async {
+    final store = InMemorySecureTokenStore();
+    expect(await store.read(), isNull);
+    await store.write('[{"source_id":"s1","token_json":"{}"}]');
+    expect(await store.read(), '[{"source_id":"s1","token_json":"{}"}]');
+  });
+
   test('RustFfiEngineClient smoke test against native ffi_bridge.dll', () async {
     final dllPath = _findFfiBridgeDll();
     if (dllPath == null) {
@@ -80,6 +87,17 @@ void main() {
 
       await client.deleteSource(client.sources.first.id);
       expect(client.tracks, isEmpty);
+
+      const vaultStore = RustVaultTokenStore();
+      await vaultStore.write('[{"source_id":"s1","token_json":"{}"}]');
+      expect(
+        await vaultStore.read(),
+        '[{"source_id":"s1","token_json":"{}"}]',
+      );
+      expect(
+        File(p.join(dataDir.path, 'cloud_tokens.vault')).existsSync(),
+        isTrue,
+      );
       client.dispose();
     } finally {
       try {

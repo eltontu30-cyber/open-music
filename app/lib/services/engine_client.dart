@@ -4,13 +4,39 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/music_models.dart';
 import '../src/rust/api.dart' as rust_api;
 import '../src/rust/frb_generated.dart';
+
+abstract class SecureTokenStore {
+  Future<String?> read();
+  Future<void> write(String value);
+}
+
+class RustVaultTokenStore implements SecureTokenStore {
+  const RustVaultTokenStore();
+
+  @override
+  Future<String?> read() => rust_api.loadTokenVault();
+
+  @override
+  Future<void> write(String value) => rust_api.saveTokenVault(payload: value);
+}
+
+class InMemorySecureTokenStore implements SecureTokenStore {
+  String? _value;
+
+  @override
+  Future<String?> read() async => _value;
+
+  @override
+  Future<void> write(String value) async {
+    _value = value;
+  }
+}
 
 /// Client interface matching `crates/ffi-bridge::OpenMusicApp`.
 ///
@@ -91,13 +117,12 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
 
 class RustFfiEngineClient extends OpenMusicEngineClient {
   RustFfiEngineClient._({
-    FlutterSecureStorage? secureStorage,
-  }) : _secureStorage = secureStorage ?? const FlutterSecureStorage();
+    SecureTokenStore? tokenStore,
+  }) : _tokenStore = tokenStore ?? const RustVaultTokenStore();
 
-  static const _tokenStorageKey = 'open_music_cloud_tokens_v1';
   static bool _rustLibInitialized = false;
 
-  final FlutterSecureStorage _secureStorage;
+  final SecureTokenStore _tokenStore;
   final List<MusicSource> _sources = [];
   final List<MusicTrack> _tracks = [];
   final List<MusicPlaylist> _playlists = [];
@@ -121,7 +146,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   static Future<RustFfiEngineClient> create({
     String? dataDir,
     ExternalLibrary? externalLibrary,
-    FlutterSecureStorage? secureStorage,
+    SecureTokenStore? tokenStore,
   }) async {
     if (!_rustLibInitialized) {
       final lib = externalLibrary ?? defaultExternalLibrary();
@@ -129,7 +154,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       _rustLibInitialized = true;
     }
 
-    final client = RustFfiEngineClient._(secureStorage: secureStorage);
+    final client = RustFfiEngineClient._(tokenStore: tokenStore);
     final resolvedDir = dataDir ??
         p.join((await getApplicationSupportDirectory()).path, 'open_music');
     await rust_api.initApp(dataDir: resolvedDir);
@@ -229,7 +254,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   Future<void> _hydrateTokensFromStorage() async {
     try {
-      final raw = await _secureStorage.read(key: _tokenStorageKey);
+      final raw = await _tokenStore.read();
       if (raw == null || raw.isEmpty) return;
       final list = (jsonDecode(raw) as List<dynamic>)
           .cast<Map<String, dynamic>>()
@@ -244,7 +269,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
         await rust_api.hydrateSourceTokens(entries: list);
       }
     } catch (_) {
-      // Secure storage may be unavailable in headless environments.
+      // Secure token store may be unavailable in headless environments.
     }
   }
 
@@ -256,12 +281,9 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
             (e) => {'source_id': e.sourceId, 'token_json': e.tokenJson},
           )
           .toList();
-      await _secureStorage.write(
-        key: _tokenStorageKey,
-        value: jsonEncode(payload),
-      );
+      await _tokenStore.write(jsonEncode(payload));
     } catch (_) {
-      // Ignore secure storage unavailability on headless targets.
+      // Ignore secure token store unavailability on headless targets.
     }
   }
 

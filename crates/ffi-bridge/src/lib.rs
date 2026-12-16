@@ -6,6 +6,7 @@
 pub mod api;
 pub mod cloud;
 mod frb_generated;
+mod secure_store;
 #[cfg(feature = "youtube-source")]
 pub mod youtube;
 
@@ -49,6 +50,8 @@ pub enum AppError {
     NotFound(String),
     #[error("invalid config: {0}")]
     InvalidConfig(String),
+    #[error("secure store error: {0}")]
+    SecureStore(String),
 }
 
 #[cfg(feature = "youtube-source")]
@@ -138,6 +141,7 @@ struct OpenMusicAppInner {
     db: Arc<LibraryDb>,
     scanner: MetadataScanner,
     audio: Arc<AudioEngine>,
+    data_dir: PathBuf,
     cache_dir: PathBuf,
     queue: Mutex<PlaybackQueue>,
     app_events_tx: broadcast::Sender<AppPlaybackEvent>,
@@ -180,6 +184,7 @@ impl OpenMusicApp {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, AppError> {
         let base = data_dir.as_ref();
         std::fs::create_dir_all(base).map_err(StorageError::Io)?;
+        let data_dir = base.to_path_buf();
         let db = Arc::new(LibraryDb::open(
             base.join("library.db"),
             base.join("artwork"),
@@ -197,6 +202,7 @@ impl OpenMusicApp {
                 db,
                 scanner,
                 audio,
+                data_dir,
                 cache_dir,
                 queue: Mutex::new(PlaybackQueue::default()),
                 app_events_tx,
@@ -513,6 +519,14 @@ impl OpenMusicApp {
             }
         }
         Ok(out)
+    }
+
+    pub fn save_token_vault(&self, payload: &str) -> Result<(), AppError> {
+        secure_store::write_vault(&self.inner.data_dir, payload).map_err(AppError::SecureStore)
+    }
+
+    pub fn load_token_vault(&self) -> Result<Option<String>, AppError> {
+        secure_store::read_vault(&self.inner.data_dir).map_err(AppError::SecureStore)
     }
 
     // ========================================================================

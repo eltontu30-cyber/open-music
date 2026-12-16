@@ -583,6 +583,16 @@ pub async fn export_source_tokens() -> Result<Vec<TokenHydrationEntryDto>, Strin
         .map_err(|e| e.to_string())
 }
 
+pub async fn save_token_vault(payload: String) -> Result<(), String> {
+    let app = require_app()?;
+    app.save_token_vault(&payload).map_err(|e| e.to_string())
+}
+
+pub async fn load_token_vault() -> Result<Option<String>, String> {
+    let app = require_app()?;
+    app.load_token_vault().map_err(|e| e.to_string())
+}
+
 pub async fn scan_source(
     source_id: String,
     sink: StreamSink<ScanProgressDto>,
