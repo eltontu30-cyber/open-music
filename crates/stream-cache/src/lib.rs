@@ -1,0 +1,526 @@
+//! Chunked Range streaming cache (for playback) and in-memory sparse range reader (for metadata scanning).
+
+use core_model::{FileSystemSource, SourceError};
+use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
+
+pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
+pub const DEFAULT_PREFETCH_CHUNKS: usize = 3;
+pub const DEFAULT_SPARSE_PAGE_SIZE: usize = 64 * 1024; // 64 KiB
+
+#[derive(Debug, Error)]
+pub enum CacheError {
+    #[error("source error: {0}")]
+    Source(#[from] SourceError),
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("unknown content length for path: {0}")]
+    UnknownLength(String),
+}
+
+// ============================================================================
+// 1. Chunked Disk Stream Cache (Play-while-downloading + Prefetch + Seek Cancel)
+// ============================================================================
+
+struct ChunkState {
+    present: Vec<bool>,
+    in_flight: HashMap<usize, Arc<tokio::sync::Notify>>,
+    prefetch_cancel: CancellationToken,
+    cached_bytes: u64,
+}
+
+pub struct ChunkedStreamCache {
+    source: Arc<dyn FileSystemSource>,
+    remote_key: String,
+    total_size: u64,
+    chunk_size: usize,
+    prefetch_count: usize,
+    cache_path: PathBuf,
+    file: Mutex<File>,
+    state: Mutex<ChunkState>,
+    cached_bytes_atomic: AtomicU64,
+}
+
+impl ChunkedStreamCache {
+    pub fn open(
+        source: Arc<dyn FileSystemSource>,
+        remote_key: String,
+        total_size: u64,
+        cache_path: impl AsRef<Path>,
+        chunk_size: usize,
+        prefetch_count: usize,
+    ) -> Result<Arc<Self>, CacheError> {
+        let cache_path = cache_path.as_ref().to_path_buf();
+        if let Some(parent) = cache_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&cache_path)?;
+        file.set_len(total_size)?;
+
+        let num_chunks = if total_size == 0 {
+            0
+        } else {
+            ((total_size - 1) / (chunk_size as u64) + 1) as usize
+        };
+
+        Ok(Arc::new(Self {
+            source,
+            remote_key,
+            total_size,
+            chunk_size,
+            prefetch_count,
+            cache_path,
+            file: Mutex::new(file),
+            state: Mutex::new(ChunkState {
+                present: vec![false; num_chunks],
+                in_flight: HashMap::new(),
+                prefetch_cancel: CancellationToken::new(),
+                cached_bytes: 0,
+            }),
+            cached_bytes_atomic: AtomicU64::new(0),
+        }))
+    }
+
+    pub fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    pub fn cached_bytes(&self) -> u64 {
+        self.cached_bytes_atomic.load(Ordering::Relaxed)
+    }
+
+    pub fn cache_path(&self) -> &Path {
+        &self.cache_path
+    }
+
+    pub fn is_complete(&self) -> bool {
+        let st = self.state.lock();
+        st.present.iter().all(|&b| b)
+    }
+
+    /// Cancel any in-flight sequential prefetches (called on Seek).
+    pub fn cancel_prefetch(&self) {
+        let mut st = self.state.lock();
+        st.prefetch_cancel.cancel();
+        st.prefetch_cancel = CancellationToken::new();
+    }
+
+    /// Ensure a single chunk is present on disk, deduplicating concurrent fetches.
+    pub async fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), CacheError> {
+        loop {
+            let notify_opt = {
+                let mut st = self.state.lock();
+                if chunk_idx >= st.present.len() {
+                    return Ok(());
+                }
+                if st.present[chunk_idx] {
+                    return Ok(());
+                }
+                if let Some(existing) = st.in_flight.get(&chunk_idx) {
+                    Some(existing.clone())
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    st.in_flight.insert(chunk_idx, notify);
+                    None
+                }
+            };
+
+            if let Some(notify) = notify_opt {
+                notify.notified().await;
+                continue;
+            }
+
+            // We own fetching this chunk
+            let offset = (chunk_idx as u64) * (self.chunk_size as u64);
+            let expected_len = (self.chunk_size as u64).min(self.total_size.saturating_sub(offset));
+
+            let fetch_res = self
+                .source
+                .read_range(&self.remote_key, offset, expected_len)
+                .await;
+
+            match fetch_res {
+                Ok(data) => {
+                    let written_len = data.len() as u64;
+                    {
+                        let mut f = self.file.lock();
+                        f.seek(SeekFrom::Start(offset))?;
+                        f.write_all(&data)?;
+                    }
+                    let mut st = self.state.lock();
+                    if !st.present[chunk_idx] {
+                        st.present[chunk_idx] = true;
+                        st.cached_bytes += written_len;
+                        self.cached_bytes_atomic
+                            .store(st.cached_bytes, Ordering::Relaxed);
+                    }
+                    if let Some(notify) = st.in_flight.remove(&chunk_idx) {
+                        notify.notify_waiters();
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    let mut st = self.state.lock();
+                    if let Some(notify) = st.in_flight.remove(&chunk_idx) {
+                        notify.notify_waiters();
+                    }
+                    return Err(CacheError::Source(err));
+                }
+            }
+        }
+    }
+
+    /// Spawn background prefetch for chunks `(start_chunk .. start_chunk + prefetch_count)`.
+    pub fn trigger_prefetch(self: &Arc<Self>, start_chunk: usize, rt: &Handle) {
+        if self.prefetch_count == 0 {
+            return;
+        }
+        let (cancel, total_chunks) = {
+            let st = self.state.lock();
+            (st.prefetch_cancel.clone(), st.present.len())
+        };
+        let end_chunk = (start_chunk + self.prefetch_count).min(total_chunks);
+        if start_chunk >= end_chunk {
+            return;
+        }
+        let this = Arc::clone(self);
+        rt.spawn(async move {
+            for idx in start_chunk..end_chunk {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let already = { this.state.lock().present[idx] };
+                if already {
+                    continue;
+                }
+                let fut = this.ensure_chunk(idx);
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = fut => {
+                        if let Err(e) = res {
+                            tracing::debug!("prefetch chunk {idx} failed: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CacheError> {
+        if offset >= self.total_size || buf.is_empty() {
+            return Ok(0);
+        }
+        let to_read = (buf.len() as u64).min(self.total_size - offset) as usize;
+        let first_chunk = (offset / (self.chunk_size as u64)) as usize;
+        let last_chunk = ((offset + to_read as u64 - 1) / (self.chunk_size as u64)) as usize;
+
+        for idx in first_chunk..=last_chunk {
+            self.ensure_chunk(idx).await?;
+        }
+
+        let mut f = self.file.lock();
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(&mut buf[..to_read])?;
+        Ok(to_read)
+    }
+}
+
+/// Synchronous `Read + Seek` adapter over `ChunkedStreamCache` for Symphonia.
+/// Must be used from a dedicated OS thread (not inside a Tokio async worker thread).
+pub struct CachedStreamReader {
+    cache: Arc<ChunkedStreamCache>,
+    rt: Handle,
+    pos: u64,
+}
+
+impl CachedStreamReader {
+    pub fn new(cache: Arc<ChunkedStreamCache>, rt: Handle) -> Self {
+        Self { cache, rt, pos: 0 }
+    }
+
+    pub fn cache(&self) -> &Arc<ChunkedStreamCache> {
+        &self.cache
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        self.cache.total_size()
+    }
+}
+
+impl Read for CachedStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self
+            .rt
+            .block_on(self.cache.read_at(self.pos, buf))
+            .map_err(io::Error::other)?;
+        self.pos += n as u64;
+        let next_chunk = (self.pos / (self.cache.chunk_size as u64)) as usize + 1;
+        self.cache.trigger_prefetch(next_chunk, &self.rt);
+        Ok(n)
+    }
+}
+
+impl Seek for CachedStreamReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let new_pos: i64 = match style {
+            SeekFrom::Start(o) => o as i64,
+            SeekFrom::End(delta) => (self.cache.total_size() as i64) + delta,
+            SeekFrom::Current(delta) => (self.pos as i64) + delta,
+        };
+        if new_pos < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot seek before start of stream",
+            ));
+        }
+        let target = (new_pos as u64).min(self.cache.total_size());
+        if target.abs_diff(self.pos) > (self.cache.chunk_size as u64) {
+            self.cache.cancel_prefetch();
+        }
+        self.pos = target;
+        Ok(self.pos)
+    }
+}
+
+// ============================================================================
+// 2. Sparse Range Reader (In-Memory Page Cache for Fast Remote Tag Scanning)
+// ============================================================================
+
+/// Lightweight `Read + Seek` reader backed by HTTP Range requests and a small LRU page cache.
+/// Designed for `lofty` metadata extraction without downloading full remote audio files.
+pub struct SparseRangeReader {
+    source: Arc<dyn FileSystemSource>,
+    remote_key: String,
+    total_size: u64,
+    page_size: usize,
+    max_pages: usize,
+    rt: Handle,
+    pos: u64,
+    pages: HashMap<u64, Vec<u8>>,
+    lru: VecDeque<u64>,
+    bytes_fetched: u64,
+}
+
+impl SparseRangeReader {
+    pub fn new(
+        source: Arc<dyn FileSystemSource>,
+        remote_key: String,
+        total_size: u64,
+        rt: Handle,
+    ) -> Self {
+        Self {
+            source,
+            remote_key,
+            total_size,
+            page_size: DEFAULT_SPARSE_PAGE_SIZE,
+            max_pages: 16,
+            rt,
+            pos: 0,
+            pages: HashMap::new(),
+            lru: VecDeque::new(),
+            bytes_fetched: 0,
+        }
+    }
+
+    pub fn bytes_fetched(&self) -> u64 {
+        self.bytes_fetched
+    }
+
+    fn fetch_page(&mut self, page_idx: u64) -> io::Result<&[u8]> {
+        if !self.pages.contains_key(&page_idx) {
+            let offset = page_idx * (self.page_size as u64);
+            let len = (self.page_size as u64).min(self.total_size.saturating_sub(offset));
+            let data = self
+                .rt
+                .block_on(self.source.read_range(&self.remote_key, offset, len))
+                .map_err(io::Error::other)?;
+            self.bytes_fetched += data.len() as u64;
+            if self.pages.len() >= self.max_pages {
+                if let Some(oldest) = self.lru.pop_front() {
+                    self.pages.remove(&oldest);
+                }
+            }
+            self.pages.insert(page_idx, data.to_vec());
+            self.lru.push_back(page_idx);
+        }
+        Ok(self.pages.get(&page_idx).unwrap().as_slice())
+    }
+}
+
+impl Read for SparseRangeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.total_size || buf.is_empty() {
+            return Ok(0);
+        }
+        let mut total_read = 0usize;
+        while total_read < buf.len() && self.pos < self.total_size {
+            let page_idx = self.pos / (self.page_size as u64);
+            let page_offset = (self.pos % (self.page_size as u64)) as usize;
+            let page = self.fetch_page(page_idx)?;
+            if page_offset >= page.len() {
+                break;
+            }
+            let avail = page.len() - page_offset;
+            let to_copy = avail.min(buf.len() - total_read);
+            buf[total_read..total_read + to_copy]
+                .copy_from_slice(&page[page_offset..page_offset + to_copy]);
+            self.pos += to_copy as u64;
+            total_read += to_copy;
+        }
+        Ok(total_read)
+    }
+}
+
+impl Seek for SparseRangeReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let new_pos: i64 = match style {
+            SeekFrom::Start(o) => o as i64,
+            SeekFrom::End(delta) => (self.total_size as i64) + delta,
+            SeekFrom::Current(delta) => (self.pos as i64) + delta,
+        };
+        if new_pos < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot seek before start of stream",
+            ));
+        }
+        self.pos = (new_pos as u64).min(self.total_size);
+        Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use core_model::{RemoteEntry, SourceId, SourceKind};
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::tempdir;
+
+    struct MockSource {
+        id: SourceId,
+        data: Vec<u8>,
+        range_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FileSystemSource for MockSource {
+        fn source_id(&self) -> &SourceId {
+            &self.id
+        }
+        fn kind(&self) -> SourceKind {
+            SourceKind::WebDav
+        }
+        async fn test_connection(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        async fn list_dir(&self, _path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+            Ok(vec![])
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+            Ok(RemoteEntry {
+                path: path.to_string(),
+                name: "test.flac".to_string(),
+                is_dir: false,
+                size: Some(self.data.len() as u64),
+                etag: None,
+                mtime: None,
+                content_type: None,
+            })
+        }
+        async fn read_range(&self, _path: &str, offset: u64, len: u64) -> Result<Bytes, SourceError> {
+            self.range_calls.fetch_add(1, Ordering::SeqCst);
+            let start = offset as usize;
+            let end = (start + len as usize).min(self.data.len());
+            if start >= self.data.len() {
+                return Ok(Bytes::new());
+            }
+            Ok(Bytes::copy_from_slice(&self.data[start..end]))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chunked_cache_read_seek_and_reuse() {
+        let dir = tempdir().unwrap();
+        let payload: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let source = Arc::new(MockSource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            range_calls: AtomicUsize::new(0),
+        });
+
+        let cache = ChunkedStreamCache::open(
+            source.clone(),
+            "/track.flac".into(),
+            payload.len() as u64,
+            dir.path().join("track.cache"),
+            64 * 1024,
+            2,
+        )
+        .unwrap();
+
+        let rt = Handle::current();
+        let mut reader = CachedStreamReader::new(cache.clone(), rt);
+
+        let result = tokio::task::spawn_blocking(move || {
+            let mut head = vec![0u8; 4096];
+            reader.read_exact(&mut head).unwrap();
+            assert_eq!(&head[..], &payload[..4096]);
+
+            // Seek near end
+            reader.seek(SeekFrom::End(-1024)).unwrap();
+            let mut tail = vec![0u8; 1024];
+            reader.read_exact(&mut tail).unwrap();
+            assert_eq!(&tail[..], &payload[payload.len() - 1024..]);
+
+            // Re-read head (must hit disk cache)
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            let mut head2 = vec![0u8; 4096];
+            reader.read_exact(&mut head2).unwrap();
+            assert_eq!(&head2[..], &payload[..4096]);
+        })
+        .await;
+        result.unwrap();
+        assert!(cache.cached_bytes() >= 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn test_sparse_range_reader_avoids_full_download() {
+        let payload = vec![42u8; 5 * 1024 * 1024]; // 5 MiB simulated FLAC
+        let source = Arc::new(MockSource {
+            id: SourceId::new(),
+            data: payload,
+            range_calls: AtomicUsize::new(0),
+        });
+        let rt = Handle::current();
+        let fetched = tokio::task::spawn_blocking(move || {
+            let mut reader = SparseRangeReader::new(source, "/big.flac".into(), 5 * 1024 * 1024, rt);
+            let mut header = [0u8; 512];
+            reader.read_exact(&mut header).unwrap();
+            reader.seek(SeekFrom::End(-128)).unwrap();
+            let mut footer = [0u8; 128];
+            reader.read_exact(&mut footer).unwrap();
+            reader.bytes_fetched()
+        })
+        .await
+        .unwrap();
+
+        // Only 2 pages (<= 128 KiB) fetched out of 5 MiB!
+        assert!(fetched <= 2 * DEFAULT_SPARSE_PAGE_SIZE as u64);
+    }
+}

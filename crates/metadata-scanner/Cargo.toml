@@ -1,0 +1,20 @@
+[package]
+name = "metadata-scanner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Incremental audio library scanner using lofty over SparseRangeReader"
+
+[dependencies]
+chrono.workspace = true
+core-model.workspace = true
+lofty.workspace = true
+storage-db.workspace = true
+stream-cache.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+source-local.workspace = true
+tempfile.workspace = true

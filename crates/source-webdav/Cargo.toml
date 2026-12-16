@@ -1,0 +1,19 @@
+[package]
+name = "source-webdav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebDAV FileSystemSource adapter (PROPFIND + HTTP Range GET over pure-Rust rustls)"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+core-model.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true

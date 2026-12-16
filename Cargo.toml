@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-model",
+    "crates/storage-db",
+    "crates/stream-cache",
+    "crates/metadata-scanner",
+    "crates/audio-engine",
+    "crates/source-local",
+    "crates/source-webdav",
+    "crates/ffi-bridge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal crates
+core-model = { path = "crates/core-model" }
+storage-db = { path = "crates/storage-db" }
+stream-cache = { path = "crates/stream-cache" }
+metadata-scanner = { path = "crates/metadata-scanner" }
+audio-engine = { path = "crates/audio-engine" }
+source-local = { path = "crates/source-local" }
+source-webdav = { path = "crates/source-webdav" }
+
+# Async & core utilities
+async-trait = "0.1"
+bytes = "1.7"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+parking_lot = "0.12"
+blake3 = "1.5"
+url = "2.5"
+
+# Networking (pure Rust TLS — never OpenSSL)
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+quick-xml = "0.37"
+
+# Storage
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+
+# Audio & Metadata (pure Rust)
+symphonia = { version = "0.5", features = ["all"] }
+lofty = "0.22"
+cpal = "0.15"
+ringbuf = "0.4"
+
+# Dev / testing
+tempfile = "3.14"
+axum = "0.7"

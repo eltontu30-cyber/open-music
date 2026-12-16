@@ -1,0 +1,26 @@
+[package]
+name = "ffi-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified async facade ready for flutter_rust_bridge connecting Flutter UI to Open Music Rust core"
+
+[dependencies]
+audio-engine.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+metadata-scanner.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+source-local.workspace = true
+source-webdav.workspace = true
+storage-db.workspace = true
+stream-cache.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
