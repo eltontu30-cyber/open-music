@@ -10,7 +10,9 @@ use chrono::{DateTime, Duration, Utc};
 use core_model::{
     CatalogPlaylist, CatalogSource, CatalogTrack, ResolvedStream, SourceError, SourceId, SourceKind,
 };
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_LANGUAGE, RANGE, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_LANGUAGE, COOKIE, RANGE, USER_AGENT,
+};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -20,8 +22,43 @@ use url::Url;
 const DEFAULT_BASE_URL: &str = "https://www.youtube.com";
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const DEFAULT_IOS_USER_AGENT: &str =
-    "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)";
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const DEFAULT_ANDROID_USER_AGENT: &str =
+    "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
+const DEFAULT_CONSENT_COOKIE: &str = "SOCS=CAI";
 const MAX_CONTINUATION_PAGES: usize = 50;
+
+#[derive(Debug, Clone, Copy)]
+struct InnerTubeClientProfile {
+    client_name: &'static str,
+    client_version: &'static str,
+    user_agent: &'static str,
+    os_name: &'static str,
+    os_version: &'static str,
+    device_model: Option<&'static str>,
+    android_sdk_version: Option<u32>,
+}
+
+const INNERTUBE_PLAYER_PROFILES: &[InnerTubeClientProfile] = &[
+    InnerTubeClientProfile {
+        client_name: "IOS",
+        client_version: "20.10.4",
+        user_agent: DEFAULT_IOS_USER_AGENT,
+        os_name: "iOS",
+        os_version: "18.3.2.22D82",
+        device_model: Some("iPhone16,2"),
+        android_sdk_version: None,
+    },
+    InnerTubeClientProfile {
+        client_name: "ANDROID",
+        client_version: "20.10.38",
+        user_agent: DEFAULT_ANDROID_USER_AGENT,
+        os_name: "Android",
+        os_version: "14",
+        device_model: None,
+        android_sdk_version: Some(34),
+    },
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YouTubeConfig {
@@ -329,7 +366,7 @@ impl YouTubeSource {
             "context": {
                 "client": {
                     "clientName": "WEB",
-                    "clientVersion": "2.20241126.01.00",
+                    "clientVersion": "2.20260101.00.00",
                     "hl": "en",
                     "gl": "US"
                 }
@@ -342,6 +379,7 @@ impl YouTubeSource {
             .post(url)
             .header(USER_AGENT, &self.user_agent)
             .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(COOKIE, DEFAULT_CONSENT_COOKIE)
             .json(&body)
             .send()
             .await
@@ -362,36 +400,67 @@ impl YouTubeSource {
         }
     }
 
+    fn effective_stream_user_agent<'a>(&'a self, fallback: &'a str) -> &'a str {
+        match self
+            .config
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(custom) => custom,
+            None => fallback,
+        }
+    }
+
     async fn fetch_innertube_player(
         &self,
         video_id: &str,
         api_key: Option<&str>,
+        visitor_data: Option<&str>,
+        profile: InnerTubeClientProfile,
     ) -> Result<Value, SourceError> {
         let query: Vec<(&str, &str)> = match api_key {
             Some(k) if !k.is_empty() => vec![("key", k)],
             _ => vec![],
         };
         let url = self.endpoint("youtubei/v1/player", &query)?;
+        let mut client_obj = serde_json::Map::new();
+        client_obj.insert("clientName".into(), json!(profile.client_name));
+        client_obj.insert("clientVersion".into(), json!(profile.client_version));
+        client_obj.insert("osName".into(), json!(profile.os_name));
+        client_obj.insert("osVersion".into(), json!(profile.os_version));
+        client_obj.insert("hl".into(), json!("en"));
+        client_obj.insert("gl".into(), json!("US"));
+        if let Some(vd) = visitor_data.filter(|s| !s.is_empty()) {
+            client_obj.insert("visitorData".into(), json!(vd));
+        }
+        if let Some(model) = profile.device_model {
+            client_obj.insert("deviceModel".into(), json!(model));
+        }
+        if let Some(sdk) = profile.android_sdk_version {
+            client_obj.insert("androidSdkVersion".into(), json!(sdk));
+        }
+
         let body = json!({
             "context": {
-                "client": {
-                    "clientName": "IOS",
-                    "clientVersion": "19.29.1",
-                    "deviceModel": "iPhone16,2",
-                    "hl": "en",
-                    "gl": "US"
-                }
+                "client": Value::Object(client_obj)
             },
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true
         });
 
-        let resp = self
+        let ua = self.effective_stream_user_agent(profile.user_agent);
+        let mut req = self
             .client
             .post(url)
-            .header(USER_AGENT, DEFAULT_IOS_USER_AGENT)
-            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(USER_AGENT, ua)
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        if let Some(vd) = visitor_data.filter(|s| !s.is_empty()) {
+            req = req.header("X-Goog-Visitor-Id", vd);
+        }
+        let resp = req
             .json(&body)
             .send()
             .await
@@ -403,7 +472,8 @@ impl YouTubeSource {
             }
             StatusCode::NOT_FOUND => Err(SourceError::NotFound(video_id.to_string())),
             s if !s.is_success() => Err(SourceError::Network(format!(
-                "player endpoint failed: HTTP {s}"
+                "player endpoint ({} {}) failed: HTTP {s}",
+                profile.client_name, profile.client_version
             ))),
             _ => resp
                 .json::<Value>()
@@ -432,6 +502,7 @@ impl CatalogSource for YouTubeSource {
             .get(url)
             .header(USER_AGENT, &self.user_agent)
             .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(COOKIE, DEFAULT_CONSENT_COOKIE)
             .send()
             .await
             .map_err(|e| SourceError::Network(e.to_string()))?;
@@ -505,11 +576,13 @@ impl CatalogSource for YouTubeSource {
             .get(watch_url)
             .header(USER_AGENT, &self.user_agent)
             .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(COOKIE, DEFAULT_CONSENT_COOKIE)
             .send()
             .await;
 
         let mut watch_player_json: Option<Value> = None;
         let mut api_key: Option<String> = None;
+        let mut visitor_data: Option<String> = None;
         let mut watch_error: Option<SourceError> = None;
 
         match watch_resp {
@@ -526,6 +599,7 @@ impl CatalogSource for YouTubeSource {
                         .await
                         .map_err(|e| SourceError::Network(e.to_string()))?;
                     api_key = extract_innertube_api_key(&body);
+                    visitor_data = extract_visitor_data(&body);
                     if body.trim_start().starts_with('{') {
                         watch_player_json = serde_json::from_str(&body).ok();
                     } else {
@@ -547,30 +621,51 @@ impl CatalogSource for YouTubeSource {
             }
         }
 
-        // Fall back to InnerTube /youtubei/v1/player (handles ciphered WEB responses or player-only mocks).
-        match self
-            .fetch_innertube_player(&video_id, api_key.as_deref())
-            .await
-        {
-            Ok(player) => {
-                if let Some(stream) = try_build_resolved_stream(&player, &self.user_agent)? {
-                    return Ok(stream);
+        // Fall back across InnerTube mobile profiles (IOS -> ANDROID) which
+        // return direct playable M4A/AAC streams when WEB watch responses omit
+        // or cipher direct URLs.
+        let mut last_player_json: Option<Value> = None;
+        let mut last_innertube_err: Option<SourceError> = None;
+        for &profile in INNERTUBE_PLAYER_PROFILES {
+            match self
+                .fetch_innertube_player(
+                    &video_id,
+                    api_key.as_deref(),
+                    visitor_data.as_deref(),
+                    profile,
+                )
+                .await
+            {
+                Ok(player) => {
+                    let stream_ua = self.effective_stream_user_agent(profile.user_agent);
+                    if let Some(stream) = try_build_resolved_stream(&player, stream_ua)? {
+                        return Ok(stream);
+                    }
+                    last_player_json = Some(player);
                 }
-                check_playability_status(&player, &video_id)?;
-                Err(SourceError::NotFound(format!(
-                    "no direct playable audio format for video {video_id}"
-                )))
-            }
-            Err(innertube_err) => {
-                if let Some(ref player) = watch_player_json {
-                    check_playability_status(player, &video_id)?;
+                Err(err) => {
+                    last_innertube_err = Some(err);
                 }
-                if let Some(err) = watch_error {
-                    return Err(err);
-                }
-                Err(innertube_err)
             }
         }
+
+        if let Some(ref player) = last_player_json {
+            check_playability_status(player, &video_id)?;
+            return Err(SourceError::NotFound(format!(
+                "no direct playable audio format for video {video_id}"
+            )));
+        }
+        if let Some(ref player) = watch_player_json {
+            check_playability_status(player, &video_id)?;
+        }
+        if let Some(err) = watch_error {
+            return Err(err);
+        }
+        Err(last_innertube_err.unwrap_or_else(|| {
+            SourceError::NotFound(format!(
+                "no direct playable audio format for video {video_id}"
+            ))
+        }))
     }
 }
 
@@ -623,15 +718,23 @@ fn parse_video_id(item_key: &str) -> Result<String, SourceError> {
 }
 
 fn extract_innertube_api_key(html: &str) -> Option<String> {
-    let marker = "\"INNERTUBE_API_KEY\":\"";
+    extract_quoted_field(html, "\"INNERTUBE_API_KEY\":\"")
+}
+
+fn extract_visitor_data(html: &str) -> Option<String> {
+    extract_quoted_field(html, "\"VISITOR_DATA\":\"")
+        .or_else(|| extract_quoted_field(html, "\"visitorData\":\""))
+}
+
+fn extract_quoted_field(html: &str, marker: &str) -> Option<String> {
     let start = html.find(marker)? + marker.len();
     let rest = &html[start..];
     let end = rest.find('"')?;
-    let key = &rest[..end];
-    if key.is_empty() {
+    let val = &rest[..end];
+    if val.is_empty() {
         None
     } else {
-        Some(key.to_string())
+        Some(val.to_string())
     }
 }
 
@@ -713,6 +816,8 @@ fn parse_playlist_initial_data(
     let name = first_non_empty(&[
         data.pointer("/metadata/playlistMetadataRenderer/title")
             .and_then(extract_text),
+        data.pointer("/header/pageHeaderRenderer/pageTitle")
+            .and_then(extract_text),
         data.pointer("/header/playlistHeaderRenderer/title")
             .and_then(extract_text),
         data.pointer("/header/musicDetailHeaderRenderer/title")
@@ -768,6 +873,10 @@ fn parse_playlist_initial_data(
 }
 
 fn find_playlist_items_array(value: &Value) -> Option<&Vec<Value>> {
+    find_legacy_playlist_items_array(value).or_else(|| find_lockup_playlist_items_array(value))
+}
+
+fn find_legacy_playlist_items_array(value: &Value) -> Option<&Vec<Value>> {
     match value {
         Value::Object(map) => {
             if let Some(renderer) = map.get("playlistVideoListRenderer") {
@@ -786,7 +895,7 @@ fn find_playlist_items_array(value: &Value) -> Option<&Vec<Value>> {
                 }
             }
             for child in map.values() {
-                if let Some(found) = find_playlist_items_array(child) {
+                if let Some(found) = find_legacy_playlist_items_array(child) {
                     return Some(found);
                 }
             }
@@ -794,7 +903,39 @@ fn find_playlist_items_array(value: &Value) -> Option<&Vec<Value>> {
         }
         Value::Array(arr) => {
             for child in arr {
-                if let Some(found) = find_playlist_items_array(child) {
+                if let Some(found) = find_legacy_playlist_items_array(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_lockup_playlist_items_array(value: &Value) -> Option<&Vec<Value>> {
+    match value {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("itemSectionRenderer") {
+                if let Some(contents) = renderer.get("contents").and_then(Value::as_array) {
+                    if contents
+                        .iter()
+                        .any(|item| item.get("lockupViewModel").is_some())
+                    {
+                        return Some(contents);
+                    }
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_lockup_playlist_items_array(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(found) = find_lockup_playlist_items_array(child) {
                     return Some(found);
                 }
             }
@@ -844,19 +985,103 @@ fn parse_playlist_items(
             if let Some(track) = parse_playlist_video_renderer(video) {
                 tracks.push(track);
             }
+        } else if let Some(lockup) = item.get("lockupViewModel") {
+            if let Some(track) = parse_lockup_view_model(lockup) {
+                tracks.push(track);
+            }
         } else if let Some(music_item) = item.get("musicResponsiveListItemRenderer") {
             if let Some(track) = parse_music_list_item(music_item) {
                 tracks.push(track);
             }
-        } else if let Some(token) = item
-            .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
-            .and_then(Value::as_str)
+        } else if let Some(token) = extract_continuation_token(item) {
+            *continuation = Some(token);
+        }
+    }
+}
+
+fn extract_continuation_token(item: &Value) -> Option<String> {
+    let candidates = [
+        item.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token"),
+        item.pointer(
+            "/continuationItemViewModel/continuationCommand/innertubeCommand/continuationCommand/token",
+        ),
+        item.pointer("/continuationItemViewModel/continuationCommand/token"),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_lockup_view_model(v: &Value) -> Option<CatalogTrack> {
+    if let Some(content_type) = v.get("contentType").and_then(Value::as_str) {
+        if !content_type.is_empty() && content_type != "LOCKUP_CONTENT_TYPE_VIDEO" {
+            return None;
+        }
+    }
+
+    let video_id = first_non_empty(&[
+        v.get("contentId").and_then(extract_text),
+        v.pointer("/rendererContext/commandContext/onTap/innertubeCommand/watchEndpoint/videoId")
+            .and_then(extract_text),
+    ])?;
+    if !is_valid_id(&video_id) {
+        return None;
+    }
+
+    let title = first_non_empty(&[
+        v.pointer("/metadata/lockupMetadataViewModel/title")
+            .and_then(extract_text),
+        v.pointer("/metadata/lockupMetadataViewModel/title/content")
+            .and_then(extract_text),
+    ])
+    .unwrap_or_else(|| video_id.clone());
+
+    let artist = v
+        .pointer("/metadata/lockupMetadataViewModel/metadata/contentMetadataViewModel/metadataRows/0/metadataParts/0/text")
+        .and_then(extract_text);
+
+    let duration_ms = extract_lockup_duration_ms(v);
+
+    let thumbnail_url = v
+        .pointer("/contentImage/thumbnailViewModel/image/sources")
+        .and_then(extract_best_thumbnail);
+
+    Some(CatalogTrack {
+        item_key: video_id,
+        title,
+        artist,
+        album: None,
+        duration_ms,
+        thumbnail_url,
+    })
+}
+
+fn extract_lockup_duration_ms(v: &Value) -> Option<u64> {
+    let overlays = v
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)?;
+    for overlay in overlays {
+        if let Some(badges) = overlay
+            .pointer("/thumbnailBottomOverlayViewModel/badges")
+            .and_then(Value::as_array)
         {
-            if !token.is_empty() {
-                *continuation = Some(token.to_string());
+            for badge in badges {
+                if let Some(text) = badge
+                    .pointer("/thumbnailBadgeViewModel/text")
+                    .and_then(extract_text)
+                {
+                    if let Some(ms) = parse_clock_duration_ms(&text) {
+                        return Some(ms);
+                    }
+                }
             }
         }
     }
+    None
 }
 
 fn parse_playlist_video_renderer(v: &Value) -> Option<CatalogTrack> {
@@ -947,6 +1172,12 @@ fn extract_text(v: &Value) -> Option<String> {
     if let Some(s) = v.as_str() {
         let t = s.trim();
         return (!t.is_empty()).then(|| t.to_string());
+    }
+    if let Some(s) = v.get("content").and_then(Value::as_str) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
     }
     if let Some(s) = v.get("simpleText").and_then(Value::as_str) {
         let t = s.trim();
@@ -1596,6 +1827,226 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_lockup_view_model_playlist_continuation_and_android_fallback() {
+        let player_calls = Arc::new(AtomicUsize::new(0));
+        let player_calls_clone = player_calls.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_player = base_url.clone();
+
+        let app = Router::new()
+            .route(
+                "/playlist",
+                get(|| async move {
+                    let initial_data = json!({
+                        "header": {
+                            "pageHeaderRenderer": {
+                                "pageTitle": "Modern Lockup Mix"
+                            }
+                        },
+                        "contents": {
+                            "twoColumnBrowseResultsRenderer": {
+                                "tabs": [{
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [{
+                                                    "itemSectionRenderer": {
+                                                        "contents": [
+                                                            {
+                                                                "lockupViewModel": {
+                                                                    "contentId": "kPa7bsKwL-c",
+                                                                    "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                                                    "contentImage": {
+                                                                        "thumbnailViewModel": {
+                                                                            "image": {
+                                                                                "sources": [{ "url": "https://img.example/lockup1.jpg", "width": 336 }]
+                                                                            },
+                                                                            "overlays": [{
+                                                                                "thumbnailBottomOverlayViewModel": {
+                                                                                    "badges": [{
+                                                                                        "thumbnailBadgeViewModel": {
+                                                                                            "text": "4:13"
+                                                                                        }
+                                                                                    }]
+                                                                                }
+                                                                            }]
+                                                                        }
+                                                                    },
+                                                                    "metadata": {
+                                                                        "lockupMetadataViewModel": {
+                                                                            "title": { "content": "Die With A Smile" },
+                                                                            "metadata": {
+                                                                                "contentMetadataViewModel": {
+                                                                                    "metadataRows": [{
+                                                                                        "metadataParts": [{
+                                                                                            "text": { "content": "Lady Gaga" }
+                                                                                        }]
+                                                                                    }]
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            {
+                                                                "continuationItemViewModel": {
+                                                                    "continuationCommand": {
+                                                                        "innertubeCommand": {
+                                                                            "continuationCommand": {
+                                                                                "token": "LOCKUP_CONT_2"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }
+                    });
+                    format!(
+                        r#"<html><script>"INNERTUBE_API_KEY":"mock_key"; var ytInitialData = {initial_data};</script></html>"#
+                    )
+                }),
+            )
+            .route(
+                "/youtubei/v1/browse",
+                post(|axum::Json(payload): axum::Json<Value>| async move {
+                    assert_eq!(
+                        payload.get("continuation").and_then(Value::as_str),
+                        Some("LOCKUP_CONT_2")
+                    );
+                    axum::Json(json!({
+                        "onResponseReceivedActions": [{
+                            "appendContinuationItemsAction": {
+                                "continuationItems": [{
+                                    "lockupViewModel": {
+                                        "contentId": "vid_lockup_2",
+                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                        "metadata": {
+                                            "lockupMetadataViewModel": {
+                                                "title": { "content": "Second Modern Track" },
+                                                "metadata": {
+                                                    "contentMetadataViewModel": {
+                                                        "metadataRows": [{
+                                                            "metadataParts": [{
+                                                                "text": { "content": "Artist Two" }
+                                                            }]
+                                                        }]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/watch",
+                get(|| async move {
+                    // Simulate modern WEB watch page with no direct adaptive URLs
+                    let player = json!({
+                        "playabilityStatus": { "status": "OK" },
+                        "streamingData": { "adaptiveFormats": [] }
+                    });
+                    format!(
+                        r#"<html><script>"INNERTUBE_API_KEY":"mock_key"; var ytInitialPlayerResponse = {player};</script></html>"#
+                    )
+                }),
+            )
+            .route(
+                "/youtubei/v1/player",
+                post(move |axum::Json(payload): axum::Json<Value>| {
+                    let calls = player_calls_clone.clone();
+                    let base = base_for_player.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let client_name = payload
+                            .pointer("/context/client/clientName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if client_name == "IOS" {
+                            // Simulate rejected IOS profile -> must fall back to ANDROID
+                            return Response::builder()
+                                .status(AxumStatus::BAD_REQUEST)
+                                .body(axum::body::Body::from("invalid client"))
+                                .unwrap();
+                        }
+                        assert_eq!(client_name, "ANDROID");
+                        let expire = Utc::now().timestamp() + 3600;
+                        let body = json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "streamingData": {
+                                "adaptiveFormats": [{
+                                    "itag": 140,
+                                    "url": format!("{base}/cdn/android_140.m4a?expire={expire}"),
+                                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                    "bitrate": 129000,
+                                    "contentLength": "321000"
+                                }]
+                            }
+                        });
+                        Response::builder()
+                            .status(AxumStatus::OK)
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let yt = YouTubeSource::new(
+            SourceId::new(),
+            YouTubeConfig {
+                base_url: Some(base_url),
+                user_agent: None,
+            },
+        )
+        .unwrap();
+
+        let playlist = yt
+            .fetch_playlist("https://www.youtube.com/playlist?list=PLmodern123")
+            .await
+            .unwrap();
+        assert_eq!(playlist.name, "Modern Lockup Mix");
+        assert_eq!(playlist.tracks.len(), 2);
+        assert_eq!(playlist.tracks[0].item_key, "kPa7bsKwL-c");
+        assert_eq!(playlist.tracks[0].title, "Die With A Smile");
+        assert_eq!(playlist.tracks[0].artist.as_deref(), Some("Lady Gaga"));
+        assert_eq!(playlist.tracks[0].duration_ms, Some(253_000));
+        assert_eq!(
+            playlist.tracks[0].thumbnail_url.as_deref(),
+            Some("https://img.example/lockup1.jpg")
+        );
+        assert_eq!(playlist.tracks[1].item_key, "vid_lockup_2");
+        assert_eq!(playlist.tracks[1].title, "Second Modern Track");
+        assert_eq!(playlist.tracks[1].artist.as_deref(), Some("Artist Two"));
+
+        let stream = yt.resolve_stream("kPa7bsKwL-c").await.unwrap();
+        assert!(stream.url.contains("android_140.m4a"));
+        assert_eq!(
+            stream.headers.get("User-Agent").map(String::as_str),
+            Some(DEFAULT_ANDROID_USER_AGENT)
+        );
+        assert_eq!(player_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     #[ignore = "requires live YouTube network access"]
     async fn live_youtube_playlist_smoke() {
         let yt = YouTubeSource::new(SourceId::new(), YouTubeConfig::default()).unwrap();
@@ -1607,5 +2058,7 @@ mod tests {
         let first = &playlist.tracks[0];
         let stream = yt.resolve_stream(&first.item_key).await.unwrap();
         assert!(!stream.url.is_empty());
+        let sample_bytes = yt.fetch_stream_range(&stream, 0, 16_384).await.unwrap();
+        assert!(!sample_bytes.is_empty());
     }
 }

@@ -327,3 +327,52 @@ async fn test_youtube_range_source_expiry_refresh_403_retry_and_stream_cache() {
 fn payload_len_str() -> String {
     (300 * 1024usize).to_string()
 }
+
+#[tokio::test]
+#[ignore = "requires live YouTube network access"]
+async fn live_youtube_playlist_import_and_symphonia_decode() {
+    let dir = tempdir().unwrap();
+    let app = ffi_bridge::OpenMusicApp::open(dir.path()).unwrap();
+    let target = std::env::var("OPEN_MUSIC_YT_PLAYLIST")
+        .unwrap_or_else(|_| "PLMC9KNkIncKtPzgY-5rmhvj7fax8fdxoj".to_string());
+
+    let playlist = app.import_youtube_playlist(target, None).await.unwrap();
+    let tracks = app.list_playlist_tracks(&playlist.id).unwrap();
+    println!(
+        "[live YouTube] imported playlist '{}' with {} tracks; first='{}' ({})",
+        playlist.name,
+        tracks.len(),
+        tracks[0].title,
+        tracks[0].remote_key
+    );
+    assert!(!tracks.is_empty());
+
+    // Decode a known unthrottled live YouTube M4A stream end-to-end via
+    // YouTubeRangeSource -> ChunkedStreamCache -> Symphonia (44.1kHz stereo AAC).
+    let sample_vid = std::env::var("OPEN_MUSIC_YT_VIDEO").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
+    let yt = Arc::new(YouTubeSource::new(SourceId::new(), YouTubeConfig::default()).unwrap());
+    let range_source = Arc::new(YouTubeRangeSource::new(yt));
+    let entry = range_source.stat(&sample_vid).await.unwrap();
+    let total_size = entry.size.expect("YouTube stream should report length");
+    let cache = ChunkedStreamCache::open(
+        range_source,
+        sample_vid.clone(),
+        total_size,
+        dir.path().join("live_yt.cache"),
+        256 * 1024,
+        2,
+    )
+    .unwrap();
+    let reader = CachedStreamReader::new(cache, Handle::current());
+    let (sample_rate, channels, frames) = tokio::task::spawn_blocking(move || {
+        audio_engine::decode_stream_summary(reader, Some("m4a")).unwrap()
+    })
+    .await
+    .unwrap();
+    println!(
+        "[live YouTube] decoded '{sample_vid}': size={total_size}B sample_rate={sample_rate}Hz channels={channels} total_frames={frames}"
+    );
+    assert!(sample_rate >= 22_050);
+    assert!(channels >= 1);
+    assert!(frames > 44_100);
+}

@@ -396,6 +396,16 @@ fn run_playback_loop(
         }
 
         let spec = *decoded.spec();
+        let actual_channels = if spec.channels.count() > 0 {
+            spec.channels.count()
+        } else {
+            src_channels
+        };
+        let actual_sample_rate = if spec.rate > 0 {
+            spec.rate
+        } else {
+            src_sample_rate
+        };
         let buf = sample_buf
             .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
         buf.copy_interleaved_ref(decoded);
@@ -404,8 +414,8 @@ fn run_playback_loop(
         // Channel adapt + simple linear rate adapt when source rate != device rate
         let adapted = adapt_pcm(
             samples,
-            src_channels,
-            src_sample_rate,
+            actual_channels,
+            actual_sample_rate,
             out_channels,
             out_sample_rate,
         );
@@ -485,8 +495,8 @@ pub fn decode_stream_summary(
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or(AudioError::NoAudioTrack)?;
     let track_id = track.id;
-    let sr = track.codec_params.sample_rate.unwrap_or(0);
-    let ch = track.codec_params.channels.map(|c| c.count()).unwrap_or(0);
+    let mut sr = track.codec_params.sample_rate.unwrap_or(0);
+    let mut ch = track.codec_params.channels.map(|c| c.count()).unwrap_or(0);
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AudioError::Decoder(e.to_string()))?;
@@ -499,6 +509,12 @@ pub fn decode_stream_summary(
                     continue;
                 }
                 if let Ok(decoded) = decoder.decode(&packet) {
+                    if sr == 0 {
+                        sr = decoded.spec().rate;
+                    }
+                    if ch == 0 {
+                        ch = decoded.spec().channels.count();
+                    }
                     total_frames += decoded.frames() as u64;
                 }
             }

@@ -658,6 +658,55 @@ impl OpenMusicApp {
             .db
             .get_source(source_id)?
             .ok_or_else(|| AppError::NotFound(format!("source {source_id}")))?;
+
+        #[cfg(feature = "youtube-source")]
+        if record.kind == SourceKind::YouTube {
+            let cfg: source_youtube::YouTubeConfig =
+                serde_json::from_str(&record.config_json).unwrap_or_default();
+            let yt_source = source_youtube::YouTubeSource::new(record.id.clone(), cfg)?;
+            let playlists: Vec<Playlist> = self
+                .inner
+                .db
+                .list_playlists()?
+                .into_iter()
+                .filter(|p| p.source_id.as_ref() == Some(&record.id))
+                .collect();
+
+            let mut progress = ScanProgress {
+                source_id: record.id.clone(),
+                scanned_files: 0,
+                updated_tracks: 0,
+                skipped_files: 0,
+                failed_files: 0,
+                current_path: None,
+                is_done: false,
+            };
+
+            for pl in playlists {
+                if let Some(ext_id) = pl.external_id.as_deref() {
+                    progress.current_path = Some(pl.name.clone());
+                    if let Some(ref tx) = progress_tx {
+                        let _ = tx.send(progress.clone()).await;
+                    }
+                    let (_src, _pl, tracks) = youtube::import_youtube_playlist(
+                        &self.inner.db,
+                        &yt_source,
+                        Some(pl.name),
+                        ext_id,
+                    )
+                    .await?;
+                    progress.scanned_files += tracks.len() as u64;
+                    progress.updated_tracks += tracks.len() as u64;
+                }
+            }
+
+            progress.is_done = true;
+            if let Some(ref tx) = progress_tx {
+                let _ = tx.send(progress.clone()).await;
+            }
+            return Ok(progress);
+        }
+
         let source = self.inner.build_fs_source(&record)?;
         Ok(self
             .inner
