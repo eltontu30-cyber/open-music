@@ -295,67 +295,25 @@ impl LibraryDb {
 
     pub fn upsert_track(&self, track: &Track) -> Result<(), StorageError> {
         let conn = self.conn.lock();
-        conn.execute(
-            r#"
-            INSERT INTO tracks (
-                id, source_id, remote_key, title, artist, album, album_artist,
-                track_no, disc_no, year, genre, duration_ms, codec,
-                sample_rate, bit_depth, channels, bitrate_kbps,
-                file_size, etag, mtime, artwork_hash, created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22, ?23
-            )
-            ON CONFLICT(source_id, remote_key) DO UPDATE SET
-                title = excluded.title,
-                artist = excluded.artist,
-                album = excluded.album,
-                album_artist = excluded.album_artist,
-                track_no = excluded.track_no,
-                disc_no = excluded.disc_no,
-                year = excluded.year,
-                genre = excluded.genre,
-                duration_ms = excluded.duration_ms,
-                codec = excluded.codec,
-                sample_rate = excluded.sample_rate,
-                bit_depth = excluded.bit_depth,
-                channels = excluded.channels,
-                bitrate_kbps = excluded.bitrate_kbps,
-                file_size = excluded.file_size,
-                etag = excluded.etag,
-                mtime = excluded.mtime,
-                artwork_hash = excluded.artwork_hash,
-                updated_at = excluded.updated_at
-            "#,
-            params![
-                track.id.0,
-                track.source_id.0,
-                track.remote_key,
-                track.title,
-                track.artist,
-                track.album,
-                track.album_artist,
-                track.track_number,
-                track.disc_number,
-                track.year,
-                track.genre,
-                track.duration_ms.map(|v| v as i64),
-                track.codec,
-                track.sample_rate,
-                track.bit_depth.map(|v| v as u32),
-                track.channels.map(|v| v as u32),
-                track.bitrate_kbps,
-                track.file_size.map(|v| v as i64),
-                track.etag,
-                track.mtime,
-                track.artwork_hash,
-                track.created_at.to_rfc3339(),
-                track.updated_at.to_rfc3339(),
-            ],
-        )?;
+        let mut stmt = conn.prepare_cached(UPSERT_TRACK_SQL)?;
+        execute_track_upsert(&mut stmt, track)?;
         Ok(())
+    }
+
+    pub fn upsert_tracks_batch(&self, tracks: &[Track]) -> Result<usize, StorageError> {
+        if tracks.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(UPSERT_TRACK_SQL)?;
+            for track in tracks {
+                execute_track_upsert(&mut stmt, track)?;
+            }
+        }
+        tx.commit()?;
+        Ok(tracks.len())
     }
 
     pub fn get_track(&self, id: &TrackId) -> Result<Option<Track>, StorageError> {
@@ -555,11 +513,48 @@ impl LibraryDb {
         playlist_id: &PlaylistId,
         position: i64,
     ) -> Result<(), StorageError> {
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let deleted = tx.execute(
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
             params![playlist_id.0, position],
         )?;
+        if deleted > 0 {
+            let remaining: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT track_id, added_at FROM playlist_tracks
+                     WHERE playlist_id = ?1
+                     ORDER BY position ASC",
+                )?;
+                let rows = stmt.query_map(params![playlist_id.0], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut items = Vec::new();
+                for r in rows {
+                    items.push(r?);
+                }
+                items
+            };
+            tx.execute(
+                "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+                params![playlist_id.0],
+            )?;
+            {
+                let mut insert_stmt = tx.prepare(
+                    "INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (new_pos, (track_id, added_at)) in remaining.into_iter().enumerate() {
+                    insert_stmt.execute(params![
+                        playlist_id.0,
+                        track_id,
+                        new_pos as i64,
+                        added_at
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -585,6 +580,71 @@ impl LibraryDb {
         }
         Ok(out)
     }
+}
+
+const UPSERT_TRACK_SQL: &str = r#"
+INSERT INTO tracks (
+    id, source_id, remote_key, title, artist, album, album_artist,
+    track_no, disc_no, year, genre, duration_ms, codec,
+    sample_rate, bit_depth, channels, bitrate_kbps,
+    file_size, etag, mtime, artwork_hash, created_at, updated_at
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+    ?8, ?9, ?10, ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17,
+    ?18, ?19, ?20, ?21, ?22, ?23
+)
+ON CONFLICT(source_id, remote_key) DO UPDATE SET
+    title = excluded.title,
+    artist = excluded.artist,
+    album = excluded.album,
+    album_artist = excluded.album_artist,
+    track_no = excluded.track_no,
+    disc_no = excluded.disc_no,
+    year = excluded.year,
+    genre = excluded.genre,
+    duration_ms = excluded.duration_ms,
+    codec = excluded.codec,
+    sample_rate = excluded.sample_rate,
+    bit_depth = excluded.bit_depth,
+    channels = excluded.channels,
+    bitrate_kbps = excluded.bitrate_kbps,
+    file_size = excluded.file_size,
+    etag = excluded.etag,
+    mtime = excluded.mtime,
+    artwork_hash = excluded.artwork_hash,
+    updated_at = excluded.updated_at
+"#;
+
+fn execute_track_upsert(
+    stmt: &mut rusqlite::Statement<'_>,
+    track: &Track,
+) -> rusqlite::Result<usize> {
+    stmt.execute(params![
+        track.id.0,
+        track.source_id.0,
+        track.remote_key,
+        track.title,
+        track.artist,
+        track.album,
+        track.album_artist,
+        track.track_number,
+        track.disc_number,
+        track.year,
+        track.genre,
+        track.duration_ms.map(|v| v as i64),
+        track.codec,
+        track.sample_rate,
+        track.bit_depth.map(|v| v as u32),
+        track.channels.map(|v| v as u32),
+        track.bitrate_kbps,
+        track.file_size.map(|v| v as i64),
+        track.etag,
+        track.mtime,
+        track.artwork_hash,
+        track.created_at.to_rfc3339(),
+        track.updated_at.to_rfc3339(),
+    ])
 }
 
 fn parse_dt(s: &str) -> DateTime<Utc> {
@@ -769,14 +829,27 @@ mod tests {
         db.add_track_to_playlist(&playlist.id, &t2.id).unwrap();
         db.add_track_to_playlist(&playlist.id, &t3.id).unwrap();
 
-        // Remove middle track (position 1) -> remaining positions 0, 2
+        // Remove middle track (position 1) -> compacts remaining tracks to positions 0, 1
         db.remove_track_from_playlist(&playlist.id, 1).unwrap();
 
-        // Adding another track must pick MAX(position) + 1 = 3 without colliding with position 2
+        // Adding another track appends cleanly at compacted position 2
         db.add_track_to_playlist(&playlist.id, &t4.id).unwrap();
         let listed = db.list_playlist_tracks(&playlist.id).unwrap();
         let titles: Vec<&str> = listed.iter().map(|t| t.title.as_str()).collect();
         assert_eq!(titles, vec!["Track One", "Track Three", "Track Four"]);
+
+        // Removing index 0 twice shifts subsequent tracks down to 0, 1, ... each time
+        db.remove_track_from_playlist(&playlist.id, 0).unwrap();
+        let after_first_pop = db.list_playlist_tracks(&playlist.id).unwrap();
+        let after_first_titles: Vec<&str> =
+            after_first_pop.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(after_first_titles, vec!["Track Three", "Track Four"]);
+
+        db.remove_track_from_playlist(&playlist.id, 0).unwrap();
+        let after_second_pop = db.list_playlist_tracks(&playlist.id).unwrap();
+        let after_second_titles: Vec<&str> =
+            after_second_pop.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(after_second_titles, vec!["Track Four"]);
 
         // replace_playlist_tracks replaces all tracks atomically at 0..len
         db.replace_playlist_tracks(&playlist.id, &[t4.id.clone(), t1.id.clone()])
@@ -789,5 +862,45 @@ mod tests {
         db.delete_playlist(&playlist.id).unwrap();
         assert!(db.list_playlists().unwrap().is_empty());
         assert!(db.list_playlist_tracks(&playlist.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_upsert_tracks_batch() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        assert_eq!(db.upsert_tracks_batch(&[]).unwrap(), 0);
+
+        let src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::Local,
+            name: "Batch Source".into(),
+            config_json: r#"{"root_path":"/music"}"#.into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        db.upsert_source(&src).unwrap();
+
+        let t1 = make_test_track(&src.id, "/batch/01.flac", "Batch Alpha");
+        let t2 = make_test_track(&src.id, "/batch/02.flac", "Batch Beta");
+        let t3 = make_test_track(&src.id, "/batch/03.flac", "Batch Gamma");
+
+        let count = db
+            .upsert_tracks_batch(&[t1.clone(), t2.clone(), t3.clone()])
+            .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(db.count_tracks_by_source(&src.id).unwrap(), 3);
+
+        // Re-upsert with updated title on conflict (source_id, remote_key)
+        let mut t2_updated = make_test_track(&src.id, "/batch/02.flac", "Batch Beta Remastered");
+        t2_updated.id = TrackId::new();
+        let updated_count = db.upsert_tracks_batch(&[t2_updated]).unwrap();
+        assert_eq!(updated_count, 1);
+        assert_eq!(db.count_tracks_by_source(&src.id).unwrap(), 3);
+
+        let hits = db.search_tracks("Remastered", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Batch Beta Remastered");
+        assert_eq!(hits[0].id, t2.id);
     }
 }

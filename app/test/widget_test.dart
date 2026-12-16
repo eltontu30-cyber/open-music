@@ -1,9 +1,30 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:open_music/main.dart';
 import 'package:open_music/models/music_models.dart';
 import 'package:open_music/services/engine_client.dart';
+
+class _SpySearchEngineClient extends InMemoryEngineClient {
+  final List<String> searchAsyncQueries = [];
+  Completer<List<MusicTrack>>? pendingCompleter;
+
+  @override
+  Future<List<MusicTrack>> searchTracksAsync(
+    String query, {
+    int limit = 200,
+  }) {
+    searchAsyncQueries.add(query);
+    final completer = pendingCompleter;
+    if (completer != null) {
+      pendingCompleter = null;
+      return completer.future;
+    }
+    return super.searchTracksAsync(query, limit: limit);
+  }
+}
 
 void main() {
   testWidgets('Open Music shell renders library, searches, and plays track', (
@@ -31,6 +52,8 @@ void main() {
     // Search filters library list while Now Playing bar keeps playing track
     await tester.enterText(find.byType(TextField), 'Chopin');
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpAndSettle();
     expect(
       find.descendant(
         of: find.byType(ListView),
@@ -179,4 +202,120 @@ void main() {
     await tester.pumpAndSettle();
     expect(engine.playback.queue.shuffle, isTrue);
   });
+
+  testWidgets(
+    'LibraryView invokes searchTracksAsync after debounce and discards stale responses',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final engine = _SpySearchEngineClient();
+      await tester.pumpWidget(OpenMusicRootApp(engine: engine));
+      await tester.pumpAndSettle();
+
+      // First query returns via controlled Completer (simulating slow FTS5 call)
+      final staleCompleter = Completer<List<MusicTrack>>();
+      engine.pendingCompleter = staleCompleter;
+
+      await tester.enterText(find.byType(TextField), 'Take');
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(engine.searchAsyncQueries, ['Take']);
+
+      // User types a newer query before the stale one completes
+      await tester.enterText(find.byType(TextField), 'Chopin');
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpAndSettle();
+      expect(engine.searchAsyncQueries, ['Take', 'Chopin']);
+
+      // Complete the stale first response with an unrelated track; UI must ignore it
+      staleCompleter.complete([engine.tracks[2]]);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byType(ListView),
+          matching: find.text('Nocturne in E-flat major, Op. 9 No. 2'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(ListView),
+          matching: find.text('Take Five'),
+        ),
+        findsNothing,
+      );
+
+      // Clear search button restores full track list immediately
+      await tester.tap(find.byTooltip('清除搜索'));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: find.byType(ListView),
+          matching: find.text('Take Five'),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'SourceSetupWizardDialog resets PKCE session on completeCloudOAuth failure for recovery',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final engine = InMemoryEngineClient();
+      await tester.pumpWidget(OpenMusicRootApp(engine: engine));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('音源'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('添加音源'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(DropdownButtonFormField<SourceKind>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Google Drive').last);
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.widgetWithText(
+          TextField,
+          '自有 OAuth Client ID (PKCE 无 client_secret)',
+        ),
+        'user-client-id',
+      );
+      await tester.tap(find.text('生成 PKCE 授权链接'));
+      await tester.pumpAndSettle();
+      expect(find.text('完成 OAuth 授权'), findsOneWidget);
+
+      // Submit empty/invalid code -> completeCloudOAuth throws & consumes session
+      await tester.tap(find.text('完成 OAuth 授权'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining('Invalid OAuth PKCE state or code'),
+        findsOneWidget,
+      );
+      // Session was reset so the user can restart OAuth immediately
+      expect(find.text('生成 PKCE 授权链接'), findsOneWidget);
+
+      // Restart PKCE flow and complete cleanly with a valid code
+      await tester.tap(find.text('生成 PKCE 授权链接'));
+      await tester.pumpAndSettle();
+      expect(find.text('完成 OAuth 授权'), findsOneWidget);
+
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Authorization Code (或完整回调 URL)'),
+        'recovered-code-456',
+      );
+      await tester.tap(find.text('完成 OAuth 授权'));
+      await tester.pumpAndSettle();
+      expect(engine.sources.any((s) => s.kind == SourceKind.googleDrive), isTrue);
+    },
+  );
 }

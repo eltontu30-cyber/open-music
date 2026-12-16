@@ -129,6 +129,15 @@ async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
     assert_eq!(pl_tracks_after.len(), 1);
     assert_eq!(pl_tracks_after[0].id, tracks[1].id);
 
+    // Removing index 0 a second time succeeds cleanly because positions were compacted to 0..n
+    api::remove_track_from_playlist(playlist.id.clone(), 0)
+        .await
+        .unwrap();
+    let pl_tracks_after_second = api::list_playlist_tracks(playlist.id.clone())
+        .await
+        .unwrap();
+    assert!(pl_tracks_after_second.is_empty());
+
     api::delete_playlist(playlist.id.clone()).await.unwrap();
     assert!(api::list_playlists().await.unwrap().is_empty());
 
@@ -423,7 +432,7 @@ async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
         let yt_pl = app
             .import_youtube_playlist_with_config(
                 source_youtube::YouTubeConfig {
-                    base_url: Some(yt_base),
+                    base_url: Some(yt_base.clone()),
                     user_agent: None,
                 },
                 "https://www.youtube.com/playlist?list=PL1234567890".into(),
@@ -433,6 +442,28 @@ async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
             .unwrap();
         assert_eq!(yt_pl.name, "YT Mix");
         assert_eq!(yt_pl.external_id.as_deref(), Some("PL1234567890"));
+
+        // Re-importing the same YouTube playlist must reuse the existing SourceId (no duplicate source)
+        let yt_pl_reimported = app
+            .import_youtube_playlist_with_config(
+                source_youtube::YouTubeConfig {
+                    base_url: Some(yt_base),
+                    user_agent: None,
+                },
+                "https://www.youtube.com/playlist?list=PL1234567890".into(),
+                Some("YT Mix".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(yt_pl_reimported.source_id, yt_pl.source_id);
+        assert_eq!(yt_pl_reimported.id, yt_pl.id);
+        let yt_sources_count = app
+            .list_sources()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.kind == SourceKind::YouTube)
+            .count();
+        assert_eq!(yt_sources_count, 1);
 
         let yt_tracks = app.list_playlist_tracks(&yt_pl.id).unwrap();
         assert_eq!(yt_tracks.len(), 1);

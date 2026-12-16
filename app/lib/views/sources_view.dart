@@ -648,7 +648,14 @@ class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
           if (mounted) Navigator.pop(context);
       }
     } catch (e) {
-      setState(() => _error = e.toString());
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          if (_pkceSession != null) {
+            _pkceSession = null;
+          }
+        });
+      }
     } finally {
       if (mounted) {
         setState(() => _submitting = false);

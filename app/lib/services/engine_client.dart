@@ -54,6 +54,7 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
   String? artworkPathForHash(String? hash);
 
   List<MusicTrack> searchTracks(String query);
+  Future<List<MusicTrack>> searchTracksAsync(String query, {int limit = 200});
   Future<void> refreshAll();
   Future<void> addLocalSource(String name, String rootPath);
   Future<void> addWebDavSource(
@@ -341,9 +342,28 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     }).toList();
   }
 
-  Future<List<MusicTrack>> searchTracksFts5(String query, {int limit = 200}) async {
-    final dtos = await rust_api.searchTracks(query: query, limit: limit);
-    return dtos.map(_mapTrack).toList();
+  @override
+  Future<List<MusicTrack>> searchTracksAsync(
+    String query, {
+    int limit = 200,
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) {
+      return tracks;
+    }
+    final dtos = await rust_api.searchTracks(query: trimmed, limit: limit);
+    final results = dtos.map(_mapTrack).toList();
+    final seenHashes = <String>{};
+    for (final track in results) {
+      final hash = track.artworkHash;
+      if (hash != null &&
+          hash.isNotEmpty &&
+          !_artworkPaths.containsKey(hash) &&
+          seenHashes.add(hash)) {
+        unawaited(_resolveArtworkAsync(hash));
+      }
+    }
+    return results;
   }
 
   @override
@@ -931,6 +951,18 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
           (t.artist?.toLowerCase().contains(q) ?? false) ||
           (t.album?.toLowerCase().contains(q) ?? false);
     }).toList();
+  }
+
+  @override
+  Future<List<MusicTrack>> searchTracksAsync(
+    String query, {
+    int limit = 200,
+  }) {
+    final results = searchTracks(query);
+    if (limit >= 0 && results.length > limit) {
+      return Future.value(results.sublist(0, limit));
+    }
+    return Future.value(results);
   }
 
   @override

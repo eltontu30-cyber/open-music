@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use source_local::LocalSource;
 use source_webdav::{WebDavConfig, WebDavSource};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -80,6 +80,7 @@ pub struct PlaybackQueue {
     pub current_index: Option<usize>,
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
+    played_indices: HashSet<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +213,32 @@ impl OpenMusicApp {
                 pending_oauth_meta: Mutex::new(HashMap::new()),
             }),
         };
+
+        let weak_inner = Arc::downgrade(&app.inner);
+        app.inner
+            .token_provider
+            .set_on_token_refreshed(Arc::new(move |_source_id, _entry| {
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                match export_source_tokens_with(&inner.db, &inner.token_provider) {
+                    Ok(entries) => match serde_json::to_string(&entries) {
+                        Ok(json) => {
+                            if let Err(err) = secure_store::write_vault(&inner.data_dir, &json) {
+                                tracing::warn!("failed to persist refreshed token vault: {err}");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!("failed to serialize refreshed token vault: {err}");
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to export source tokens on refresh persistence: {err}"
+                        );
+                    }
+                }
+            }));
 
         if let Ok(handle) = Handle::try_current() {
             app.inner.ensure_auto_advance_started(&handle);
@@ -504,21 +531,7 @@ impl OpenMusicApp {
     }
 
     pub fn export_source_tokens(&self) -> Result<Vec<TokenHydrationEntry>, AppError> {
-        let sources = self.inner.db.list_sources()?;
-        let mut out = Vec::new();
-        for src in sources {
-            if let Some(token_json) = self
-                .inner
-                .token_provider
-                .export_source_tokens_json(&src.id)?
-            {
-                out.push(TokenHydrationEntry {
-                    source_id: src.id.0,
-                    token_json,
-                });
-            }
-        }
-        Ok(out)
+        export_source_tokens_with(&self.inner.db, &self.inner.token_provider)
     }
 
     pub fn save_token_vault(&self, payload: &str) -> Result<(), AppError> {
@@ -567,10 +580,68 @@ impl OpenMusicApp {
         url_or_id: String,
         name: Option<String>,
     ) -> Result<Playlist, AppError> {
-        let yt_source = source_youtube::YouTubeSource::new(SourceId::new(), config)?;
+        let playlist_id = source_youtube::YouTubeSource::parse_playlist_id(&url_or_id)?;
+        let source_id = self
+            .find_existing_youtube_source_id(&playlist_id, &url_or_id)?
+            .unwrap_or_else(SourceId::new);
+        let yt_source = source_youtube::YouTubeSource::new(source_id, config)?;
         let (_source_record, playlist, _tracks) =
             youtube::import_youtube_playlist(&self.inner.db, &yt_source, name, &url_or_id).await?;
         Ok(playlist)
+    }
+
+    #[cfg(feature = "youtube-source")]
+    fn find_existing_youtube_source_id(
+        &self,
+        playlist_id: &str,
+        url_or_id: &str,
+    ) -> Result<Option<SourceId>, AppError> {
+        let yt_sources: Vec<SourceRecord> = self
+            .inner
+            .db
+            .list_sources()?
+            .into_iter()
+            .filter(|s| s.kind == SourceKind::YouTube)
+            .collect();
+        if yt_sources.is_empty() {
+            return Ok(None);
+        }
+
+        for src in &yt_sources {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&src.config_json) {
+                let matches_pid = val
+                    .get("playlist_id")
+                    .and_then(|v| v.as_str())
+                    .map(|p| p == playlist_id)
+                    .unwrap_or(false);
+                let matches_url = val
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(|u| {
+                        u == url_or_id
+                            || source_youtube::YouTubeSource::parse_playlist_id(u)
+                                .map(|id| id == playlist_id)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if matches_pid || matches_url {
+                    return Ok(Some(src.id.clone()));
+                }
+            }
+        }
+
+        let playlists = self.inner.db.list_playlists()?;
+        for pl in playlists {
+            if pl.external_id.as_deref() == Some(playlist_id) {
+                if let Some(sid) = pl.source_id {
+                    if yt_sources.iter().any(|s| s.id == sid) {
+                        return Ok(Some(sid));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     // ========================================================================
@@ -710,6 +781,10 @@ impl OpenMusicApp {
             } else {
                 start_index.map(|i| i.min(q.tracks.len() - 1))
             };
+            q.played_indices.clear();
+            if let Some(idx) = q.current_index {
+                q.played_indices.insert(idx);
+            }
             QueueSnapshot::from(&*q)
         };
         let _ = self
@@ -724,6 +799,10 @@ impl OpenMusicApp {
             let mut q = self.inner.queue.lock();
             q.shuffle = shuffle;
             q.repeat_mode = repeat_mode;
+            q.played_indices.clear();
+            if let Some(idx) = q.current_index {
+                q.played_indices.insert(idx);
+            }
             QueueSnapshot::from(&*q)
         };
         let _ = self
@@ -903,9 +982,12 @@ impl OpenMusicAppInner {
                 let mut q = self.queue.lock();
                 if let Some(idx) = q.tracks.iter().position(|t| t.id == track.id) {
                     q.current_index = Some(idx);
+                    q.played_indices.insert(idx);
                 } else {
                     q.tracks = vec![track.clone()];
                     q.current_index = Some(0);
+                    q.played_indices.clear();
+                    q.played_indices.insert(0);
                 }
                 QueueSnapshot::from(&*q)
             };
@@ -928,12 +1010,13 @@ impl OpenMusicAppInner {
             return None;
         }
 
+        q.played_indices.insert(cur_idx);
         let next_idx = match q.repeat_mode {
             RepeatMode::One => Some(cur_idx),
             RepeatMode::All => Some(pick_next_index(q.tracks.len(), cur_idx, q.shuffle, true)),
             RepeatMode::Off => {
-                if q.shuffle && q.tracks.len() > 1 {
-                    Some(pick_next_index(q.tracks.len(), cur_idx, true, false))
+                if q.shuffle {
+                    pick_unplayed_shuffled_index(q.tracks.len(), &q.played_indices)
                 } else if cur_idx + 1 < q.tracks.len() {
                     Some(cur_idx + 1)
                 } else {
@@ -943,6 +1026,7 @@ impl OpenMusicAppInner {
         }?;
 
         q.current_index = Some(next_idx);
+        q.played_indices.insert(next_idx);
         let next_track_id = q.tracks[next_idx].id.clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
@@ -957,9 +1041,14 @@ impl OpenMusicAppInner {
         if q.tracks.is_empty() {
             return None;
         }
+        if let Some(cur) = q.current_index {
+            q.played_indices.insert(cur);
+        }
         let next_idx = match q.current_index {
             Some(cur) => {
-                if q.shuffle && q.tracks.len() > 1 {
+                if q.shuffle && q.repeat_mode == RepeatMode::Off {
+                    pick_unplayed_shuffled_index(q.tracks.len(), &q.played_indices)?
+                } else if q.shuffle && q.tracks.len() > 1 {
                     pick_next_index(q.tracks.len(), cur, true, true)
                 } else if cur + 1 < q.tracks.len() {
                     cur + 1
@@ -972,6 +1061,7 @@ impl OpenMusicAppInner {
             None => 0,
         };
         q.current_index = Some(next_idx);
+        q.played_indices.insert(next_idx);
         let track = q.tracks[next_idx].clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
@@ -999,6 +1089,7 @@ impl OpenMusicAppInner {
             None => 0,
         };
         q.current_index = Some(prev_idx);
+        q.played_indices.insert(prev_idx);
         let track = q.tracks[prev_idx].clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
@@ -1007,6 +1098,35 @@ impl OpenMusicAppInner {
             .send(AppPlaybackEvent::QueueUpdated(snap));
         Some(track)
     }
+}
+
+fn export_source_tokens_with(
+    db: &LibraryDb,
+    token_provider: &cloud::InMemoryTokenProvider,
+) -> Result<Vec<TokenHydrationEntry>, AppError> {
+    let sources = db.list_sources()?;
+    let mut out = Vec::new();
+    for src in sources {
+        if let Some(token_json) = token_provider.export_source_tokens_json(&src.id)? {
+            out.push(TokenHydrationEntry {
+                source_id: src.id.0,
+                token_json,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn pick_unplayed_shuffled_index(len: usize, played: &HashSet<usize>) -> Option<usize> {
+    let unplayed: Vec<usize> = (0..len).filter(|i| !played.contains(i)).collect();
+    if unplayed.is_empty() {
+        return None;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(0);
+    Some(unplayed[nanos % unplayed.len()])
 }
 
 fn pick_next_index(len: usize, current: usize, shuffle: bool, wrap: bool) -> usize {
@@ -1193,5 +1313,181 @@ mod tests {
         assert_eq!(sr, 44_100);
         assert_eq!(ch, 2);
         assert_eq!(frames, 22_050);
+    }
+
+    #[test]
+    fn test_repeat_off_shuffle_plays_each_track_once_and_stops() {
+        let data_dir = tempdir().unwrap();
+        let app = OpenMusicApp::open(data_dir.path()).unwrap();
+
+        let src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::Local,
+            name: "Local".into(),
+            config_json: r#"{"root_path":"/music"}"#.into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        app.db().upsert_source(&src).unwrap();
+
+        let make_track = |key: &str, title: &str| Track {
+            id: TrackId::new(),
+            source_id: src.id.clone(),
+            remote_key: key.into(),
+            title: title.into(),
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+            duration_ms: Some(1000),
+            codec: Some("FLAC".into()),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            bitrate_kbps: None,
+            file_size: Some(1024),
+            etag: None,
+            mtime: None,
+            artwork_hash: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let tracks = vec![
+            make_track("/1.flac", "One"),
+            make_track("/2.flac", "Two"),
+            make_track("/3.flac", "Three"),
+        ];
+        app.db().upsert_tracks_batch(&tracks).unwrap();
+        let ids: Vec<TrackId> = tracks.iter().map(|t| t.id.clone()).collect();
+
+        app.set_queue(&ids, Some(0)).unwrap();
+        app.set_playback_mode(true, RepeatMode::Off);
+
+        let mut played = vec![ids[0].clone()];
+        let mut current = ids[0].clone();
+        while let Some(next_id) = app.inner.advance_on_track_finished(&current) {
+            assert!(
+                !played.contains(&next_id),
+                "RepeatMode::Off + shuffle must not repeat already played track"
+            );
+            played.push(next_id.clone());
+            current = next_id;
+        }
+
+        assert_eq!(played.len(), 3);
+        let expected: HashSet<TrackId> = ids.iter().cloned().collect();
+        let actual: HashSet<TrackId> = played.into_iter().collect();
+        assert_eq!(actual, expected);
+
+        // Resetting playback mode resets played tracking so another pass works cleanly
+        app.set_queue(&ids, Some(0)).unwrap();
+        app.set_playback_mode(true, RepeatMode::Off);
+        assert!(app.inner.advance_on_track_finished(&ids[0]).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_token_refresh_persists_vault_on_401_refresh() {
+        use axum::extract::Form;
+        use axum::routing::post;
+        use axum::Json;
+        use core_model::TokenProvider;
+        use serde_json::json;
+
+        let oauth_router = Router::new().route(
+            "/oauth/token",
+            post(|Form(form): Form<HashMap<String, String>>| async move {
+                let grant = form.get("grant_type").map(String::as_str);
+                if grant == Some("authorization_code") {
+                    return (
+                        AxumStatus::OK,
+                        Json(json!({
+                            "access_token": "initial-access",
+                            "refresh_token": "initial-refresh",
+                            "expires_in": 3600,
+                            "token_type": "Bearer"
+                        })),
+                    );
+                }
+                assert_eq!(grant, Some("refresh_token"));
+                assert_eq!(
+                    form.get("refresh_token").map(String::as_str),
+                    Some("initial-refresh")
+                );
+                (
+                    AxumStatus::OK,
+                    Json(json!({
+                        "access_token": "rotated-access",
+                        "refresh_token": "rotated-refresh",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, oauth_router).await.unwrap();
+        });
+
+        let data_dir = tempdir().unwrap();
+        let app = OpenMusicApp::open(data_dir.path()).unwrap();
+
+        let pkce = app
+            .start_cloud_oauth_with_config(
+                SourceKind::Dropbox,
+                "Refresh Persist Drive".into(),
+                source_cloud::OAuthConfig {
+                    client_id: "client-id".into(),
+                    auth_endpoint: format!("http://{addr}/oauth/authorize"),
+                    token_endpoint: format!("http://{addr}/oauth/token"),
+                    redirect_uri: "http://127.0.0.1:42069/callback".into(),
+                    scopes: vec!["files.metadata.read".into()],
+                },
+                None,
+            )
+            .unwrap();
+        let src = app
+            .complete_cloud_oauth(pkce.session_id, pkce.state, "code-1".into())
+            .await
+            .unwrap();
+
+        // Vault has not been written yet before a 401 refresh occurs
+        assert!(app.load_token_vault().unwrap().is_none());
+
+        // Trigger refresh_access_token (simulating 401 token refresh)
+        let new_access = app
+            .token_provider()
+            .refresh_access_token(&src.id)
+            .await
+            .unwrap();
+        assert_eq!(new_access, "rotated-access");
+
+        // Vault must now contain the rotated access & refresh tokens
+        let vault_json = app
+            .load_token_vault()
+            .unwrap()
+            .expect("vault should be persisted after refresh");
+        let entries: Vec<TokenHydrationEntry> = serde_json::from_str(&vault_json).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source_id, src.id.0);
+        assert!(entries[0].token_json.contains("rotated-access"));
+        assert!(entries[0].token_json.contains("rotated-refresh"));
+
+        // Hydrating a newly opened app restores the rotated tokens
+        let reopened = OpenMusicApp::open(data_dir.path()).unwrap();
+        reopened.hydrate_source_tokens(entries).unwrap();
+        assert_eq!(
+            reopened
+                .token_provider()
+                .get_access_token(&src.id)
+                .await
+                .unwrap(),
+            "rotated-access"
+        );
     }
 }

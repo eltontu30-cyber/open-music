@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -18,19 +20,64 @@ class LibraryView extends ConsumerStatefulWidget {
 class _LibraryViewState extends ConsumerState<LibraryView> {
   _LibraryTab _tab = _LibraryTab.tracks;
   late final TextEditingController _searchCtrl;
+  Timer? _searchDebounce;
+  int _searchSeq = 0;
+  String _activeAsyncQuery = '';
+  List<MusicTrack>? _asyncSearchResults;
 
   @override
   void initState() {
     super.initState();
-    _searchCtrl = TextEditingController(
-      text: ref.read(librarySearchQueryProvider),
-    );
+    final initialQuery = ref.read(librarySearchQueryProvider);
+    _searchCtrl = TextEditingController(text: initialQuery);
+    if (initialQuery.trim().isNotEmpty) {
+      final seq = ++_searchSeq;
+      unawaited(_executeAsyncSearch(initialQuery, seq));
+    }
   }
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _onSearchChanged(String value) {
+    ref.read(librarySearchQueryProvider.notifier).setQuery(value);
+    _searchDebounce?.cancel();
+    final seq = ++_searchSeq;
+
+    if (value.trim().isEmpty) {
+      setState(() {
+        _activeAsyncQuery = '';
+        _asyncSearchResults = null;
+      });
+      return;
+    }
+
+    _searchDebounce = Timer(const Duration(milliseconds: 120), () {
+      unawaited(_executeAsyncSearch(value, seq));
+    });
+  }
+
+  Future<void> _executeAsyncSearch(String query, int seq) async {
+    try {
+      final results = await ref
+          .read(engineClientProvider)
+          .searchTracksAsync(query);
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        _activeAsyncQuery = query;
+        _asyncSearchResults = results;
+      });
+    } catch (_) {
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        _activeAsyncQuery = '';
+        _asyncSearchResults = null;
+      });
+    }
   }
 
   @override
@@ -41,7 +88,11 @@ class _LibraryViewState extends ConsumerState<LibraryView> {
     return ListenableBuilder(
       listenable: engine,
       builder: (context, _) {
-        final tracks = engine.searchTracks(query);
+        final tracks = query.trim().isEmpty
+            ? engine.tracks
+            : (_activeAsyncQuery == query && _asyncSearchResults != null
+                  ? _asyncSearchResults!
+                  : engine.searchTracks(query));
         final currentId = engine.playback.currentTrack?.id;
         final isWide = MediaQuery.of(context).size.width >= 720;
 
@@ -86,17 +137,14 @@ class _LibraryViewState extends ConsumerState<LibraryView> {
                           icon: const Icon(Icons.clear),
                           onPressed: () {
                             _searchCtrl.clear();
-                            ref
-                                .read(librarySearchQueryProvider.notifier)
-                                .setQuery('');
+                            _onSearchChanged('');
                           },
                         ),
                   hintText: '搜索曲名、艺术家、专辑 (SQLite FTS5)...',
                   border: const OutlineInputBorder(),
                   isDense: true,
                 ),
-                onChanged: (v) =>
-                    ref.read(librarySearchQueryProvider.notifier).setQuery(v),
+                onChanged: _onSearchChanged,
               ),
               const SizedBox(height: 12),
               SegmentedButton<_LibraryTab>(
