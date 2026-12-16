@@ -57,6 +57,36 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# === Rust FFI Bridge (`ffi_bridge.dll`) ===
+get_filename_component(OPEN_MUSIC_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+find_program(CARGO_EXECUTABLE cargo
+  HINTS "$ENV{USERPROFILE}/.cargo/bin"
+)
+if(NOT CARGO_EXECUTABLE)
+  if(EXISTS "$ENV{USERPROFILE}/.cargo/bin/cargo.exe")
+    set(CARGO_EXECUTABLE "$ENV{USERPROFILE}/.cargo/bin/cargo.exe")
+  else()
+    message(FATAL_ERROR "cargo executable not found; install Rust or add %USERPROFILE%\\.cargo\\bin to PATH")
+  endif()
+endif()
+
+set(RUST_TARGET_SUBDIR "$<IF:$<CONFIG:Debug>,debug,release>")
+set(FFI_BRIDGE_DLL "${OPEN_MUSIC_WORKSPACE_ROOT}/target/${RUST_TARGET_SUBDIR}/ffi_bridge.dll")
+
+add_custom_target(rust_ffi_bridge ALL
+  COMMAND "${CARGO_EXECUTABLE}" build -p ffi-bridge --features youtube-source $<$<NOT:$<CONFIG:Debug>>:--release>
+  WORKING_DIRECTORY "${OPEN_MUSIC_WORKSPACE_ROOT}"
+  COMMENT "Building Rust ffi-bridge DLL (${RUST_TARGET_SUBDIR})"
+  COMMAND_EXPAND_LISTS
+  VERBATIM
+)
+add_dependencies(${BINARY_NAME} rust_ffi_bridge)
+add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${FFI_BRIDGE_DLL}" "$<TARGET_FILE_DIR:${BINARY_NAME}>/ffi_bridge.dll"
+  COMMENT "Copying ffi_bridge.dll beside ${BINARY_NAME}"
+  VERBATIM
+)
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can
@@ -86,6 +116,10 @@ if(PLUGIN_BUNDLED_LIBRARIES)
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+install(FILES "${FFI_BRIDGE_DLL}"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+  COMPONENT Runtime)
 
 # Copy the native assets provided by the hook/build.dart from all packages.
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/windows/")

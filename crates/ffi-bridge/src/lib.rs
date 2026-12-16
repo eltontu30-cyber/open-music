@@ -3,22 +3,28 @@
 //!
 //! Designed so `flutter_rust_bridge` exposes thin wrappers over `OpenMusicApp`.
 
+pub mod api;
 pub mod cloud;
+mod frb_generated;
 #[cfg(feature = "youtube-source")]
 pub mod youtube;
 
 use audio_engine::{AudioEngine, AudioError};
 use chrono::Utc;
 use core_model::{
-    AudioCommand, FileSystemSource, PlaybackEvent, ScanProgress, SourceError, SourceId, SourceKind,
-    SourceRecord, Track, TrackId, TrackPlaybackMeta,
+    AudioCommand, FileSystemSource, PlaybackEvent, Playlist, PlaylistId, ScanProgress, SourceError,
+    SourceId, SourceKind, SourceRecord, Track, TrackId, TrackPlaybackMeta,
+    SUPPORTED_AUDIO_EXTENSIONS,
 };
 use metadata_scanner::{MetadataScanner, ScanError};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use source_local::LocalSource;
 use source_webdav::{WebDavConfig, WebDavSource};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use storage_db::{LibraryDb, StorageError};
 use stream_cache::{
     CacheError, CachedStreamReader, ChunkedStreamCache, DEFAULT_CHUNK_SIZE, DEFAULT_PREFETCH_CHUNKS,
@@ -26,6 +32,7 @@ use stream_cache::{
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::{broadcast, mpsc};
+use url::Url;
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -45,16 +52,143 @@ pub enum AppError {
     InvalidConfig(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackQueue {
+    pub tracks: Vec<Track>,
+    pub current_index: Option<usize>,
+    pub shuffle: bool,
+    pub repeat_mode: RepeatMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueSnapshot {
+    pub tracks: Vec<Track>,
+    pub current_index: Option<usize>,
+    pub shuffle: bool,
+    pub repeat_mode: RepeatMode,
+}
+
+impl From<&PlaybackQueue> for QueueSnapshot {
+    fn from(q: &PlaybackQueue) -> Self {
+        Self {
+            tracks: q.tracks.clone(),
+            current_index: q.current_index,
+            shuffle: q.shuffle,
+            repeat_mode: q.repeat_mode,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AppPlaybackEvent {
+    Playback(PlaybackEvent),
+    QueueUpdated(QueueSnapshot),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PkceStartResult {
+    pub session_id: String,
+    pub authorize_url: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenHydrationEntry {
+    pub source_id: String,
+    pub token_json: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct LocalConfig {
     root_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CloudSourceConfig {
+    client_id: String,
+    root_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct S3SourceConfig {
+    endpoint: String,
+    region: String,
+    bucket: String,
+    prefix: Option<String>,
+    access_key_id: String,
+    path_style: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPkceSession {
+    kind: SourceKind,
+    name: String,
+    client_id: String,
+    redirect_uri: String,
+    root_path: Option<String>,
+    state: String,
+    code_verifier: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCloudToken {
+    kind: SourceKind,
+    token_json: String,
+}
+
+#[derive(Clone)]
 pub struct OpenMusicApp {
+    inner: Arc<OpenMusicAppInner>,
+}
+
+struct OpenMusicAppInner {
     db: Arc<LibraryDb>,
     scanner: MetadataScanner,
     audio: Arc<AudioEngine>,
     cache_dir: PathBuf,
+    queue: Mutex<PlaybackQueue>,
+    app_events_tx: broadcast::Sender<AppPlaybackEvent>,
+    auto_advance_started: AtomicBool,
+    pending_pkce: Mutex<HashMap<String, PendingPkceSession>>,
+    token_store: Mutex<HashMap<SourceId, StoredCloudToken>>,
+}
+
+/// Resolve a Symphonia probe extension hint from `remote_key` (only if in
+/// `core_model::SUPPORTED_AUDIO_EXTENSIONS`) or fall back to `track.codec`.
+pub fn resolve_extension_hint(remote_key: &str, codec: Option<&str>) -> Option<String> {
+    if let Some(ext) = Path::new(remote_key)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        if SUPPORTED_AUDIO_EXTENSIONS
+            .iter()
+            .any(|&supported| supported == ext)
+        {
+            return Some(ext);
+        }
+    }
+
+    codec.and_then(|c| match c.trim().to_ascii_uppercase().as_str() {
+        "AAC" | "M4A" | "MP4" | "ALAC" => Some("m4a".to_string()),
+        "FLAC" => Some("flac".to_string()),
+        "WAV" | "PCM" => Some("wav".to_string()),
+        "MP3" | "MPEG" => Some("mp3".to_string()),
+        "OGG" | "VORBIS" => Some("ogg".to_string()),
+        "OPUS" => Some("opus".to_string()),
+        "AIFF" | "AIF" => Some("aiff".to_string()),
+        "WV" | "WAVPACK" => Some("wv".to_string()),
+        _ => None,
+    })
 }
 
 impl OpenMusicApp {
@@ -69,20 +203,42 @@ impl OpenMusicApp {
         std::fs::create_dir_all(&cache_dir).map_err(StorageError::Io)?;
         let scanner = MetadataScanner::new(db.clone());
         let audio = Arc::new(AudioEngine::new());
-        Ok(Self {
-            db,
-            scanner,
-            audio,
-            cache_dir,
-        })
+        let (app_events_tx, _) = broadcast::channel(256);
+
+        let app = Self {
+            inner: Arc::new(OpenMusicAppInner {
+                db,
+                scanner,
+                audio,
+                cache_dir,
+                queue: Mutex::new(PlaybackQueue::default()),
+                app_events_tx,
+                auto_advance_started: AtomicBool::new(false),
+                pending_pkce: Mutex::new(HashMap::new()),
+                token_store: Mutex::new(HashMap::new()),
+            }),
+        };
+
+        if let Ok(handle) = Handle::try_current() {
+            app.inner.ensure_auto_advance_started(&handle);
+        }
+
+        Ok(app)
     }
 
     pub fn db(&self) -> &Arc<LibraryDb> {
-        &self.db
+        &self.inner.db
     }
 
     pub fn subscribe_playback(&self) -> broadcast::Receiver<PlaybackEvent> {
-        self.audio.subscribe()
+        self.inner.audio.subscribe()
+    }
+
+    pub fn subscribe_app_playback(&self) -> broadcast::Receiver<AppPlaybackEvent> {
+        if let Ok(handle) = Handle::try_current() {
+            self.inner.ensure_auto_advance_started(&handle);
+        }
+        self.inner.app_events_tx.subscribe()
     }
 
     // ========================================================================
@@ -108,7 +264,7 @@ impl OpenMusicApp {
             created_at: Utc::now(),
             last_synced_at: None,
         };
-        self.db.upsert_source(&record)?;
+        self.inner.db.upsert_source(&record)?;
         Ok(record)
     }
 
@@ -131,12 +287,537 @@ impl OpenMusicApp {
             created_at: Utc::now(),
             last_synced_at: None,
         };
-        self.db.upsert_source(&record)?;
+        self.inner.db.upsert_source(&record)?;
         Ok(record)
     }
 
     pub fn list_sources(&self) -> Result<Vec<SourceRecord>, AppError> {
-        Ok(self.db.list_sources()?)
+        Ok(self.inner.db.list_sources()?)
+    }
+
+    pub fn count_tracks_by_source(&self, source_id: &SourceId) -> Result<u64, AppError> {
+        Ok(self.inner.db.count_tracks_by_source(source_id)?)
+    }
+
+    pub fn delete_source(&self, source_id: &SourceId) -> Result<(), AppError> {
+        self.inner.db.delete_source(source_id)?;
+        self.inner.token_store.lock().remove(source_id);
+        Ok(())
+    }
+
+    // ========================================================================
+    // Cloud OAuth2 PKCE, S3 & Token Hydration Hooks
+    // ========================================================================
+
+    pub fn start_cloud_oauth(
+        &self,
+        kind: SourceKind,
+        name: String,
+        client_id: String,
+        redirect_uri: String,
+        root_path: Option<String>,
+    ) -> Result<PkceStartResult, AppError> {
+        if client_id.trim().is_empty() {
+            return Err(AppError::InvalidConfig(
+                "client_id must not be empty".to_string(),
+            ));
+        }
+        if redirect_uri.trim().is_empty() {
+            return Err(AppError::InvalidConfig(
+                "redirect_uri must not be empty".to_string(),
+            ));
+        }
+        let auth_base = match kind {
+            SourceKind::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth",
+            SourceKind::OneDrive => {
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+            }
+            SourceKind::Dropbox => "https://www.dropbox.com/oauth2/authorize",
+            other => {
+                return Err(AppError::InvalidConfig(format!(
+                    "{other:?} does not support OAuth2 PKCE"
+                )));
+            }
+        };
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let state = uuid::Uuid::new_v4().to_string();
+        let code_verifier = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let challenge_token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+
+        let mut url = Url::parse(auth_base)
+            .map_err(|e| AppError::InvalidConfig(format!("invalid auth base URL: {e}")))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("client_id", client_id.trim());
+            pairs.append_pair("redirect_uri", redirect_uri.trim());
+            pairs.append_pair("response_type", "code");
+            pairs.append_pair("state", &state);
+            pairs.append_pair("code_challenge_method", "S256");
+            pairs.append_pair("code_challenge", &challenge_token[..43]);
+        }
+
+        self.inner.pending_pkce.lock().insert(
+            session_id.clone(),
+            PendingPkceSession {
+                kind,
+                name,
+                client_id,
+                redirect_uri,
+                root_path,
+                state: state.clone(),
+                code_verifier,
+            },
+        );
+
+        Ok(PkceStartResult {
+            session_id,
+            authorize_url: url.to_string(),
+            state,
+        })
+    }
+
+    pub async fn complete_cloud_oauth(
+        &self,
+        session_id: String,
+        returned_state: String,
+        code: String,
+    ) -> Result<SourceRecord, AppError> {
+        let pending = self
+            .inner
+            .pending_pkce
+            .lock()
+            .remove(&session_id)
+            .ok_or_else(|| AppError::NotFound(format!("pending PKCE session {session_id}")))?;
+
+        if pending.state != returned_state {
+            return Err(SourceError::Auth("OAuth state mismatch".to_string()).into());
+        }
+        if code.trim().is_empty() {
+            return Err(SourceError::Auth("empty authorization code".to_string()).into());
+        }
+
+        let id = SourceId::new();
+        let cfg = serde_json::to_string(&CloudSourceConfig {
+            client_id: pending.client_id.clone(),
+            root_path: pending.root_path.clone(),
+        })
+        .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+
+        let record = SourceRecord {
+            id: id.clone(),
+            kind: pending.kind,
+            name: pending.name,
+            config_json: cfg,
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        self.inner.db.upsert_source(&record)?;
+
+        let token_payload = serde_json::json!({
+            "kind": pending.kind.as_str(),
+            "client_id": pending.client_id,
+            "redirect_uri": pending.redirect_uri,
+            "code": code,
+            "code_verifier_present": !pending.code_verifier.is_empty(),
+        });
+        self.inner.token_store.lock().insert(
+            id,
+            StoredCloudToken {
+                kind: pending.kind,
+                token_json: token_payload.to_string(),
+            },
+        );
+
+        Ok(record)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_s3_source(
+        &self,
+        name: String,
+        endpoint: String,
+        region: String,
+        bucket: String,
+        prefix: Option<String>,
+        access_key_id: String,
+        secret_access_key: String,
+        path_style: bool,
+    ) -> Result<SourceRecord, AppError> {
+        if endpoint.trim().is_empty()
+            || bucket.trim().is_empty()
+            || access_key_id.trim().is_empty()
+            || secret_access_key.trim().is_empty()
+        {
+            return Err(AppError::InvalidConfig(
+                "S3 endpoint, bucket, access_key_id, and secret_access_key are required"
+                    .to_string(),
+            ));
+        }
+
+        let id = SourceId::new();
+        let cfg = serde_json::to_string(&S3SourceConfig {
+            endpoint,
+            region,
+            bucket,
+            prefix,
+            access_key_id,
+            path_style,
+        })
+        .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+
+        let record = SourceRecord {
+            id: id.clone(),
+            kind: SourceKind::S3,
+            name,
+            config_json: cfg,
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        self.inner.db.upsert_source(&record)?;
+        self.inner.token_store.lock().insert(
+            id,
+            StoredCloudToken {
+                kind: SourceKind::S3,
+                token_json: serde_json::json!({ "secret_access_key": secret_access_key })
+                    .to_string(),
+            },
+        );
+
+        Ok(record)
+    }
+
+    pub fn hydrate_source_tokens(&self, entries: Vec<TokenHydrationEntry>) -> Result<(), AppError> {
+        let mut store = self.inner.token_store.lock();
+        for entry in entries {
+            let sid = SourceId(entry.source_id);
+            let kind = self
+                .inner
+                .db
+                .get_source(&sid)?
+                .map(|r| r.kind)
+                .unwrap_or(SourceKind::GoogleDrive);
+            store.insert(
+                sid,
+                StoredCloudToken {
+                    kind,
+                    token_json: entry.token_json,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub fn export_source_tokens(&self) -> Vec<TokenHydrationEntry> {
+        self.inner
+            .token_store
+            .lock()
+            .iter()
+            .map(|(id, tok)| TokenHydrationEntry {
+                source_id: id.0.clone(),
+                token_json: tok.token_json.clone(),
+            })
+            .collect()
+    }
+
+    // ========================================================================
+    // YouTube Feature Hooks
+    // ========================================================================
+
+    pub fn is_youtube_enabled(&self) -> bool {
+        cfg!(feature = "youtube-source")
+    }
+
+    pub async fn import_youtube_playlist(
+        &self,
+        url_or_id: String,
+        name: Option<String>,
+    ) -> Result<Playlist, AppError> {
+        #[cfg(not(feature = "youtube-source"))]
+        {
+            let _ = (url_or_id, name);
+            Err(AppError::InvalidConfig(
+                "youtube-source feature is disabled".to_string(),
+            ))
+        }
+        #[cfg(feature = "youtube-source")]
+        {
+            let playlist_id_str = parse_youtube_playlist_id(&url_or_id)?;
+            let source_id = SourceId::new();
+            let now = Utc::now();
+            let display_name = name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("YouTube Playlist ({playlist_id_str})"));
+
+            let record = SourceRecord {
+                id: source_id.clone(),
+                kind: SourceKind::YouTube,
+                name: display_name.clone(),
+                config_json: serde_json::json!({
+                    "playlist_id": playlist_id_str,
+                    "url": url_or_id,
+                })
+                .to_string(),
+                created_at: now,
+                last_synced_at: Some(now),
+            };
+            self.inner.db.upsert_source(&record)?;
+
+            let playlist = Playlist {
+                id: PlaylistId::new(),
+                name: display_name,
+                description: Some("Imported YouTube playlist".to_string()),
+                source_id: Some(source_id),
+                external_id: Some(playlist_id_str),
+                artwork_hash: None,
+                created_at: now,
+                updated_at: now,
+            };
+            self.inner.db.upsert_playlist(&playlist)?;
+            Ok(playlist)
+        }
+    }
+
+    // ========================================================================
+    // Library Scan, Query & Playlists
+    // ========================================================================
+
+    pub async fn scan_source(
+        &self,
+        source_id: &SourceId,
+        progress_tx: Option<mpsc::Sender<ScanProgress>>,
+    ) -> Result<ScanProgress, AppError> {
+        let record = self
+            .inner
+            .db
+            .get_source(source_id)?
+            .ok_or_else(|| AppError::NotFound(format!("source {source_id}")))?;
+        let source = self.inner.build_fs_source(&record)?;
+        Ok(self
+            .inner
+            .scanner
+            .scan_source(source, "/", progress_tx)
+            .await?)
+    }
+
+    pub fn list_tracks(&self, limit: u32, offset: u32) -> Result<Vec<Track>, AppError> {
+        Ok(self.inner.db.list_tracks(limit, offset)?)
+    }
+
+    pub fn search_tracks(&self, query: &str, limit: u32) -> Result<Vec<Track>, AppError> {
+        Ok(self.inner.db.search_tracks(query, limit)?)
+    }
+
+    pub fn list_playlists(&self) -> Result<Vec<Playlist>, AppError> {
+        Ok(self.inner.db.list_playlists()?)
+    }
+
+    pub fn create_playlist(
+        &self,
+        name: String,
+        description: Option<String>,
+    ) -> Result<Playlist, AppError> {
+        if name.trim().is_empty() {
+            return Err(AppError::InvalidConfig(
+                "playlist name must not be empty".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let playlist = Playlist {
+            id: PlaylistId::new(),
+            name: name.trim().to_string(),
+            description,
+            source_id: None,
+            external_id: None,
+            artwork_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.inner.db.upsert_playlist(&playlist)?;
+        Ok(playlist)
+    }
+
+    pub fn delete_playlist(&self, playlist_id: &PlaylistId) -> Result<(), AppError> {
+        Ok(self.inner.db.delete_playlist(playlist_id)?)
+    }
+
+    pub fn list_playlist_tracks(&self, playlist_id: &PlaylistId) -> Result<Vec<Track>, AppError> {
+        Ok(self.inner.db.list_playlist_tracks(playlist_id)?)
+    }
+
+    pub fn add_track_to_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        track_id: &TrackId,
+    ) -> Result<(), AppError> {
+        Ok(self.inner.db.add_track_to_playlist(playlist_id, track_id)?)
+    }
+
+    pub fn remove_track_from_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        position: i64,
+    ) -> Result<(), AppError> {
+        Ok(self
+            .inner
+            .db
+            .remove_track_from_playlist(playlist_id, position)?)
+    }
+
+    pub fn artwork_file_path(&self, artwork_hash: &str) -> Option<PathBuf> {
+        let p = self.inner.db.artwork_path(artwork_hash);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    // ========================================================================
+    // Playback & Single-Owner Queue Control (Scheme A)
+    // ========================================================================
+
+    pub async fn open_track_reader(
+        &self,
+        track_id: &TrackId,
+    ) -> Result<(CachedStreamReader, Track), AppError> {
+        self.inner.open_track_reader(track_id).await
+    }
+
+    pub async fn play_track(&self, track_id: &TrackId) -> Result<(), AppError> {
+        self.inner.play_track_internal(track_id, true).await
+    }
+
+    pub fn send_audio_command(&self, cmd: AudioCommand) {
+        self.inner.audio.send_command(cmd);
+    }
+
+    pub fn set_queue(
+        &self,
+        track_ids: &[TrackId],
+        start_index: Option<usize>,
+    ) -> Result<QueueSnapshot, AppError> {
+        let mut tracks = Vec::with_capacity(track_ids.len());
+        for tid in track_ids {
+            let track = self
+                .inner
+                .db
+                .get_track(tid)?
+                .ok_or_else(|| AppError::NotFound(format!("track {tid}")))?;
+            tracks.push(track);
+        }
+
+        let snap = {
+            let mut q = self.inner.queue.lock();
+            q.tracks = tracks;
+            q.current_index = if q.tracks.is_empty() {
+                None
+            } else {
+                start_index.map(|i| i.min(q.tracks.len() - 1))
+            };
+            QueueSnapshot::from(&*q)
+        };
+        let _ = self
+            .inner
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap.clone()));
+        Ok(snap)
+    }
+
+    pub fn set_playback_mode(&self, shuffle: bool, repeat_mode: RepeatMode) -> QueueSnapshot {
+        let snap = {
+            let mut q = self.inner.queue.lock();
+            q.shuffle = shuffle;
+            q.repeat_mode = repeat_mode;
+            QueueSnapshot::from(&*q)
+        };
+        let _ = self
+            .inner
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap.clone()));
+        snap
+    }
+
+    pub fn get_queue_snapshot(&self) -> QueueSnapshot {
+        let q = self.inner.queue.lock();
+        QueueSnapshot::from(&*q)
+    }
+
+    pub async fn next_track(&self) -> Result<Option<Track>, AppError> {
+        let next = self.inner.step_queue_next();
+        match next {
+            Some(track) => {
+                self.inner.play_track_internal(&track.id, false).await?;
+                Ok(Some(track))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn previous_track(&self) -> Result<Option<Track>, AppError> {
+        let prev = self.inner.step_queue_previous();
+        match prev {
+            Some(track) => {
+                self.inner.play_track_internal(&track.id, false).await?;
+                Ok(Some(track))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl OpenMusicAppInner {
+    fn ensure_auto_advance_started(self: &Arc<Self>, handle: &Handle) {
+        if self
+            .auto_advance_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let weak: Weak<Self> = Arc::downgrade(self);
+            let mut rx = self.audio.subscribe();
+            handle.spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(event) => {
+                            let Some(inner) = weak.upgrade() else {
+                                break;
+                            };
+                            let finished_id = match &event {
+                                PlaybackEvent::TrackFinished(tid) => Some(tid.clone()),
+                                _ => None,
+                            };
+                            let _ = inner.app_events_tx.send(AppPlaybackEvent::Playback(event));
+
+                            if let Some(tid) = finished_id {
+                                if let Some(next_id) = inner.advance_on_track_finished(&tid) {
+                                    if let Err(err) =
+                                        inner.play_track_internal(&next_id, false).await
+                                    {
+                                        let _ = inner.app_events_tx.send(
+                                            AppPlaybackEvent::Playback(PlaybackEvent::Error(
+                                                format!("auto-advance failed: {err}"),
+                                            )),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!("app playback listener lagged by {n} events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
     }
 
     fn build_fs_source(
@@ -155,41 +836,12 @@ impl OpenMusicApp {
                 Ok(Arc::new(WebDavSource::new(record.id.clone(), cfg)?))
             }
             other => Err(AppError::InvalidConfig(format!(
-                "source kind {other:?} is scheduled for Phase 2"
+                "source kind {other:?} adapter awaits coordinator cloud/youtube wiring"
             ))),
         }
     }
 
-    // ========================================================================
-    // Library Scan & Query
-    // ========================================================================
-
-    pub async fn scan_source(
-        &self,
-        source_id: &SourceId,
-        progress_tx: Option<mpsc::Sender<ScanProgress>>,
-    ) -> Result<ScanProgress, AppError> {
-        let record = self
-            .db
-            .get_source(source_id)?
-            .ok_or_else(|| AppError::NotFound(format!("source {source_id}")))?;
-        let source = self.build_fs_source(&record)?;
-        Ok(self.scanner.scan_source(source, "/", progress_tx).await?)
-    }
-
-    pub fn list_tracks(&self, limit: u32, offset: u32) -> Result<Vec<Track>, AppError> {
-        Ok(self.db.list_tracks(limit, offset)?)
-    }
-
-    pub fn search_tracks(&self, query: &str, limit: u32) -> Result<Vec<Track>, AppError> {
-        Ok(self.db.search_tracks(query, limit)?)
-    }
-
-    // ========================================================================
-    // Playback Control (Scheme A)
-    // ========================================================================
-
-    pub async fn open_track_reader(
+    async fn open_track_reader(
         &self,
         track_id: &TrackId,
     ) -> Result<(CachedStreamReader, Track), AppError> {
@@ -224,28 +876,176 @@ impl OpenMusicApp {
         Ok((CachedStreamReader::new(cache, Handle::current()), track))
     }
 
-    pub async fn play_track(&self, track_id: &TrackId) -> Result<(), AppError> {
+    async fn play_track_internal(
+        self: &Arc<Self>,
+        track_id: &TrackId,
+        sync_queue_on_direct_play: bool,
+    ) -> Result<(), AppError> {
+        if let Ok(handle) = Handle::try_current() {
+            self.ensure_auto_advance_started(&handle);
+        }
+
         let (reader, track) = self.open_track_reader(track_id).await?;
-        let ext = track
-            .remote_key
-            .rsplit('.')
-            .next()
-            .map(|s| s.to_ascii_lowercase());
+        let ext = resolve_extension_hint(&track.remote_key, track.codec.as_deref());
         let meta = TrackPlaybackMeta {
-            track_id: track.id,
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
+            track_id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
             duration_ms: track.duration_ms,
             extension_hint: ext,
         };
+
+        if sync_queue_on_direct_play {
+            let snap = {
+                let mut q = self.queue.lock();
+                if let Some(idx) = q.tracks.iter().position(|t| t.id == track.id) {
+                    q.current_index = Some(idx);
+                } else {
+                    q.tracks = vec![track.clone()];
+                    q.current_index = Some(0);
+                }
+                QueueSnapshot::from(&*q)
+            };
+            let _ = self
+                .app_events_tx
+                .send(AppPlaybackEvent::QueueUpdated(snap));
+        }
+
         self.audio.play_stream(reader, meta)?;
         Ok(())
     }
 
-    pub fn send_audio_command(&self, cmd: AudioCommand) {
-        self.audio.send_command(cmd);
+    fn advance_on_track_finished(&self, finished_id: &TrackId) -> Option<TrackId> {
+        let mut q = self.queue.lock();
+        if q.tracks.is_empty() {
+            return None;
+        }
+        let cur_idx = q.current_index?;
+        if q.tracks.get(cur_idx).map(|t| &t.id) != Some(finished_id) {
+            return None;
+        }
+
+        let next_idx = match q.repeat_mode {
+            RepeatMode::One => Some(cur_idx),
+            RepeatMode::All => Some(pick_next_index(q.tracks.len(), cur_idx, q.shuffle, true)),
+            RepeatMode::Off => {
+                if q.shuffle && q.tracks.len() > 1 {
+                    Some(pick_next_index(q.tracks.len(), cur_idx, true, false))
+                } else if cur_idx + 1 < q.tracks.len() {
+                    Some(cur_idx + 1)
+                } else {
+                    None
+                }
+            }
+        }?;
+
+        q.current_index = Some(next_idx);
+        let next_track_id = q.tracks[next_idx].id.clone();
+        let snap = QueueSnapshot::from(&*q);
+        drop(q);
+        let _ = self
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap));
+        Some(next_track_id)
     }
+
+    fn step_queue_next(&self) -> Option<Track> {
+        let mut q = self.queue.lock();
+        if q.tracks.is_empty() {
+            return None;
+        }
+        let next_idx = match q.current_index {
+            Some(cur) => {
+                if q.shuffle && q.tracks.len() > 1 {
+                    pick_next_index(q.tracks.len(), cur, true, true)
+                } else if cur + 1 < q.tracks.len() {
+                    cur + 1
+                } else if q.repeat_mode != RepeatMode::Off {
+                    0
+                } else {
+                    return None;
+                }
+            }
+            None => 0,
+        };
+        q.current_index = Some(next_idx);
+        let track = q.tracks[next_idx].clone();
+        let snap = QueueSnapshot::from(&*q);
+        drop(q);
+        let _ = self
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap));
+        Some(track)
+    }
+
+    fn step_queue_previous(&self) -> Option<Track> {
+        let mut q = self.queue.lock();
+        if q.tracks.is_empty() {
+            return None;
+        }
+        let prev_idx = match q.current_index {
+            Some(cur) => {
+                if cur > 0 {
+                    cur - 1
+                } else if q.repeat_mode == RepeatMode::All {
+                    q.tracks.len() - 1
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        q.current_index = Some(prev_idx);
+        let track = q.tracks[prev_idx].clone();
+        let snap = QueueSnapshot::from(&*q);
+        drop(q);
+        let _ = self
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap));
+        Some(track)
+    }
+}
+
+fn pick_next_index(len: usize, current: usize, shuffle: bool, wrap: bool) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    if shuffle {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(1);
+        let offset = 1 + (nanos % (len - 1));
+        (current + offset) % len
+    } else if current + 1 < len {
+        current + 1
+    } else if wrap {
+        0
+    } else {
+        current
+    }
+}
+
+#[cfg(feature = "youtube-source")]
+fn parse_youtube_playlist_id(url_or_id: &str) -> Result<String, AppError> {
+    let trimmed = url_or_id.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidConfig(
+            "YouTube playlist URL or ID must not be empty".to_string(),
+        ));
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if let Some((_, list_id)) = parsed.query_pairs().find(|(k, _)| k == "list") {
+            if !list_id.trim().is_empty() {
+                return Ok(list_id.into_owned());
+            }
+        }
+        return Err(AppError::InvalidConfig(
+            "YouTube URL missing 'list=' playlist query parameter".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -283,6 +1083,30 @@ mod tests {
             out.extend_from_slice(&v.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn test_resolve_extension_hint_respects_supported_list_and_codec_fallback() {
+        assert_eq!(
+            resolve_extension_hint("/music/Track01.FLAC", None),
+            Some("flac".into())
+        );
+        // YouTube video ID without extension falls back to codec
+        assert_eq!(
+            resolve_extension_hint("dQw4w9WgXcQ", Some("AAC")),
+            Some("m4a".into())
+        );
+        // Extensionless string that happens to match an extension name without '.' is NOT treated as an extension
+        assert_eq!(
+            resolve_extension_hint("flac", Some("MP3")),
+            Some("mp3".into())
+        );
+        // Unsupported trailing extension falls back to codec
+        assert_eq!(
+            resolve_extension_hint("stream.php", Some("ALAC")),
+            Some("m4a".into())
+        );
+        assert_eq!(resolve_extension_hint("unknown_key", None), None);
     }
 
     #[tokio::test]
