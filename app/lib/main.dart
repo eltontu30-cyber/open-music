@@ -267,6 +267,15 @@ class _NowPlayingBar extends StatelessWidget {
                               ),
                             ),
                           )
+                        else if (snap.handoffNotice != null)
+                          Text(
+                            snap.handoffNotice!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: Theme.of(context).colorScheme.primary,
+                            ),
+                          )
                         else if (track != null)
                           Text(
                             '${track.artist ?? "Unknown"} · ${track.audioQualityLabel}',
@@ -277,6 +286,12 @@ class _NowPlayingBar extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (engine.isYouTubeTrack(track))
+                    IconButton(
+                      tooltip: '在 YouTube Music 中打开',
+                      icon: const Icon(Icons.open_in_new_rounded),
+                      onPressed: () => engine.openYouTubeTrackInApp(track!),
+                    ),
                   if (isWide)
                     IconButton(
                       tooltip: '上一首',

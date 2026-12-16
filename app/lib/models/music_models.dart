@@ -196,6 +196,7 @@ class PlaybackSnapshot {
     this.volume = 0.85,
     this.queue = const QueueSnapshot(),
     this.lastError,
+    this.handoffNotice,
   });
 
   final PlaybackState state;
@@ -207,6 +208,7 @@ class PlaybackSnapshot {
   final double volume;
   final QueueSnapshot queue;
   final String? lastError;
+  final String? handoffNotice;
 
   double get bufferedRatio {
     final total = totalBytes;
@@ -226,6 +228,8 @@ class PlaybackSnapshot {
     QueueSnapshot? queue,
     String? lastError,
     bool clearError = false,
+    String? handoffNotice,
+    bool clearHandoffNotice = false,
   }) {
     return PlaybackSnapshot(
       state: state ?? this.state,
@@ -237,6 +241,9 @@ class PlaybackSnapshot {
       volume: volume ?? this.volume,
       queue: queue ?? this.queue,
       lastError: clearError ? null : (lastError ?? this.lastError),
+      handoffNotice: clearHandoffNotice
+          ? null
+          : (handoffNotice ?? this.handoffNotice),
     );
   }
 }

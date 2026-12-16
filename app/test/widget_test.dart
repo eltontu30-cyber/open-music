@@ -326,6 +326,7 @@ void main() {
     );
     expect(msg, contains('HTTP 403'));
     expect(msg, contains('App 内直接播放'));
+    expect(msg, contains('YouTube Music'));
 
     final nonYt = RustFfiEngineClient.formatPlaybackError(
       'HTTP 403 Forbidden',
@@ -333,4 +334,57 @@ void main() {
     );
     expect(nonYt, 'HTTP 403 Forbidden');
   });
+
+  testWidgets(
+    'YouTube playlist hands off to local YouTube Music and Sources view toggles playback mode',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final launched = <Uri>[];
+      final engine = InMemoryEngineClient(
+        youtubeLauncher: YouTubeMusicLauncher(
+          isIOSOverride: () => true,
+          launchDelegate: (uri, mode) async {
+            launched.add(uri);
+            return true;
+          },
+        ),
+      );
+      await engine.importYouTubePlaylist(
+        'PLwidgetDemo01',
+        name: '古风歌单',
+      );
+
+      await tester.pumpWidget(OpenMusicRootApp(engine: engine));
+      await tester.pumpAndSettle();
+
+      // Open Playlists tab -> YouTube playlist offers direct YouTube Music handoff button
+      await tester.tap(find.text('歌单'));
+      await tester.pumpAndSettle();
+      expect(find.text('在 YouTube Music 中播放'), findsOneWidget);
+
+      await tester.tap(find.text('在 YouTube Music 中播放'));
+      await tester.pumpAndSettle();
+      expect(launched, hasLength(1));
+      expect(
+        launched.single.toString(),
+        'https://music.youtube.com/playlist?list=PLwidgetDemo01',
+      );
+      expect(engine.playback.lastError, isNull);
+      expect(engine.playback.handoffNotice, contains('YouTube Music'));
+
+      // Switch to Sources tab -> verify YouTube playback mode switcher toggles cleanly
+      await tester.tap(find.text('音源'));
+      await tester.pumpAndSettle();
+      expect(find.text('YouTube 播放方式'), findsOneWidget);
+      expect(find.text('本机 YouTube Music'), findsOneWidget);
+      expect(find.text('App 内直连'), findsOneWidget);
+
+      await tester.tap(find.text('App 内直连'));
+      await tester.pumpAndSettle();
+      expect(engine.youtubePlaybackMode, YouTubePlaybackMode.inAppDirect);
+    },
+  );
 }

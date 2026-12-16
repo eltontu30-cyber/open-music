@@ -306,6 +306,10 @@ class _PlaylistDetailPane extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tracks = engine.playlistTracks(playlist.id);
+    final isYouTubePlaylist =
+        playlist.externalId != null && playlist.externalId!.trim().isNotEmpty;
+    final useYouTubeHandoff = isYouTubePlaylist &&
+        engine.youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -326,23 +330,48 @@ class _PlaylistDetailPane extends StatelessWidget {
                     Text(
                       playlist.description!,
                       style: Theme.of(context).textTheme.bodySmall,
+                    )
+                  else if (useYouTubeHandoff)
+                    Text(
+                      '点击曲目或按钮将交由本机 YouTube Music 播放（使用你的 Premium，不报 403）',
+                      style: Theme.of(context).textTheme.bodySmall,
                     ),
                 ],
               ),
             ),
-            OutlinedButton.icon(
-              onPressed: () => _showAddTrackDialog(context, engine, playlist),
-              icon: const Icon(Icons.add),
-              label: const Text('添加曲目'),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.icon(
-              onPressed: tracks.isEmpty
-                  ? null
-                  : () => engine.playTrack(tracks.first, queue: tracks),
-              icon: const Icon(Icons.play_arrow_rounded),
-              label: const Text('播放全部'),
-            ),
+            if (!isYouTubePlaylist) ...[
+              OutlinedButton.icon(
+                onPressed: () => _showAddTrackDialog(context, engine, playlist),
+                icon: const Icon(Icons.add),
+                label: const Text('添加曲目'),
+              ),
+              const SizedBox(width: 8),
+            ],
+            if (useYouTubeHandoff)
+              FilledButton.icon(
+                onPressed: () async {
+                  final res = await engine.openYouTubePlaylistInApp(playlist);
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text(res.userNotice)),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.open_in_new_rounded),
+                label: const Text('在 YouTube Music 中播放'),
+              )
+            else
+              FilledButton.icon(
+                onPressed: tracks.isEmpty
+                    ? null
+                    : () => engine.playTrack(
+                          tracks.first,
+                          queue: tracks,
+                          playlistExternalId: playlist.externalId,
+                        ),
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: const Text('播放全部'),
+              ),
           ],
         ),
         const SizedBox(height: 12),
@@ -355,19 +384,50 @@ class _PlaylistDetailPane extends StatelessWidget {
                   separatorBuilder: (_, _) => const Divider(height: 1),
                   itemBuilder: (context, index) {
                     final track = tracks[index];
+                    final isYtTrack =
+                        isYouTubePlaylist || engine.isYouTubeTrack(track);
                     return ListTile(
                       leading: Text('${index + 1}'),
                       title: Text(track.title),
                       subtitle: Text(
-                        '${track.artist ?? "Unknown"} · ${track.audioQualityLabel}',
+                        isYtTrack &&
+                                engine.youtubePlaybackMode ==
+                                    YouTubePlaybackMode.handoffToYouTubeMusic
+                            ? '${track.artist ?? "Unknown"} · 本机 YouTube Music'
+                            : '${track.artist ?? "Unknown"} · ${track.audioQualityLabel}',
                       ),
-                      trailing: IconButton(
-                        tooltip: '从歌单移除',
-                        icon: const Icon(Icons.remove_circle_outline_rounded),
-                        onPressed: () =>
-                            engine.removeTrackFromPlaylist(playlist.id, index),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (isYtTrack)
+                            IconButton(
+                              tooltip: '在 YouTube Music 中打开',
+                              icon: const Icon(Icons.open_in_new_rounded, size: 20),
+                              onPressed: () async {
+                                final res = await engine.openYouTubeTrackInApp(
+                                  track,
+                                  playlistExternalId: playlist.externalId,
+                                );
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text(res.userNotice)),
+                                  );
+                                }
+                              },
+                            ),
+                          IconButton(
+                            tooltip: '从歌单移除',
+                            icon: const Icon(Icons.remove_circle_outline_rounded),
+                            onPressed: () =>
+                                engine.removeTrackFromPlaylist(playlist.id, index),
+                          ),
+                        ],
                       ),
-                      onTap: () => engine.playTrack(track, queue: tracks),
+                      onTap: () => engine.playTrack(
+                        track,
+                        queue: tracks,
+                        playlistExternalId: playlist.externalId,
+                      ),
                     );
                   },
                 ),

@@ -11,6 +11,15 @@ import '../models/music_models.dart';
 import '../src/rust/api.dart' as rust_api;
 import '../src/rust/frb_generated.dart';
 import 'oauth_bridge.dart';
+import 'youtube_handoff.dart';
+
+export 'youtube_handoff.dart'
+    show
+        YouTubeHandoffChannel,
+        YouTubeHandoffResult,
+        YouTubeHandoffUrls,
+        YouTubeMusicLauncher,
+        YouTubePlaybackMode;
 
 abstract class SecureTokenStore {
   Future<String?> read();
@@ -114,7 +123,17 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
   ScanProgressModel? get activeScan;
   bool get isYouTubeEnabled;
   bool get isInitialized;
+  YouTubePlaybackMode get youtubePlaybackMode;
   String? artworkPathForHash(String? hash);
+  bool isYouTubeTrack(MusicTrack? track);
+  Future<void> setYouTubePlaybackMode(YouTubePlaybackMode mode);
+  Future<YouTubeHandoffResult> openYouTubeTrackInApp(
+    MusicTrack track, {
+    String? playlistExternalId,
+  });
+  Future<YouTubeHandoffResult> openYouTubePlaylistInApp(
+    MusicPlaylist playlist,
+  );
 
   List<MusicTrack> searchTracks(String query);
   Future<List<MusicTrack>> searchTracksAsync(String query, {int limit = 200});
@@ -158,7 +177,11 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
   Future<void> removeTrackFromPlaylist(String playlistId, int position);
   Future<MusicPlaylist> importYouTubePlaylist(String urlOrId, {String? name});
 
-  Future<void> playTrack(MusicTrack track, {List<MusicTrack>? queue});
+  Future<void> playTrack(
+    MusicTrack track, {
+    List<MusicTrack>? queue,
+    String? playlistExternalId,
+  });
   Future<void> setQueue(List<MusicTrack> queueTracks, {int? startIndex});
   Future<void> removeFromQueue(int index);
   Future<void> reorderQueue(int oldIndex, int newIndex);
@@ -180,9 +203,12 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
 // ============================================================================
 
 class RustFfiEngineClient extends OpenMusicEngineClient {
-  RustFfiEngineClient._({
+  RustFfiEngineClient._(
+    this._dataDir, {
     SecureTokenStore? tokenStore,
-  }) : _tokenStore = tokenStore ?? defaultTokenStore();
+    YouTubeMusicLauncher? youtubeLauncher,
+  })  : _tokenStore = tokenStore ?? defaultTokenStore(),
+        _youtubeLauncher = youtubeLauncher ?? YouTubeMusicLauncher();
 
   static bool _rustLibInitialized = false;
 
@@ -193,7 +219,9 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     return const RustVaultTokenStore();
   }
 
+  final String _dataDir;
   final SecureTokenStore _tokenStore;
+  final YouTubeMusicLauncher _youtubeLauncher;
   final List<MusicSource> _sources = [];
   final List<MusicTrack> _tracks = [];
   final List<MusicPlaylist> _playlists = [];
@@ -204,6 +232,8 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   ScanProgressModel? _activeScan;
   bool _isYouTubeEnabled = false;
   bool _initialized = false;
+  YouTubePlaybackMode _youtubePlaybackMode =
+      YouTubePlaybackMode.handoffToYouTubeMusic;
   StreamSubscription<rust_api.PlaybackEventDto>? _playbackSub;
 
   static ExternalLibrary? defaultExternalLibrary() {
@@ -227,6 +257,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     String? dataDir,
     ExternalLibrary? externalLibrary,
     SecureTokenStore? tokenStore,
+    YouTubeMusicLauncher? youtubeLauncher,
   }) async {
     if (!_rustLibInitialized) {
       final lib = externalLibrary ?? defaultExternalLibrary();
@@ -234,10 +265,15 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       _rustLibInitialized = true;
     }
 
-    final client = RustFfiEngineClient._(tokenStore: tokenStore);
     final resolvedDir = dataDir ??
         p.join((await getApplicationSupportDirectory()).path, 'open_music');
+    final client = RustFfiEngineClient._(
+      resolvedDir,
+      tokenStore: tokenStore,
+      youtubeLauncher: youtubeLauncher,
+    );
     await rust_api.initApp(dataDir: resolvedDir);
+    await client._loadUiPrefs();
     client._isYouTubeEnabled = rust_api.isYoutubeEnabled();
     await client._hydrateTokensFromStorage();
     await client._subscribePlaybackStream();
@@ -264,9 +300,13 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   void _handlePlaybackEvent(rust_api.PlaybackEventDto event) {
     event.when(
       stateChanged: (state) {
+        final mapped = _mapPlaybackState(state);
         _playback = _playback.copyWith(
-          state: _mapPlaybackState(state),
+          state: mapped,
           clearError: state != rust_api.PlaybackStateDto.error,
+          clearHandoffNotice: mapped == PlaybackState.playing ||
+              mapped == PlaybackState.buffering ||
+              mapped == PlaybackState.stopped,
         );
         notifyListeners();
       },
@@ -281,7 +321,10 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       },
       trackChanged: (meta) {
         if (meta == null) {
-          _playback = _playback.copyWith(clearCurrentTrack: true);
+          _playback = _playback.copyWith(
+            clearCurrentTrack: true,
+            clearHandoffNotice: true,
+          );
         } else {
           final existing = _findTrackById(meta.trackId);
           final resolved = existing ??
@@ -300,6 +343,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
             durationMs:
                 meta.durationMs?.toInt() ?? resolved.durationMs ?? 0,
             clearError: true,
+            clearHandoffNotice: !isYouTubeTrack(resolved),
           );
         }
         notifyListeners();
@@ -315,14 +359,19 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       error: (message) {
         _playback = _playback.copyWith(
           state: PlaybackState.error,
-          lastError: formatPlaybackError(message, isYouTube: _isYouTubeTrack(_playback.currentTrack)),
+          lastError: formatPlaybackError(
+            message,
+            isYouTube: isYouTubeTrack(_playback.currentTrack),
+          ),
+          clearHandoffNotice: true,
         );
         notifyListeners();
       },
     );
   }
 
-  bool _isYouTubeTrack(MusicTrack? track) {
+  @override
+  bool isYouTubeTrack(MusicTrack? track) {
     if (track == null) return false;
     for (final src in _sources) {
       if (src.id == track.sourceId) {
@@ -332,6 +381,62 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     return false;
   }
 
+  String? _resolvePlaylistExternalIdForTrack(
+    MusicTrack track, {
+    String? explicitPlaylistExternalId,
+  }) {
+    final explicit = YouTubeHandoffUrls.normalizePlaylistId(
+      explicitPlaylistExternalId,
+    );
+    if (explicit != null) return explicit;
+
+    for (final pl in _playlists) {
+      final extId = YouTubeHandoffUrls.normalizePlaylistId(pl.externalId);
+      if (extId == null) continue;
+      final cachedTracks = _playlistTracks[pl.id];
+      if (cachedTracks != null && cachedTracks.any((t) => t.id == track.id)) {
+        return extId;
+      }
+    }
+    for (final pl in _playlists) {
+      if (pl.sourceId == track.sourceId) {
+        final extId = YouTubeHandoffUrls.normalizePlaylistId(pl.externalId);
+        if (extId != null) return extId;
+      }
+    }
+    return null;
+  }
+
+  File get _uiPrefsFile => File(p.join(_dataDir, 'ui_prefs.json'));
+
+  Future<void> _loadUiPrefs() async {
+    try {
+      final file = _uiPrefsFile;
+      if (!await file.exists()) return;
+      final raw = await file.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        _youtubePlaybackMode = YouTubePlaybackMode.fromId(
+          decoded['youtube_playback_mode'] as String?,
+        );
+      }
+    } catch (_) {
+      // Keep safe default when preference file is absent or unreadable.
+    }
+  }
+
+  Future<void> _saveUiPrefs() async {
+    try {
+      final file = _uiPrefsFile;
+      await file.parent.create(recursive: true);
+      await file.writeAsString(
+        jsonEncode({'youtube_playback_mode': _youtubePlaybackMode.id}),
+      );
+    } catch (_) {
+      // Ignore non-fatal preference persistence failures.
+    }
+  }
+
   static String formatPlaybackError(String raw, {required bool isYouTube}) {
     final lower = raw.toLowerCase();
     if (isYouTube &&
@@ -339,7 +444,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
             lower.contains('forbidden') ||
             lower.contains('login_required') ||
             lower.contains('authentication failed'))) {
-      return 'YouTube 限制了该曲目直连音频流 (HTTP 403)，无法在 App 内直接播放；未受限曲目或云盘/本地音源可正常播放。';
+      return 'YouTube 限制了该曲目直连音频流 (HTTP 403)，无法在 App 内直接播放；可点击“在 YouTube Music 中打开”使用本机 Premium 播放。';
     }
     return raw;
   }
@@ -413,6 +518,94 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   bool get isInitialized => _initialized;
+
+  @override
+  YouTubePlaybackMode get youtubePlaybackMode => _youtubePlaybackMode;
+
+  @override
+  Future<void> setYouTubePlaybackMode(YouTubePlaybackMode mode) async {
+    if (_youtubePlaybackMode == mode) return;
+    _youtubePlaybackMode = mode;
+    notifyListeners();
+    await _saveUiPrefs();
+  }
+
+  Future<void> _pauseLocalAudioForHandoff() async {
+    if (_playback.state == PlaybackState.playing ||
+        _playback.state == PlaybackState.buffering) {
+      try {
+        await pause();
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<YouTubeHandoffResult> openYouTubeTrackInApp(
+    MusicTrack track, {
+    String? playlistExternalId,
+  }) async {
+    await _pauseLocalAudioForHandoff();
+    final resolvedPlaylistId = _resolvePlaylistExternalIdForTrack(
+      track,
+      explicitPlaylistExternalId: playlistExternalId,
+    );
+    final result = await _youtubeLauncher.openTrack(
+      videoId: track.remoteKey,
+      playlistId: resolvedPlaylistId,
+    );
+    if (result.launched) {
+      _playback = _playback.copyWith(
+        state: PlaybackState.paused,
+        currentTrack: track,
+        positionMs: 0,
+        durationMs: track.durationMs ?? 0,
+        clearError: true,
+        handoffNotice: result.userNotice,
+      );
+    } else {
+      _playback = _playback.copyWith(
+        state: PlaybackState.error,
+        currentTrack: track,
+        lastError: result.userNotice,
+        clearHandoffNotice: true,
+      );
+    }
+    notifyListeners();
+    return result;
+  }
+
+  @override
+  Future<YouTubeHandoffResult> openYouTubePlaylistInApp(
+    MusicPlaylist playlist,
+  ) async {
+    final extId = playlist.externalId;
+    if (extId == null || extId.trim().isEmpty) {
+      return const YouTubeHandoffResult.failure('该歌单不是 YouTube 歌单');
+    }
+    await _pauseLocalAudioForHandoff();
+    final result = await _youtubeLauncher.openPlaylist(extId);
+    final plTracks = playlistTracks(playlist.id);
+    if (result.launched) {
+      _playback = _playback.copyWith(
+        state: PlaybackState.paused,
+        currentTrack: plTracks.isNotEmpty ? plTracks.first : _playback.currentTrack,
+        positionMs: 0,
+        durationMs: plTracks.isNotEmpty
+            ? (plTracks.first.durationMs ?? 0)
+            : _playback.durationMs,
+        clearError: true,
+        handoffNotice: '${result.userNotice}（${playlist.name}）',
+      );
+    } else {
+      _playback = _playback.copyWith(
+        state: PlaybackState.error,
+        lastError: result.userNotice,
+        clearHandoffNotice: true,
+      );
+    }
+    notifyListeners();
+    return result;
+  }
 
   @override
   String? artworkPathForHash(String? hash) {
@@ -655,14 +848,27 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   }
 
   @override
-  Future<void> playTrack(MusicTrack track, {List<MusicTrack>? queue}) async {
+  Future<void> playTrack(
+    MusicTrack track, {
+    List<MusicTrack>? queue,
+    String? playlistExternalId,
+  }) async {
     if (queue != null && queue.isNotEmpty) {
       final idx = queue.indexWhere((t) => t.id == track.id);
-      await rust_api.setQueue(
-        trackIds: queue.map((t) => t.id).toList(),
+      await setQueue(
+        queue,
         startIndex: idx >= 0 ? idx : 0,
       );
     }
+    if (isYouTubeTrack(track) &&
+        _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
+      await openYouTubeTrackInApp(
+        track,
+        playlistExternalId: playlistExternalId,
+      );
+      return;
+    }
+    _playback = _playback.copyWith(clearHandoffNotice: true);
     try {
       await rust_api.playTrack(trackId: track.id);
     } catch (e) {
@@ -671,8 +877,9 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
         currentTrack: track,
         lastError: formatPlaybackError(
           e.toString(),
-          isYouTube: _isYouTubeTrack(track),
+          isYouTube: isYouTubeTrack(track),
         ),
+        clearHandoffNotice: true,
       );
       notifyListeners();
     }
@@ -731,6 +938,12 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     if (index < 0 || index >= qTracks.length) return;
     await setQueue(qTracks, startIndex: index);
     final target = qTracks[index];
+    if (isYouTubeTrack(target) &&
+        _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
+      await openYouTubeTrackInApp(target);
+      return;
+    }
+    _playback = _playback.copyWith(clearHandoffNotice: true);
     try {
       await rust_api.playTrack(trackId: target.id);
     } catch (e) {
@@ -739,8 +952,9 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
         currentTrack: target,
         lastError: formatPlaybackError(
           e.toString(),
-          isYouTube: _isYouTubeTrack(target),
+          isYouTube: isYouTubeTrack(target),
         ),
+        clearHandoffNotice: true,
       );
       notifyListeners();
     }
@@ -758,7 +972,13 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> togglePlayPause() async {
-    if (_playback.currentTrack == null) return;
+    final current = _playback.currentTrack;
+    if (current == null) return;
+    if (isYouTubeTrack(current) &&
+        _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
+      await openYouTubeTrackInApp(current);
+      return;
+    }
     if (_playback.state == PlaybackState.playing) {
       await pause();
     } else {
@@ -783,6 +1003,19 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> nextTrack() async {
+    final q = _playback.queue;
+    if (_youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic &&
+        !q.shuffle &&
+        q.tracks.isNotEmpty) {
+      final cur = q.currentIndex ?? 0;
+      final nextIdx = cur + 1 < q.tracks.length
+          ? cur + 1
+          : (q.repeatMode != QueueRepeatMode.off ? 0 : null);
+      if (nextIdx != null && isYouTubeTrack(q.tracks[nextIdx])) {
+        await jumpToQueueIndex(nextIdx);
+        return;
+      }
+    }
     try {
       await rust_api.nextTrack();
     } catch (e) {
@@ -790,8 +1023,9 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
         state: PlaybackState.error,
         lastError: formatPlaybackError(
           e.toString(),
-          isYouTube: _isYouTubeTrack(_playback.currentTrack),
+          isYouTube: isYouTubeTrack(_playback.currentTrack),
         ),
+        clearHandoffNotice: true,
       );
       notifyListeners();
     }
@@ -799,6 +1033,19 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> previousTrack() async {
+    final q = _playback.queue;
+    if (_youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic &&
+        !q.shuffle &&
+        q.tracks.isNotEmpty) {
+      final cur = q.currentIndex ?? 0;
+      final prevIdx = cur > 0
+          ? cur - 1
+          : (q.repeatMode == QueueRepeatMode.all ? q.tracks.length - 1 : 0);
+      if (isYouTubeTrack(q.tracks[prevIdx])) {
+        await jumpToQueueIndex(prevIdx);
+        return;
+      }
+    }
     try {
       await rust_api.previousTrack();
     } catch (e) {
@@ -806,8 +1053,9 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
         state: PlaybackState.error,
         lastError: formatPlaybackError(
           e.toString(),
-          isYouTube: _isYouTubeTrack(_playback.currentTrack),
+          isYouTube: isYouTubeTrack(_playback.currentTrack),
         ),
+        clearHandoffNotice: true,
       );
       notifyListeners();
     }
@@ -976,9 +1224,21 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 // ============================================================================
 
 class InMemoryEngineClient extends OpenMusicEngineClient {
-  InMemoryEngineClient({this.youtubeEnabled = true});
+  InMemoryEngineClient({
+    this.youtubeEnabled = true,
+    YouTubeMusicLauncher? youtubeLauncher,
+    YouTubePlaybackMode initialYouTubeMode =
+        YouTubePlaybackMode.handoffToYouTubeMusic,
+  })  : _youtubeLauncher = youtubeLauncher ??
+            YouTubeMusicLauncher(
+              launchDelegate: (uri, mode) async => true,
+              isIOSOverride: () => false,
+            ),
+        _youtubePlaybackMode = initialYouTubeMode;
 
   final bool youtubeEnabled;
+  final YouTubeMusicLauncher _youtubeLauncher;
+  YouTubePlaybackMode _youtubePlaybackMode;
 
   final List<MusicSource> _sources = [
     const MusicSource(
@@ -1086,6 +1346,117 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
 
   @override
   bool get isInitialized => true;
+
+  @override
+  YouTubePlaybackMode get youtubePlaybackMode => _youtubePlaybackMode;
+
+  @override
+  bool isYouTubeTrack(MusicTrack? track) {
+    if (track == null) return false;
+    for (final src in _sources) {
+      if (src.id == track.sourceId) {
+        return src.kind == SourceKind.youtube;
+      }
+    }
+    return false;
+  }
+
+  @override
+  Future<void> setYouTubePlaybackMode(YouTubePlaybackMode mode) async {
+    _youtubePlaybackMode = mode;
+    notifyListeners();
+  }
+
+  String? _resolvePlaylistExternalIdForTrack(
+    MusicTrack track, {
+    String? explicitPlaylistExternalId,
+  }) {
+    final explicit = YouTubeHandoffUrls.normalizePlaylistId(
+      explicitPlaylistExternalId,
+    );
+    if (explicit != null) return explicit;
+    for (final pl in _playlists) {
+      final extId = YouTubeHandoffUrls.normalizePlaylistId(pl.externalId);
+      if (extId == null) continue;
+      final cached = _playlistTracks[pl.id];
+      if (cached != null && cached.any((t) => t.id == track.id)) {
+        return extId;
+      }
+    }
+    for (final pl in _playlists) {
+      if (pl.sourceId == track.sourceId) {
+        final extId = YouTubeHandoffUrls.normalizePlaylistId(pl.externalId);
+        if (extId != null) return extId;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<YouTubeHandoffResult> openYouTubeTrackInApp(
+    MusicTrack track, {
+    String? playlistExternalId,
+  }) async {
+    final resolvedPlaylistId = _resolvePlaylistExternalIdForTrack(
+      track,
+      explicitPlaylistExternalId: playlistExternalId,
+    );
+    final result = await _youtubeLauncher.openTrack(
+      videoId: track.remoteKey,
+      playlistId: resolvedPlaylistId,
+    );
+    if (result.launched) {
+      _playback = _playback.copyWith(
+        state: PlaybackState.paused,
+        currentTrack: track,
+        positionMs: 0,
+        durationMs: track.durationMs ?? 0,
+        clearError: true,
+        handoffNotice: result.userNotice,
+      );
+    } else {
+      _playback = _playback.copyWith(
+        state: PlaybackState.error,
+        currentTrack: track,
+        lastError: result.userNotice,
+        clearHandoffNotice: true,
+      );
+    }
+    notifyListeners();
+    return result;
+  }
+
+  @override
+  Future<YouTubeHandoffResult> openYouTubePlaylistInApp(
+    MusicPlaylist playlist,
+  ) async {
+    final extId = playlist.externalId;
+    if (extId == null || extId.trim().isEmpty) {
+      return const YouTubeHandoffResult.failure('该歌单不是 YouTube 歌单');
+    }
+    final result = await _youtubeLauncher.openPlaylist(extId);
+    final plTracks = playlistTracks(playlist.id);
+    if (result.launched) {
+      _playback = _playback.copyWith(
+        state: PlaybackState.paused,
+        currentTrack: plTracks.isNotEmpty ? plTracks.first : _playback.currentTrack,
+        positionMs: 0,
+        durationMs: plTracks.isNotEmpty
+            ? (plTracks.first.durationMs ?? 0)
+            : _playback.durationMs,
+        clearError: true,
+        handoffNotice: '${result.userNotice}（${playlist.name}）',
+      );
+    } else {
+      _playback = _playback.copyWith(
+        state: PlaybackState.error,
+        lastError: result.userNotice,
+        clearHandoffNotice: true,
+      );
+    }
+    notifyListeners();
+    return result;
+  }
 
   @override
   String? artworkPathForHash(String? hash) => null;
@@ -1295,19 +1666,49 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
     if (!youtubeEnabled) {
       throw StateError('YouTube source feature is disabled');
     }
+    final normalizedId =
+        YouTubeHandoffUrls.normalizePlaylistId(urlOrId) ?? urlOrId.trim();
+    final sourceId = 'src-yt-${_sources.length + 1}';
+    final resolvedName =
+        (name != null && name.isNotEmpty) ? name : 'YouTube Playlist';
+    _sources.add(
+      MusicSource(
+        id: sourceId,
+        kind: SourceKind.youtube,
+        name: resolvedName,
+        endpoint: 'https://www.youtube.com/playlist?list=$normalizedId',
+        trackCount: 1,
+      ),
+    );
+    final demoTrack = MusicTrack(
+      id: 'trk-yt-${_tracks.length + 1}',
+      sourceId: sourceId,
+      remoteKey: 'dQw4w9WgXcQ',
+      title: '$resolvedName — Track 1',
+      artist: 'YouTube Music',
+      album: resolvedName,
+      durationMs: 213000,
+      codec: 'AAC',
+    );
+    _tracks.add(demoTrack);
     final pl = MusicPlaylist(
       id: 'pl-yt-${_playlists.length + 1}',
-      name: (name != null && name.isNotEmpty) ? name : 'YouTube Playlist',
-      externalId: urlOrId,
+      name: resolvedName,
+      sourceId: sourceId,
+      externalId: normalizedId,
     );
     _playlists.insert(0, pl);
-    _playlistTracks[pl.id] = [];
+    _playlistTracks[pl.id] = [demoTrack];
     notifyListeners();
     return pl;
   }
 
   @override
-  Future<void> playTrack(MusicTrack track, {List<MusicTrack>? queue}) async {
+  Future<void> playTrack(
+    MusicTrack track, {
+    List<MusicTrack>? queue,
+    String? playlistExternalId,
+  }) async {
     QueueSnapshot nextQueue = _playback.queue;
     if (queue != null && queue.isNotEmpty) {
       final idx = queue.indexWhere((t) => t.id == track.id);
@@ -1325,6 +1726,16 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
       }
     }
 
+    if (isYouTubeTrack(track) &&
+        _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
+      _playback = _playback.copyWith(queue: nextQueue);
+      await openYouTubeTrackInApp(
+        track,
+        playlistExternalId: playlistExternalId,
+      );
+      return;
+    }
+
     _playback = _playback.copyWith(
       state: PlaybackState.playing,
       currentTrack: track,
@@ -1334,6 +1745,7 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
       totalBytes: 1024 * 1024,
       queue: nextQueue,
       clearError: true,
+      clearHandoffNotice: true,
     );
     notifyListeners();
   }
@@ -1410,11 +1822,20 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> togglePlayPause() async {
-    if (_playback.currentTrack == null) return;
+    final current = _playback.currentTrack;
+    if (current == null) return;
+    if (isYouTubeTrack(current) &&
+        _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
+      await openYouTubeTrackInApp(current);
+      return;
+    }
     final next = _playback.state == PlaybackState.playing
         ? PlaybackState.paused
         : PlaybackState.playing;
-    _playback = _playback.copyWith(state: next);
+    _playback = _playback.copyWith(
+      state: next,
+      clearHandoffNotice: next == PlaybackState.playing,
+    );
     notifyListeners();
   }
 

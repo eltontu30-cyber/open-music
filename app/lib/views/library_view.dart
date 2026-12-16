@@ -259,6 +259,12 @@ class _TracksList extends StatelessWidget {
                   style: Theme.of(context).textTheme.labelSmall,
                 ),
               ),
+              if (engine.isYouTubeTrack(track))
+                IconButton(
+                  tooltip: '在 YouTube Music 中打开',
+                  icon: const Icon(Icons.open_in_new_rounded, size: 20),
+                  onPressed: () => engine.openYouTubeTrackInApp(track),
+                ),
               IconButton(
                 tooltip: '添加到歌单',
                 icon: const Icon(Icons.playlist_add_rounded),

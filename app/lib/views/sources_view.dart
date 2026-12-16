@@ -64,6 +64,10 @@ class SourcesView extends ConsumerWidget {
                   ),
                 ],
               ),
+              if (engine.isYouTubeEnabled) ...[
+                const SizedBox(height: 12),
+                _YouTubePlaybackModeCard(engine: engine),
+              ],
               if (activeScan != null) ...[
                 const SizedBox(height: 12),
                 _ScanProgressCard(progress: activeScan),
@@ -765,5 +769,73 @@ class _SourceSetupWizardDialogState extends State<SourceSetupWizardDialog> {
         setState(() => _submitting = false);
       }
     }
+  }
+}
+
+class _YouTubePlaybackModeCard extends StatelessWidget {
+  const _YouTubePlaybackModeCard({required this.engine});
+
+  final OpenMusicEngineClient engine;
+
+  @override
+  Widget build(BuildContext context) {
+    final mode = engine.youtubePlaybackMode;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.smart_display_rounded, size: 20),
+                    const SizedBox(width: 8),
+                    Text(
+                      'YouTube 播放方式',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+                SegmentedButton<YouTubePlaybackMode>(
+                  segments: const [
+                    ButtonSegment(
+                      value: YouTubePlaybackMode.handoffToYouTubeMusic,
+                      icon: Icon(Icons.open_in_new_rounded, size: 16),
+                      label: Text('本机 YouTube Music'),
+                    ),
+                    ButtonSegment(
+                      value: YouTubePlaybackMode.inAppDirect,
+                      icon: Icon(Icons.audiotrack_rounded, size: 16),
+                      label: Text('App 内直连'),
+                    ),
+                  ],
+                  selected: {mode},
+                  onSelectionChanged: (selection) {
+                    if (selection.isNotEmpty) {
+                      engine.setYouTubePlaybackMode(selection.first);
+                    }
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              mode == YouTubePlaybackMode.handoffToYouTubeMusic
+                  ? '点击 YouTube 曲目或歌单时自动暂停本地音频，交由本机已登录 Premium 的 YouTube Music 播放（无广告且不报 403）。'
+                  : '尝试在 App 内直连播放 YouTube 音频流；YouTube 对受限视频会返回 HTTP 403 拦截。',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

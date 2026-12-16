@@ -103,9 +103,28 @@ class NowPlayingPage extends ConsumerWidget {
                         const SizedBox(height: 10),
                         Text(
                           snap.lastError!,
+                          textAlign: TextAlign.center,
                           style: TextStyle(
                             color: Theme.of(context).colorScheme.error,
                           ),
+                        ),
+                      ] else if (snap.handoffNotice != null) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          snap.handoffNotice!,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.primary,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                      if (engine.isYouTubeTrack(track)) ...[
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: () => engine.openYouTubeTrackInApp(track!),
+                          icon: const Icon(Icons.open_in_new_rounded),
+                          label: const Text('在 YouTube Music 中打开'),
                         ),
                       ],
                       const SizedBox(height: 24),

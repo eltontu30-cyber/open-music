@@ -57,3 +57,4 @@ flutter run --release
 - **苹果系统钥匙串保存登录态**：云盘 OAuth 令牌与 S3 密钥自动存入 iOS Keychain（`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`），后台续期不断线。
 - **iOS「文件」App 直接导入本地无损**：已开启 `UIFileSharingEnabled`，你可以直接把 FLAC/ALAC/WAV 放进 iPhone「文件 → 我的 iPhone → Open Music」目录作为本地音源播放。
 - **局域网 NAS / WebDAV**：已配置本地网络权限说明与局域网明文访问例外，支持直连家庭局域网 WebDAV。
+- **YouTube Music（Premium）本机接力播放**：在 iPhone 上安装并登录官方 YouTube Music App 后，Open Music 默认在点击 YouTube 歌单/曲目时自动暂停本地音频并通过系统 Universal Link 交由本机 YouTube Music 播放（无广告、不报 HTTP 403；可在「音源管理」中随时切换播放方式）。
