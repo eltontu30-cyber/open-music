@@ -8,6 +8,8 @@ members = [
     "crates/audio-engine",
     "crates/source-local",
     "crates/source-webdav",
+    "crates/source-cloud",
+    "crates/source-youtube",
     "crates/ffi-bridge",
 ]
 
@@ -25,6 +27,8 @@ metadata-scanner = { path = "crates/metadata-scanner" }
 audio-engine = { path = "crates/audio-engine" }
 source-local = { path = "crates/source-local" }
 source-webdav = { path = "crates/source-webdav" }
+source-cloud = { path = "crates/source-cloud" }
+source-youtube = { path = "crates/source-youtube" }
 
 # Async & core utilities
 async-trait = "0.1"

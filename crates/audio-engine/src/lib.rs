@@ -123,7 +123,11 @@ impl AudioEngine {
     }
 
     /// Start playing a stream backed by `CachedStreamReader`.
-    pub fn play_stream(&self, reader: CachedStreamReader, meta: TrackPlaybackMeta) -> Result<(), AudioError> {
+    pub fn play_stream(
+        &self,
+        reader: CachedStreamReader,
+        meta: TrackPlaybackMeta,
+    ) -> Result<(), AudioError> {
         self.stop_current();
 
         let initial_vol = f32::from_bits(self.volume.load(Ordering::Relaxed));
@@ -229,9 +233,17 @@ fn run_playback_loop(
         hint.with_extension(ext);
     }
 
-    let mss = MediaSourceStream::new(Box::new(StreamMediaSource { inner: reader }), Default::default());
+    let mss = MediaSourceStream::new(
+        Box::new(StreamMediaSource { inner: reader }),
+        Default::default(),
+    );
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| AudioError::Probe(e.to_string()))?;
 
     let mut format = probed.format;
@@ -294,7 +306,9 @@ fn run_playback_loop(
         )
         .map_err(|e| AudioError::Output(e.to_string()))?;
 
-    stream.play().map_err(|e| AudioError::Output(e.to_string()))?;
+    stream
+        .play()
+        .map_err(|e| AudioError::Output(e.to_string()))?;
     let _ = events_tx.send(PlaybackEvent::StateChanged(PlaybackState::Playing));
 
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
@@ -382,9 +396,8 @@ fn run_playback_loop(
         }
 
         let spec = *decoded.spec();
-        let buf = sample_buf.get_or_insert_with(|| {
-            SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
-        });
+        let buf = sample_buf
+            .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
         buf.copy_interleaved_ref(decoded);
         let samples = buf.samples();
 
@@ -413,13 +426,7 @@ fn run_playback_loop(
 
 /// Lightweight channel mapping and linear resampling for Phase 1 baseline.
 /// Phase 3 can swap in `rubato` sinc resampling for audiophile-grade SRC.
-fn adapt_pcm(
-    input: &[f32],
-    in_ch: usize,
-    in_rate: u32,
-    out_ch: usize,
-    out_rate: u32,
-) -> Vec<f32> {
+fn adapt_pcm(input: &[f32], in_ch: usize, in_rate: u32, out_ch: usize, out_rate: u32) -> Vec<f32> {
     if in_ch == 0 || out_ch == 0 || input.is_empty() {
         return Vec::new();
     }
@@ -458,9 +465,17 @@ pub fn decode_stream_summary(
     if let Some(ext) = extension_hint {
         hint.with_extension(ext);
     }
-    let mss = MediaSourceStream::new(Box::new(StreamMediaSource { inner: reader }), Default::default());
+    let mss = MediaSourceStream::new(
+        Box::new(StreamMediaSource { inner: reader }),
+        Default::default(),
+    );
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| AudioError::Probe(e.to_string()))?;
 
     let mut format = probed.format;

@@ -521,8 +521,10 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "source-cloud",
  "source-local",
  "source-webdav",
+ "source-youtube",
  "storage-db",
  "stream-cache",
  "tempfile",
@@ -1808,6 +1810,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "source-cloud"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "core-model",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "source-local"
 version = "0.1.0"
 dependencies = [
@@ -1830,6 +1849,23 @@ dependencies = [
  "reqwest",
  "serde",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "source-youtube"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "core-model",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "url",
 ]
 

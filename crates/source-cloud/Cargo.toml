@@ -1,0 +1,19 @@
+[package]
+name = "source-cloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Public cloud FileSystemSource adapters (Google Drive, OneDrive, Dropbox, S3) via OAuth 2.0 PKCE / user credentials"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+core-model.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

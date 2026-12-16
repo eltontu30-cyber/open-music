@@ -83,7 +83,9 @@ impl WebDavSource {
             href.to_string()
         };
         let decoded = percent_decode(&path_part);
-        let base_path = percent_decode(self.base_url.path()).trim_end_matches('/').to_string();
+        let base_path = percent_decode(self.base_url.path())
+            .trim_end_matches('/')
+            .to_string();
         let stripped = decoded
             .strip_prefix(&base_path)
             .unwrap_or(&decoded)
@@ -283,7 +285,8 @@ where
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
+                let name =
+                    String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
                 if name == "response" {
                     in_response = true;
                     href.clear();
@@ -299,7 +302,8 @@ where
                 }
             }
             Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
+                let name =
+                    String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
                 if in_response && name == "collection" {
                     is_dir = true;
                 }
@@ -321,7 +325,8 @@ where
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
+                let name =
+                    String::from_utf8_lossy(local_name(e.name().as_ref())).to_ascii_lowercase();
                 if name == "response" && in_response {
                     in_response = false;
                     if !href.is_empty() {
@@ -408,11 +413,19 @@ mod tests {
                         let range = range.trim_start_matches("bytes=");
                         let mut parts = range.split('-');
                         let start: usize = parts.next().unwrap().parse().unwrap();
-                        let end: usize = parts.next().unwrap().parse::<usize>().unwrap().min(data.len() - 1);
+                        let end: usize = parts
+                            .next()
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap()
+                            .min(data.len() - 1);
                         let slice = data[start..=end].to_vec();
                         return Response::builder()
                             .status(AxumStatus::PARTIAL_CONTENT)
-                            .header("Content-Range", format!("bytes {start}-{end}/{}", data.len()))
+                            .header(
+                                "Content-Range",
+                                format!("bytes {start}-{end}/{}", data.len()),
+                            )
                             .body(axum::body::Body::from(slice))
                             .unwrap();
                     }

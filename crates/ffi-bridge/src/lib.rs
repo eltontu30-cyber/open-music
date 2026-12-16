@@ -3,6 +3,10 @@
 //!
 //! Designed so `flutter_rust_bridge` exposes thin wrappers over `OpenMusicApp`.
 
+pub mod cloud;
+#[cfg(feature = "youtube-source")]
+pub mod youtube;
+
 use audio_engine::{AudioEngine, AudioError};
 use chrono::Utc;
 use core_model::{
@@ -57,7 +61,10 @@ impl OpenMusicApp {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, AppError> {
         let base = data_dir.as_ref();
         std::fs::create_dir_all(base).map_err(StorageError::Io)?;
-        let db = Arc::new(LibraryDb::open(base.join("library.db"), base.join("artwork"))?);
+        let db = Arc::new(LibraryDb::open(
+            base.join("library.db"),
+            base.join("artwork"),
+        )?);
         let cache_dir = base.join("stream_cache");
         std::fs::create_dir_all(&cache_dir).map_err(StorageError::Io)?;
         let scanner = MetadataScanner::new(db.clone());
@@ -114,8 +121,8 @@ impl OpenMusicApp {
         let src = WebDavSource::new(id.clone(), config.clone())?;
         src.test_connection().await?;
 
-        let cfg = serde_json::to_string(&config)
-            .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        let cfg =
+            serde_json::to_string(&config).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
         let record = SourceRecord {
             id,
             kind: SourceKind::WebDav,
@@ -132,7 +139,10 @@ impl OpenMusicApp {
         Ok(self.db.list_sources()?)
     }
 
-    fn build_fs_source(&self, record: &SourceRecord) -> Result<Arc<dyn FileSystemSource>, AppError> {
+    fn build_fs_source(
+        &self,
+        record: &SourceRecord,
+    ) -> Result<Arc<dyn FileSystemSource>, AppError> {
         match record.kind {
             SourceKind::Local => {
                 let cfg: LocalConfig = serde_json::from_str(&record.config_json)
@@ -179,7 +189,10 @@ impl OpenMusicApp {
     // Playback Control (Scheme A)
     // ========================================================================
 
-    pub async fn open_track_reader(&self, track_id: &TrackId) -> Result<(CachedStreamReader, Track), AppError> {
+    pub async fn open_track_reader(
+        &self,
+        track_id: &TrackId,
+    ) -> Result<(CachedStreamReader, Track), AppError> {
         let track = self
             .db
             .get_track(track_id)?

@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 description = "Unified async facade ready for flutter_rust_bridge connecting Flutter UI to Open Music Rust core"
 
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+youtube-source = ["dep:source-youtube"]
+
 [dependencies]
 audio-engine.workspace = true
 chrono.workspace = true
@@ -13,8 +20,10 @@ metadata-scanner.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+source-cloud.workspace = true
 source-local.workspace = true
 source-webdav.workspace = true
+source-youtube = { workspace = true, optional = true }
 storage-db.workspace = true
 stream-cache.workspace = true
 thiserror.workspace = true

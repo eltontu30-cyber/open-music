@@ -1,5 +1,6 @@
 //! Chunked Range streaming cache (for playback) and in-memory sparse range reader (for metadata scanning).
 
+use bytes::Bytes;
 use core_model::{FileSystemSource, SourceError};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
@@ -8,6 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
@@ -15,6 +17,49 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
 pub const DEFAULT_PREFETCH_CHUNKS: usize = 3;
 pub const DEFAULT_SPARSE_PAGE_SIZE: usize = 64 * 1024; // 64 KiB
+pub const MAX_RANGE_RETRIES: usize = 3;
+const RETRY_BASE_DELAY_MS: u64 = 20;
+
+fn is_transient_source_error(err: &SourceError) -> bool {
+    matches!(err, SourceError::Network(_) | SourceError::Io(_))
+}
+
+async fn fetch_range_with_retry(
+    source: &dyn FileSystemSource,
+    remote_key: &str,
+    offset: u64,
+    expected_len: u64,
+) -> Result<Bytes, SourceError> {
+    let mut attempt = 0usize;
+    loop {
+        let err = match source.read_range(remote_key, offset, expected_len).await {
+            Ok(data) => {
+                if expected_len > 0 && (data.len() as u64) < expected_len {
+                    SourceError::Network(format!(
+                        "truncated range response for {remote_key} at offset {offset}: expected {expected_len} bytes, got {}",
+                        data.len()
+                    ))
+                } else {
+                    return Ok(data);
+                }
+            }
+            Err(err) => err,
+        };
+
+        if !is_transient_source_error(&err) || attempt >= MAX_RANGE_RETRIES {
+            return Err(err);
+        }
+        let delay = Duration::from_millis(RETRY_BASE_DELAY_MS << attempt);
+        tracing::debug!(
+            "transient range read failure for {remote_key} at offset {offset} (attempt {}/{}): {err}; retrying in {:?}",
+            attempt + 1,
+            MAX_RANGE_RETRIES + 1,
+            delay
+        );
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -35,6 +80,37 @@ struct ChunkState {
     in_flight: HashMap<usize, Arc<tokio::sync::Notify>>,
     prefetch_cancel: CancellationToken,
     cached_bytes: u64,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a ChunkedStreamCache,
+    chunk_idx: usize,
+    active: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn new(cache: &'a ChunkedStreamCache, chunk_idx: usize) -> Self {
+        Self {
+            cache,
+            chunk_idx,
+            active: true,
+        }
+    }
+
+    fn complete(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut st = self.cache.state.lock();
+            if let Some(notify) = st.in_flight.remove(&self.chunk_idx) {
+                notify.notify_waiters();
+            }
+        }
+    }
 }
 
 pub struct ChunkedStreamCache {
@@ -143,43 +219,39 @@ impl ChunkedStreamCache {
                 continue;
             }
 
-            // We own fetching this chunk
+            // We own fetching this chunk; RAII guard guarantees in_flight cleanup even on cancel.
+            let guard = InFlightGuard::new(self, chunk_idx);
             let offset = (chunk_idx as u64) * (self.chunk_size as u64);
             let expected_len = (self.chunk_size as u64).min(self.total_size.saturating_sub(offset));
 
-            let fetch_res = self
-                .source
-                .read_range(&self.remote_key, offset, expected_len)
-                .await;
+            let data = fetch_range_with_retry(
+                self.source.as_ref(),
+                &self.remote_key,
+                offset,
+                expected_len,
+            )
+            .await?;
 
-            match fetch_res {
-                Ok(data) => {
-                    let written_len = data.len() as u64;
-                    {
-                        let mut f = self.file.lock();
-                        f.seek(SeekFrom::Start(offset))?;
-                        f.write_all(&data)?;
-                    }
-                    let mut st = self.state.lock();
-                    if !st.present[chunk_idx] {
-                        st.present[chunk_idx] = true;
-                        st.cached_bytes += written_len;
-                        self.cached_bytes_atomic
-                            .store(st.cached_bytes, Ordering::Relaxed);
-                    }
-                    if let Some(notify) = st.in_flight.remove(&chunk_idx) {
-                        notify.notify_waiters();
-                    }
-                    return Ok(());
+            let written_len = data.len() as u64;
+            {
+                let mut f = self.file.lock();
+                f.seek(SeekFrom::Start(offset))?;
+                f.write_all(&data)?;
+            }
+            {
+                let mut st = self.state.lock();
+                if !st.present[chunk_idx] {
+                    st.present[chunk_idx] = true;
+                    st.cached_bytes += written_len;
+                    self.cached_bytes_atomic
+                        .store(st.cached_bytes, Ordering::Relaxed);
                 }
-                Err(err) => {
-                    let mut st = self.state.lock();
-                    if let Some(notify) = st.in_flight.remove(&chunk_idx) {
-                        notify.notify_waiters();
-                    }
-                    return Err(CacheError::Source(err));
+                if let Some(notify) = st.in_flight.remove(&chunk_idx) {
+                    notify.notify_waiters();
                 }
             }
+            guard.complete();
+            return Ok(());
         }
     }
 
@@ -346,7 +418,12 @@ impl SparseRangeReader {
             let len = (self.page_size as u64).min(self.total_size.saturating_sub(offset));
             let data = self
                 .rt
-                .block_on(self.source.read_range(&self.remote_key, offset, len))
+                .block_on(fetch_range_with_retry(
+                    self.source.as_ref(),
+                    &self.remote_key,
+                    offset,
+                    len,
+                ))
                 .map_err(io::Error::other)?;
             self.bytes_fetched += data.len() as u64;
             if self.pages.len() >= self.max_pages {
@@ -443,7 +520,12 @@ mod tests {
                 content_type: None,
             })
         }
-        async fn read_range(&self, _path: &str, offset: u64, len: u64) -> Result<Bytes, SourceError> {
+        async fn read_range(
+            &self,
+            _path: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Bytes, SourceError> {
             self.range_calls.fetch_add(1, Ordering::SeqCst);
             let start = offset as usize;
             let end = (start + len as usize).min(self.data.len());
@@ -509,7 +591,8 @@ mod tests {
         });
         let rt = Handle::current();
         let fetched = tokio::task::spawn_blocking(move || {
-            let mut reader = SparseRangeReader::new(source, "/big.flac".into(), 5 * 1024 * 1024, rt);
+            let mut reader =
+                SparseRangeReader::new(source, "/big.flac".into(), 5 * 1024 * 1024, rt);
             let mut header = [0u8; 512];
             reader.read_exact(&mut header).unwrap();
             reader.seek(SeekFrom::End(-128)).unwrap();
@@ -522,5 +605,278 @@ mod tests {
 
         // Only 2 pages (<= 128 KiB) fetched out of 5 MiB!
         assert!(fetched <= 2 * DEFAULT_SPARSE_PAGE_SIZE as u64);
+    }
+
+    struct CancellingSource {
+        id: SourceId,
+        data: Vec<u8>,
+        calls: AtomicUsize,
+        first_call_started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl FileSystemSource for CancellingSource {
+        fn source_id(&self) -> &SourceId {
+            &self.id
+        }
+        fn kind(&self) -> SourceKind {
+            SourceKind::WebDav
+        }
+        async fn test_connection(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        async fn list_dir(&self, _path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+            Ok(vec![])
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+            Ok(RemoteEntry {
+                path: path.to_string(),
+                name: "test.flac".to_string(),
+                is_dir: false,
+                size: Some(self.data.len() as u64),
+                etag: None,
+                mtime: None,
+                content_type: None,
+            })
+        }
+        async fn read_range(
+            &self,
+            _path: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Bytes, SourceError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                self.first_call_started.notify_one();
+                self.gate.notified().await;
+            }
+            let start = offset as usize;
+            let end = (start + len as usize).min(self.data.len());
+            Ok(Bytes::copy_from_slice(&self.data[start..end]))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ensure_chunk_cancellation_cleans_in_flight() {
+        let dir = tempdir().unwrap();
+        let payload = vec![7u8; 64 * 1024];
+        let first_call_started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let source = Arc::new(CancellingSource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            calls: AtomicUsize::new(0),
+            first_call_started: first_call_started.clone(),
+            gate,
+        });
+
+        let cache = ChunkedStreamCache::open(
+            source.clone(),
+            "/track.flac".into(),
+            payload.len() as u64,
+            dir.path().join("cancel.cache"),
+            16 * 1024,
+            0,
+        )
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let cache_clone = cache.clone();
+        let h1 = tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel_clone.cancelled() => {},
+                _ = cache_clone.ensure_chunk(0) => {},
+            }
+        });
+
+        first_call_started.notified().await;
+        cancel.cancel();
+        h1.await.unwrap();
+
+        // Subsequent reader must not deadlock on orphaned in_flight entry.
+        let mut buf = vec![0u8; 16 * 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), cache.read_at(0, &mut buf))
+            .await
+            .expect("read_at deadlocked after ensure_chunk cancellation")
+            .unwrap();
+        assert_eq!(n, 16 * 1024);
+        assert_eq!(buf, payload[..16 * 1024]);
+        assert!(cache.state.lock().in_flight.is_empty());
+    }
+
+    enum FaultBehavior {
+        NetworkThenTruncatedThenOk,
+        ExhaustRetries,
+        PermanentAuth,
+        PermanentNotFound,
+    }
+
+    struct FaultySource {
+        id: SourceId,
+        data: Vec<u8>,
+        calls: AtomicUsize,
+        behavior: FaultBehavior,
+    }
+
+    #[async_trait]
+    impl FileSystemSource for FaultySource {
+        fn source_id(&self) -> &SourceId {
+            &self.id
+        }
+        fn kind(&self) -> SourceKind {
+            SourceKind::WebDav
+        }
+        async fn test_connection(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        async fn list_dir(&self, _path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+            Ok(vec![])
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+            Ok(RemoteEntry {
+                path: path.to_string(),
+                name: "test.flac".to_string(),
+                is_dir: false,
+                size: Some(self.data.len() as u64),
+                etag: None,
+                mtime: None,
+                content_type: None,
+            })
+        }
+        async fn read_range(
+            &self,
+            _path: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Bytes, SourceError> {
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            let start = offset as usize;
+            let end = (start + len as usize).min(self.data.len());
+            match self.behavior {
+                FaultBehavior::NetworkThenTruncatedThenOk => match attempt {
+                    0 => Err(SourceError::Network("503 service unavailable".into())),
+                    1 => Err(SourceError::Io("connection reset".into())),
+                    2 => Ok(Bytes::copy_from_slice(
+                        &self.data[start..(start + 4).min(end)],
+                    )),
+                    _ => Ok(Bytes::copy_from_slice(&self.data[start..end])),
+                },
+                FaultBehavior::ExhaustRetries => {
+                    Err(SourceError::Network("persistent timeout".into()))
+                }
+                FaultBehavior::PermanentAuth => Err(SourceError::Auth("401 unauthorized".into())),
+                FaultBehavior::PermanentNotFound => {
+                    Err(SourceError::NotFound("404 missing".into()))
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_transient_failures_and_truncated_reads_recover_within_retries() {
+        let dir = tempdir().unwrap();
+        let payload: Vec<u8> = (0..32 * 1024u32).map(|i| (i % 199) as u8).collect();
+        let source = Arc::new(FaultySource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            calls: AtomicUsize::new(0),
+            behavior: FaultBehavior::NetworkThenTruncatedThenOk,
+        });
+
+        let cache = ChunkedStreamCache::open(
+            source.clone(),
+            "/flaky.flac".into(),
+            payload.len() as u64,
+            dir.path().join("flaky.cache"),
+            16 * 1024,
+            0,
+        )
+        .unwrap();
+
+        let mut buf = vec![0u8; 16 * 1024];
+        let n = cache.read_at(0, &mut buf).await.unwrap();
+        assert_eq!(n, 16 * 1024);
+        assert_eq!(buf, payload[..16 * 1024]);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 4);
+        assert!(cache.state.lock().present[0]);
+
+        // Second read must hit cache with zero additional source calls.
+        let mut buf2 = vec![0u8; 16 * 1024];
+        cache.read_at(0, &mut buf2).await.unwrap();
+        assert_eq!(source.calls.load(Ordering::SeqCst), 4);
+
+        // Exhausting retries must fail and leave chunk present = false.
+        let exhaust_source = Arc::new(FaultySource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            calls: AtomicUsize::new(0),
+            behavior: FaultBehavior::ExhaustRetries,
+        });
+        let exhaust_cache = ChunkedStreamCache::open(
+            exhaust_source.clone(),
+            "/dead.flac".into(),
+            payload.len() as u64,
+            dir.path().join("dead.cache"),
+            16 * 1024,
+            0,
+        )
+        .unwrap();
+        let err = exhaust_cache.ensure_chunk(0).await.unwrap_err();
+        assert!(matches!(err, CacheError::Source(SourceError::Network(_))));
+        assert_eq!(
+            exhaust_source.calls.load(Ordering::SeqCst),
+            MAX_RANGE_RETRIES + 1
+        );
+        assert!(!exhaust_cache.state.lock().present[0]);
+    }
+
+    #[tokio::test]
+    async fn test_permanent_auth_and_not_found_fail_fast_in_one_attempt() {
+        let dir = tempdir().unwrap();
+        let payload = vec![1u8; 16 * 1024];
+
+        let auth_source = Arc::new(FaultySource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            calls: AtomicUsize::new(0),
+            behavior: FaultBehavior::PermanentAuth,
+        });
+        let auth_cache = ChunkedStreamCache::open(
+            auth_source.clone(),
+            "/auth.flac".into(),
+            payload.len() as u64,
+            dir.path().join("auth.cache"),
+            16 * 1024,
+            0,
+        )
+        .unwrap();
+        let err = auth_cache.ensure_chunk(0).await.unwrap_err();
+        assert!(matches!(err, CacheError::Source(SourceError::Auth(_))));
+        assert_eq!(auth_source.calls.load(Ordering::SeqCst), 1);
+
+        let not_found_source = Arc::new(FaultySource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            calls: AtomicUsize::new(0),
+            behavior: FaultBehavior::PermanentNotFound,
+        });
+        let rt = Handle::current();
+        let calls = tokio::task::spawn_blocking(move || {
+            let mut reader = SparseRangeReader::new(
+                not_found_source.clone(),
+                "/missing.flac".into(),
+                payload.len() as u64,
+                rt,
+            );
+            let mut buf = [0u8; 64];
+            let res = reader.read(&mut buf);
+            assert!(res.is_err());
+            not_found_source.calls.load(Ordering::SeqCst)
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 1);
     }
 }

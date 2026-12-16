@@ -325,7 +325,10 @@ mod tests {
         let source = Arc::new(LocalSource::new(source_id, music_dir.path()));
         let scanner = MetadataScanner::new(db.clone());
 
-        let first = scanner.scan_source(source.clone(), "/", None).await.unwrap();
+        let first = scanner
+            .scan_source(source.clone(), "/", None)
+            .await
+            .unwrap();
         assert_eq!(first.scanned_files, 1);
         assert_eq!(first.updated_tracks, 1);
         assert_eq!(first.skipped_files, 0);

@@ -106,7 +106,11 @@ impl FileSystemSource for LocalSource {
                 path: self.to_logical_path(&full),
                 name: entry.file_name().to_string_lossy().into_owned(),
                 is_dir: meta.is_dir(),
-                size: if meta.is_file() { Some(meta.len()) } else { None },
+                size: if meta.is_file() {
+                    Some(meta.len())
+                } else {
+                    None
+                },
                 etag: None,
                 mtime,
                 content_type: None,
@@ -134,7 +138,11 @@ impl FileSystemSource for LocalSource {
             path: self.to_logical_path(&full),
             name,
             is_dir: meta.is_dir(),
-            size: if meta.is_file() { Some(meta.len()) } else { None },
+            size: if meta.is_file() {
+                Some(meta.len())
+            } else {
+                None
+            },
             etag: None,
             mtime,
             content_type: None,

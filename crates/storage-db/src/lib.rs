@@ -17,6 +17,8 @@ pub enum StorageError {
     InvalidData(String),
 }
 
+pub type TrackFingerprint = (TrackId, Option<u64>, Option<String>, Option<i64>);
+
 pub struct LibraryDb {
     conn: Mutex<Connection>,
     artwork_dir: PathBuf,
@@ -24,7 +26,10 @@ pub struct LibraryDb {
 
 impl LibraryDb {
     /// Open or create the library SQLite database and artwork cache directory.
-    pub fn open(db_path: impl AsRef<Path>, artwork_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+    pub fn open(
+        db_path: impl AsRef<Path>,
+        artwork_dir: impl AsRef<Path>,
+    ) -> Result<Self, StorageError> {
         if let Some(parent) = db_path.as_ref().parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -271,7 +276,7 @@ impl LibraryDb {
         &self,
         source_id: &SourceId,
         remote_key: &str,
-    ) -> Result<Option<(TrackId, Option<u64>, Option<String>, Option<i64>)>, StorageError> {
+    ) -> Result<Option<TrackFingerprint>, StorageError> {
         let conn = self.conn.lock();
         conn.query_row(
             "SELECT id, file_size, etag, mtime FROM tracks WHERE source_id = ?1 AND remote_key = ?2",
@@ -422,6 +427,16 @@ impl LibraryDb {
         Ok(out)
     }
 
+    pub fn count_tracks_by_source(&self, source_id: &SourceId) -> Result<u64, StorageError> {
+        let conn = self.conn.lock();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tracks WHERE source_id = ?1",
+            params![source_id.0],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
     // ========================================================================
     // Playlists CRUD
     // ========================================================================
@@ -473,6 +488,97 @@ impl LibraryDb {
                 updated_at: parse_dt(&updated_str),
             })
         })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_playlist(&self, playlist_id: &PlaylistId) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM playlists WHERE id = ?1",
+            params![playlist_id.0],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace_playlist_tracks(
+        &self,
+        playlist_id: &PlaylistId,
+        track_ids: &[TrackId],
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id.0],
+        )?;
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (pos, track_id) in track_ids.iter().enumerate() {
+                stmt.execute(params![playlist_id.0, track_id.0, pos as i64, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn add_track_to_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        track_id: &TrackId,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id.0],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![playlist_id.0, track_id.0, next_pos, Utc::now().to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_track_from_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        position: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND position = ?2",
+            params![playlist_id.0, position],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_playlist_tracks(
+        &self,
+        playlist_id: &PlaylistId,
+    ) -> Result<Vec<Track>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.source_id, t.remote_key, t.title, t.artist, t.album, t.album_artist,
+                    t.track_no, t.disc_no, t.year, t.genre, t.duration_ms, t.codec,
+                    t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps,
+                    t.file_size, t.etag, t.mtime, t.artwork_hash, t.created_at, t.updated_at
+             FROM playlist_tracks pt
+             JOIN tracks t ON t.id = pt.track_id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.position ASC",
+        )?;
+        let rows = stmt.query_map(params![playlist_id.0], row_to_track)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -578,5 +684,110 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Echoes (Hi-Res)");
         assert_eq!(hits[0].sample_rate, Some(96_000));
+    }
+
+    fn make_test_track(source_id: &SourceId, remote_key: &str, title: &str) -> Track {
+        Track {
+            id: TrackId::new(),
+            source_id: source_id.clone(),
+            remote_key: remote_key.into(),
+            title: title.into(),
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+            duration_ms: Some(180_000),
+            codec: Some("FLAC".into()),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            bitrate_kbps: None,
+            file_size: Some(10_000_000),
+            etag: None,
+            mtime: None,
+            artwork_hash: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn test_playlist_tracks_crud_non_collision_and_count_by_source() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        let src1 = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::Local,
+            name: "Local 1".into(),
+            config_json: r#"{"root_path":"/music"}"#.into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        let src2 = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::WebDav,
+            name: "NAS".into(),
+            config_json: r#"{"base_url":"https://nas.local/dav"}"#.into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        db.upsert_source(&src1).unwrap();
+        db.upsert_source(&src2).unwrap();
+
+        let t1 = make_test_track(&src1.id, "/01.flac", "Track One");
+        let t2 = make_test_track(&src1.id, "/02.flac", "Track Two");
+        let t3 = make_test_track(&src1.id, "/03.flac", "Track Three");
+        let t4 = make_test_track(&src2.id, "/04.flac", "Track Four");
+        db.upsert_track(&t1).unwrap();
+        db.upsert_track(&t2).unwrap();
+        db.upsert_track(&t3).unwrap();
+        db.upsert_track(&t4).unwrap();
+
+        assert_eq!(db.count_tracks_by_source(&src1.id).unwrap(), 3);
+        assert_eq!(db.count_tracks_by_source(&src2.id).unwrap(), 1);
+        assert_eq!(db.count_tracks_by_source(&SourceId::new()).unwrap(), 0);
+
+        let playlist = Playlist {
+            id: PlaylistId::new(),
+            name: "Favorites".into(),
+            description: Some("Lossless favorites".into()),
+            source_id: None,
+            external_id: None,
+            artwork_hash: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        db.upsert_playlist(&playlist).unwrap();
+        assert_eq!(db.list_playlists().unwrap().len(), 1);
+
+        // Add 3 tracks -> positions 0, 1, 2
+        db.add_track_to_playlist(&playlist.id, &t1.id).unwrap();
+        db.add_track_to_playlist(&playlist.id, &t2.id).unwrap();
+        db.add_track_to_playlist(&playlist.id, &t3.id).unwrap();
+
+        // Remove middle track (position 1) -> remaining positions 0, 2
+        db.remove_track_from_playlist(&playlist.id, 1).unwrap();
+
+        // Adding another track must pick MAX(position) + 1 = 3 without colliding with position 2
+        db.add_track_to_playlist(&playlist.id, &t4.id).unwrap();
+        let listed = db.list_playlist_tracks(&playlist.id).unwrap();
+        let titles: Vec<&str> = listed.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["Track One", "Track Three", "Track Four"]);
+
+        // replace_playlist_tracks replaces all tracks atomically at 0..len
+        db.replace_playlist_tracks(&playlist.id, &[t4.id.clone(), t1.id.clone()])
+            .unwrap();
+        let replaced = db.list_playlist_tracks(&playlist.id).unwrap();
+        let replaced_titles: Vec<&str> = replaced.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(replaced_titles, vec!["Track Four", "Track One"]);
+
+        // delete_playlist cascades cleanly
+        db.delete_playlist(&playlist.id).unwrap();
+        assert!(db.list_playlists().unwrap().is_empty());
+        assert!(db.list_playlist_tracks(&playlist.id).unwrap().is_empty());
     }
 }
