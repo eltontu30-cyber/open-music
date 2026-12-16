@@ -71,10 +71,12 @@ No **P0** issues were found. All **P1/P2** findings identified during Phase 2 re
 
 | Metric | Debug Profile | Release Profile | `SPEC.md` §4.2 Pass Line | Status |
 | :--- | :---: | :---: | :---: | :---: |
-| **10,000-track batch insert (`upsert_tracks_batch`)** | **`719.43 ms`** | **`666.98 ms`** | `<= 5,000 ms` | **PASS** |
-| **Single-term FTS5 (`"Symphony"`, limit 50)** | p50: `2.166 ms` · p95: **`2.306 ms`** · max: `2.820 ms` | p50: `1.027 ms` · p95: **`1.098 ms`** · max: `1.521 ms` | `p95 <= 25 ms` (target `< 10 ms`) | **PASS** |
-| **Multi-term FTS5 (`"Pink Medd"`, limit 50)** | p50: `1.402 ms` · p95: **`1.537 ms`** · max: `1.712 ms` | p50: `0.667 ms` · p95: **`0.727 ms`** · max: `1.017 ms` | `p95 <= 25 ms` (target `< 10 ms`) | **PASS** |
-| **Paginated Browse (`list_tracks(100, 0)`)** | p50: `3.467 ms` · p95: **`3.761 ms`** · max: `3.967 ms` | p50: `2.264 ms` · p95: **`2.373 ms`** · max: `2.685 ms` | `p95 <= 20 ms` | **PASS** |
-| **Deep Paginated Browse (`list_tracks(100, 5000)`)** | p50: `16.831 ms` · p95: **`18.760 ms`** · max: `20.037 ms` | p50: `11.124 ms` · p95: **`12.352 ms`** · max: `12.974 ms` | `p95 <= 20 ms` | **PASS** |
+| **10,000-track batch insert (`upsert_tracks_batch`)** | **`952.08 ms`** | **`846.66 ms`** | `<= 5,000 ms` | **PASS** |
+| **Single-term FTS5 (`"Symphony"`, limit 50)** | p50: `2.390 ms` · p95: **`2.797 ms`** · max: `3.215 ms` | p50: `1.138 ms` · p95: **`1.626 ms`** · max: `2.107 ms` | `p95 <= 25 ms` (target `< 10 ms`) | **PASS** |
+| **Multi-term FTS5 (`"Pink Medd"`, limit 50)** | p50: `1.484 ms` · p95: **`1.881 ms`** · max: `1.994 ms` | p50: `0.682 ms` · p95: **`0.764 ms`** · max: `0.919 ms` | `p95 <= 25 ms` (target `< 10 ms`) | **PASS** |
+| **Paginated Browse (`list_tracks(100, 0)`)** | p50: `0.416 ms` · p95: **`0.590 ms`** · max: `0.932 ms` | p50: `0.092 ms` · p95: **`0.136 ms`** · max: `0.164 ms` | `p95 <= 20 ms` | **PASS** |
+| **Deep Paginated Browse (`list_tracks(100, 5000)`)** | p50: `0.540 ms` · p95: **`0.825 ms`** · max: `1.157 ms` | p50: `0.157 ms` · p95: **`0.192 ms`** · max: `0.532 ms` | `p95 <= 20 ms` | **PASS** |
+
+*Note*: Adding the `idx_tracks_library_order` expression index on `tracks` eliminated the 10k-row temp B-tree sort in `list_tracks`, cutting deep-offset browse `p95` from `18.76 ms` -> `0.825 ms` (debug) and `12.35 ms` -> `0.192 ms` (release).
 
 All benchmark metrics pass every `SPEC.md` §4.2 threshold in both **debug** and **release** profiles.

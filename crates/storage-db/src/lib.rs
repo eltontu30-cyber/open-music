@@ -105,6 +105,13 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source_id);
             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
             CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+            CREATE INDEX IF NOT EXISTS idx_tracks_library_order ON tracks(
+                COALESCE(album_artist, artist, ''),
+                COALESCE(album, ''),
+                COALESCE(disc_no, 0),
+                COALESCE(track_no, 0),
+                title
+            );
 
             CREATE TABLE IF NOT EXISTS playlists (
                 id TEXT PRIMARY KEY,
