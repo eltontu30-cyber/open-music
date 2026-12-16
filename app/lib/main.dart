@@ -255,9 +255,21 @@ class _NowPlayingBar extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
-                        if (track != null)
+                        if (snap.lastError != null)
+                          Tooltip(
+                            message: snap.lastError!,
+                            child: Text(
+                              snap.lastError!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                                color: Theme.of(context).colorScheme.error,
+                              ),
+                            ),
+                          )
+                        else if (track != null)
                           Text(
-                            '${track.artist ?? "Unknown"} · ${engine.isYouTubeTrack(track) ? "YouTube 官方播放器" : track.audioQualityLabel}',
+                            '${track.artist ?? "Unknown"} · ${track.audioQualityLabel}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodySmall,

@@ -318,4 +318,19 @@ void main() {
       expect(engine.sources.any((s) => s.kind == SourceKind.googleDrive), isTrue);
     },
   );
+
+  test('formatPlaybackError produces friendly Chinese message for YouTube 403', () {
+    final msg = RustFfiEngineClient.formatPlaybackError(
+      'Probe("source error: authentication failed: stream range returned HTTP 403 Forbidden")',
+      isYouTube: true,
+    );
+    expect(msg, contains('HTTP 403'));
+    expect(msg, contains('App 内直接播放'));
+
+    final nonYt = RustFfiEngineClient.formatPlaybackError(
+      'HTTP 403 Forbidden',
+      isYouTube: false,
+    );
+    expect(nonYt, 'HTTP 403 Forbidden');
+  });
 }
