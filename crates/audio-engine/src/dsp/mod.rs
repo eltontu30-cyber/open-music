@@ -99,7 +99,7 @@ impl SharedDspState {
     }
 
     pub fn set_replay_gain(&self, rg: ReplayGainConfig) {
-        self.config.write().replay_gain = rg;
+        self.config.write().replay_gain = rg.sanitized();
         self.version.fetch_add(1, Ordering::Release);
     }
 
@@ -129,7 +129,7 @@ pub struct DspChain {
     rg_config: ReplayGainConfig,
     last_version: u64,
     last_in_rate: u32,
-    last_in_ch: usize,
+    last_work_ch: usize,
 }
 
 impl DspChain {
@@ -149,17 +149,17 @@ impl DspChain {
             rg_config: initial.replay_gain.clone(),
             last_version: version,
             last_in_rate: 48_000,
-            last_in_ch: 2,
+            last_work_ch: 2,
         }
     }
 
-    pub fn sync_config(&mut self, shared: &SharedDspState, in_rate: u32, in_ch: usize) {
+    pub fn sync_config(&mut self, shared: &SharedDspState, in_rate: u32, eq_ch: usize) {
         if let Some(cfg) = shared.snapshot_if_changed(&mut self.last_version) {
             self.tempo.set_speed(cfg.speed);
             self.rg_config = cfg.replay_gain;
             let target_rg = compute_linear_gain(&self.rg_config, &self.track_rg);
             self.replay_gain.set_target_smoothed(target_rg, in_rate);
-            self.equalizer.update_config(&cfg.equalizer, in_rate, in_ch);
+            self.equalizer.update_config(&cfg.equalizer, in_rate, eq_ch);
             self.resampler
                 .set_high_quality(cfg.options.high_quality_resampler);
         }
@@ -184,9 +184,8 @@ impl DspChain {
         let in_rate = in_rate.max(1);
         let out_rate = out_rate.max(1);
         self.last_in_rate = in_rate;
-        self.last_in_ch = in_ch;
 
-        self.sync_config(shared, in_rate, in_ch);
+        self.sync_config(shared, in_rate, out_ch);
 
         // Zero-modification pure passthrough fast path
         if self.tempo.is_bypass()
@@ -195,51 +194,64 @@ impl DspChain {
             && in_ch == out_ch
             && in_rate == out_rate
         {
+            self.last_work_ch = in_ch;
             return input.to_vec();
         }
 
+        // Downmix early when in_ch > out_ch so tempo/EQ/resampler operate on output topology
+        let downmixed;
+        let (stage_in, work_ch) = if in_ch > out_ch {
+            downmixed = map_channels(input, in_ch, out_ch);
+            (downmixed.as_slice(), out_ch)
+        } else {
+            (input, in_ch)
+        };
+        self.last_work_ch = work_ch;
+
         // 1. Time-stretching (exact bypass at 1.0x)
-        let mut buf = self.tempo.process(input, in_rate, in_ch);
+        let mut buf = self.tempo.process(stage_in, in_rate, work_ch);
         if buf.is_empty() {
             return buf;
         }
 
         // 2. ReplayGain / loudness normalization
-        self.replay_gain.process_in_place(&mut buf, in_ch);
+        self.replay_gain.process_in_place(&mut buf, work_ch);
 
-        // 3. 10-band Biquad EQ + L/R Balance + Preamp + Soft Limiter
-        self.equalizer.process_in_place(&mut buf, in_rate, in_ch);
+        // Upmix (e.g. mono 1ch -> stereo 2ch headphones) before EQ/balance so L/R balance applies
+        if work_ch != out_ch {
+            buf = map_channels(&buf, work_ch, out_ch);
+        }
 
-        // 4. Channel map + Rubato Sinc resampling (native-rate bypass)
+        // 3. 10-band Biquad EQ + L/R Balance + Preamp (soft limiter applied once at chain end)
+        self.equalizer
+            .process_in_place_unlimited(&mut buf, in_rate, out_ch);
+
+        // 4. Rubato Sinc resampling (native-rate bypass)
         let mut out = self
             .resampler
-            .process(&buf, in_ch, in_rate, out_ch, out_rate);
+            .process(&buf, out_ch, in_rate, out_ch, out_rate);
 
-        // Final safety clamp when any DSP stage ran
-        if !self.equalizer.is_bypass() || !self.replay_gain.is_unity_bypass() || in_rate != out_rate
-        {
-            for s in &mut out {
-                *s = soft_limit(*s);
-            }
+        // Single unconditional final soft limiter across every non-bypass DSP stage
+        for s in &mut out {
+            *s = soft_limit(*s);
         }
         out
     }
 
     pub fn flush(&mut self, out_ch: usize, out_rate: u32) -> Vec<f32> {
         let mut out = Vec::new();
-        let mut tempo_tail = self.tempo.flush(self.last_in_rate, self.last_in_ch);
+        let mut tempo_tail = self.tempo.flush(self.last_in_rate, self.last_work_ch);
         if !tempo_tail.is_empty() {
             self.replay_gain
-                .process_in_place(&mut tempo_tail, self.last_in_ch);
+                .process_in_place(&mut tempo_tail, self.last_work_ch);
+            if self.last_work_ch != out_ch {
+                tempo_tail = map_channels(&tempo_tail, self.last_work_ch, out_ch);
+            }
             self.equalizer
-                .process_in_place(&mut tempo_tail, self.last_in_rate, self.last_in_ch);
-            let resampled = self.resampler.process(
-                &tempo_tail,
-                self.last_in_ch,
-                self.last_in_rate,
-                out_ch,
-                out_rate,
-            );
+                .process_in_place_unlimited(&mut tempo_tail, self.last_in_rate, out_ch);
+            let resampled =
+                self.resampler
+                    .process(&tempo_tail, out_ch, self.last_in_rate, out_ch, out_rate);
             out.extend_from_slice(&resampled);
         }
         let rs_tail = self.resampler.flush(out_ch);

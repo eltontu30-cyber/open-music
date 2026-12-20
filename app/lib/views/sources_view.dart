@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -197,6 +198,11 @@ class SourcesView extends ConsumerWidget {
                     return _SourceCard(
                       source: src,
                       icon: _iconForKind(src.kind),
+                      onOpen: src.kind == SourceKind.youtube
+                          ? null
+                          : () => context.push(
+                                '/source/${Uri.encodeComponent(src.id)}',
+                              ),
                       onScan: () async {
                         try {
                           await engine.scanSource(src.id);
@@ -280,19 +286,21 @@ class _SourceCard extends StatelessWidget {
   const _SourceCard({
     required this.source,
     required this.icon,
+    this.onOpen,
     required this.onScan,
     required this.onDelete,
   });
 
   final MusicSource source;
   final IconData icon;
+  final VoidCallback? onOpen;
   final VoidCallback? onScan;
   final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
     final isYt = source.kind == SourceKind.youtube;
-    return Container(
+    final card = Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
         color: AppColors.surface,
@@ -376,6 +384,12 @@ class _SourceCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+    if (onOpen == null) return card;
+    return InkWell(
+      onTap: onOpen,
+      borderRadius: BorderRadius.circular(AppRadii.lg),
+      child: card,
     );
   }
 }

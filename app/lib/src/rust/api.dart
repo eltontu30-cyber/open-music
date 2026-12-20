@@ -197,6 +197,9 @@ Future<void> setEqualizerConfig({
 Future<double> setPlaybackSpeed({required double speed}) =>
     RustLib.instance.api.crateApiSetPlaybackSpeed(speed: speed);
 
+Future<void> setPlaybackSpeedScope({required bool perTrack}) =>
+    RustLib.instance.api.crateApiSetPlaybackSpeedScope(perTrack: perTrack);
+
 Future<void> setAudioDspOptions({
   required bool gapless,
   required int crossfadeMs,
@@ -322,6 +325,7 @@ class AudioDspSnapshotDto {
   final ReplayGainConfigDto replayGain;
   final EqualizerConfigDto equalizer;
   final double speed;
+  final bool speedPerTrack;
   final AudioDspOptionsDto options;
   final String? activePresetId;
   final List<EqPresetDto> presets;
@@ -330,6 +334,7 @@ class AudioDspSnapshotDto {
     required this.replayGain,
     required this.equalizer,
     required this.speed,
+    required this.speedPerTrack,
     required this.options,
     this.activePresetId,
     required this.presets,
@@ -340,6 +345,7 @@ class AudioDspSnapshotDto {
       replayGain.hashCode ^
       equalizer.hashCode ^
       speed.hashCode ^
+      speedPerTrack.hashCode ^
       options.hashCode ^
       activePresetId.hashCode ^
       presets.hashCode;
@@ -352,6 +358,7 @@ class AudioDspSnapshotDto {
           replayGain == other.replayGain &&
           equalizer == other.equalizer &&
           speed == other.speed &&
+          speedPerTrack == other.speedPerTrack &&
           options == other.options &&
           activePresetId == other.activePresetId &&
           presets == other.presets;
@@ -493,6 +500,8 @@ sealed class PlaybackEventDto with _$PlaybackEventDto {
   const factory PlaybackEventDto.queueUpdated({
     required QueueSnapshotDto queue,
   }) = PlaybackEventDto_QueueUpdated;
+  const factory PlaybackEventDto.speedChanged({required double speed}) =
+      PlaybackEventDto_SpeedChanged;
   const factory PlaybackEventDto.error({required String message}) =
       PlaybackEventDto_Error;
 }

@@ -124,6 +124,20 @@ class _FakeSystemAudioController implements SystemAudioController {
       _onInterruptionEnded?.call(shouldResume);
   void emitRouteUnavailable() => _onRouteUnavailable?.call();
   void emitMediaServicesReset() => _onMediaServicesReset?.call();
+
+  bool get hasLifecycleCallbacks =>
+      _onInterruptionBegan != null ||
+      _onInterruptionEnded != null ||
+      _onRouteUnavailable != null ||
+      _onMediaServicesReset != null;
+
+  @override
+  void clearLifecycleCallbacks() {
+    _onInterruptionBegan = null;
+    _onInterruptionEnded = null;
+    _onRouteUnavailable = null;
+    _onMediaServicesReset = null;
+  }
 }
 
 void main() {
@@ -288,6 +302,7 @@ void main() {
       expect(sysAudio.configureSessionCalls, greaterThan(callsBeforeReset));
 
       await handler.disposeHandler();
+      expect(sysAudio.hasLifecycleCallbacks, isFalse);
     },
   );
 

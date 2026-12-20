@@ -173,11 +173,7 @@ impl AudioResampler {
                     for f in 0..out_frames {
                         for ch_out in self.out_buf.iter().take(out_ch) {
                             let s = ch_out[f];
-                            interleaved_out.push(if s.is_finite() {
-                                s.clamp(-1.0, 1.0)
-                            } else {
-                                0.0
-                            });
+                            interleaved_out.push(if s.is_finite() { s } else { 0.0 });
                         }
                     }
                     for ch_buf in &mut self.pending_in {
@@ -211,11 +207,7 @@ impl AudioResampler {
             for f in 0..out_frames {
                 for ch_out in self.out_buf.iter().take(out_ch) {
                     let s = ch_out[f];
-                    interleaved_out.push(if s.is_finite() {
-                        s.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    });
+                    interleaved_out.push(if s.is_finite() { s } else { 0.0 });
                 }
             }
         }
@@ -283,10 +275,117 @@ pub fn map_channels(input: &[f32], in_ch: usize, out_ch: usize) -> Vec<f32> {
     }
     let frames = input.len() / in_ch;
     let mut out = Vec::with_capacity(frames * out_ch);
+    const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+    if in_ch == 1 && out_ch >= 2 {
+        for &s in input.iter().take(frames) {
+            out.push(s);
+            out.push(s);
+            out.extend(std::iter::repeat_n(0.0, out_ch - 2));
+        }
+        return out;
+    }
+
+    if out_ch == 1 && in_ch >= 2 {
+        let scale = 1.0 / (in_ch as f32);
+        for f in 0..frames {
+            let base = f * in_ch;
+            if in_ch == 2 {
+                out.push(0.5 * (input[base] + input[base + 1]));
+            } else {
+                let mut sum = 0.0f32;
+                let mut count = 0.0f32;
+                for c in 0..in_ch {
+                    if in_ch >= 6 && c == 3 {
+                        continue; // Exclude LFE from mono fold-down
+                    }
+                    sum += input[base + c];
+                    count += 1.0;
+                }
+                let norm = if count > 0.0 { 1.0 / count } else { scale };
+                out.push(sum * norm);
+            }
+        }
+        return out;
+    }
+
+    if out_ch == 2 && in_ch >= 3 {
+        for f in 0..frames {
+            let base = f * in_ch;
+            let fl = input[base];
+            let fr = input[base + 1];
+            let (l, r) = match in_ch {
+                3 => {
+                    // FL, FR, FC
+                    let fc = input[base + 2];
+                    (
+                        (fl + INV_SQRT2 * fc) * 0.5858,
+                        (fr + INV_SQRT2 * fc) * 0.5858,
+                    )
+                }
+                4 => {
+                    // FL, FR, BL, BR
+                    let bl = input[base + 2];
+                    let br = input[base + 3];
+                    (
+                        (fl + INV_SQRT2 * bl) * 0.5858,
+                        (fr + INV_SQRT2 * br) * 0.5858,
+                    )
+                }
+                5 => {
+                    // FL, FR, FC, BL, BR
+                    let fc = input[base + 2];
+                    let bl = input[base + 3];
+                    let br = input[base + 4];
+                    (
+                        (fl + INV_SQRT2 * fc + INV_SQRT2 * bl) * 0.4142,
+                        (fr + INV_SQRT2 * fc + INV_SQRT2 * br) * 0.4142,
+                    )
+                }
+                6 => {
+                    // 5.1: FL, FR, FC, LFE, BL, BR
+                    let fc = input[base + 2];
+                    let bl = input[base + 4];
+                    let br = input[base + 5];
+                    (
+                        (fl + INV_SQRT2 * fc + INV_SQRT2 * bl) * 0.4142,
+                        (fr + INV_SQRT2 * fc + INV_SQRT2 * br) * 0.4142,
+                    )
+                }
+                7 => {
+                    // 6.1: FL, FR, FC, LFE, BL, BR, BC
+                    let fc = input[base + 2];
+                    let bl = input[base + 4];
+                    let br = input[base + 5];
+                    let bc = input[base + 6];
+                    (
+                        (fl + INV_SQRT2 * fc + 0.5 * bl + 0.5 * bc) * 0.37,
+                        (fr + INV_SQRT2 * fc + 0.5 * br + 0.5 * bc) * 0.37,
+                    )
+                }
+                _ => {
+                    // 7.1+: FL, FR, FC, LFE, BL, BR, SL, SR
+                    let fc = input[base + 2];
+                    let bl = input[base + 4];
+                    let br = input[base + 5];
+                    let sl = input[base + 6];
+                    let sr = input[base + 7];
+                    (
+                        (fl + INV_SQRT2 * fc + 0.5 * bl + 0.5 * sl) * 0.37,
+                        (fr + INV_SQRT2 * fc + 0.5 * br + 0.5 * sr) * 0.37,
+                    )
+                }
+            };
+            out.push(l);
+            out.push(r);
+        }
+        return out;
+    }
+
     for f in 0..frames {
         let base = f * in_ch;
         for c in 0..out_ch {
-            out.push(input[base + c.min(in_ch - 1)]);
+            out.push(if c < in_ch { input[base + c] } else { 0.0 });
         }
     }
     out

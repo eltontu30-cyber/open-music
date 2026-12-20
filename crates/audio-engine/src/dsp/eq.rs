@@ -504,6 +504,25 @@ impl EqualizerProcessor {
     }
 
     pub fn process_in_place(&mut self, samples: &mut [f32], sample_rate: u32, channels: usize) {
+        self.process_in_place_inner(samples, sample_rate, channels, true);
+    }
+
+    pub(crate) fn process_in_place_unlimited(
+        &mut self,
+        samples: &mut [f32],
+        sample_rate: u32,
+        channels: usize,
+    ) {
+        self.process_in_place_inner(samples, sample_rate, channels, false);
+    }
+
+    fn process_in_place_inner(
+        &mut self,
+        samples: &mut [f32],
+        sample_rate: u32,
+        channels: usize,
+        apply_soft_limit: bool,
+    ) {
         if channels == 0 || samples.is_empty() {
             return;
         }
@@ -513,7 +532,6 @@ impl EqualizerProcessor {
         }
 
         let frames = samples.len() / channels;
-        let run_eq = self.config.enabled || self.ramp_remaining > 0;
         let is_stereo_or_more = channels >= 2;
 
         for f in 0..frames {
@@ -524,6 +542,11 @@ impl EqualizerProcessor {
                     self.cur_preamp = self.target_preamp;
                     self.cur_bal_l = self.target_bal_l;
                     self.cur_bal_r = self.target_bal_r;
+                    if !self.config.enabled {
+                        for ch_states in &mut self.states {
+                            ch_states.fill(BiquadState::default());
+                        }
+                    }
                 } else {
                     for i in 0..EQ_BAND_COUNT {
                         self.cur_coeffs[i].b0 += self.coeff_steps[i].b0;
@@ -538,6 +561,7 @@ impl EqualizerProcessor {
                 }
             }
 
+            let run_eq = self.config.enabled || self.ramp_remaining > 0;
             let base = f * channels;
             for ch in 0..channels {
                 let mut x = samples[base + ch] as f64;
@@ -552,13 +576,37 @@ impl EqualizerProcessor {
                     x *= self.cur_preamp;
                 }
                 if is_stereo_or_more {
-                    if ch == 0 {
-                        x *= self.cur_bal_l;
+                    let bal = if ch == 0 {
+                        self.cur_bal_l
                     } else if ch == 1 {
-                        x *= self.cur_bal_r;
-                    }
+                        self.cur_bal_r
+                    } else if channels == 4 {
+                        if ch == 2 {
+                            self.cur_bal_l
+                        } else {
+                            self.cur_bal_r
+                        }
+                    } else if channels >= 6 {
+                        if ch == 4 || (channels >= 8 && ch == 6) {
+                            self.cur_bal_l
+                        } else if ch == 5 || (channels >= 8 && ch == 7) {
+                            self.cur_bal_r
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    x *= bal;
                 }
-                samples[base + ch] = soft_limit(x as f32);
+                let out_s = x as f32;
+                samples[base + ch] = if apply_soft_limit {
+                    soft_limit(out_s)
+                } else if out_s.is_finite() {
+                    out_s
+                } else {
+                    0.0
+                };
             }
         }
     }

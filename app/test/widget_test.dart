@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:open_music/main.dart';
 import 'package:open_music/models/music_models.dart';
 import 'package:open_music/services/engine_client.dart';
+import 'package:open_music/widgets/ag_components.dart';
 
 class _SpySearchEngineClient extends InMemoryEngineClient {
   final List<String> searchAsyncQueries = [];
@@ -578,6 +579,115 @@ void main() {
       await tester.tap(ctxChip);
       await tester.pumpAndSettle();
       expect(find.text('播放全部'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Phase 3A review fixes: EQ preamp/resampler UI, speed scope toggle, folder context route, and AgSeekBar drag cancellation on track change',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(393, 852);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final engine = InMemoryEngineClient();
+      await tester.pumpWidget(OpenMusicRootApp(engine: engine));
+      await tester.pumpAndSettle();
+
+      // Open Sources tab and tap first non-YouTube source card to open /source/:id
+      await tester.tap(find.text('音源'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Local Hi-Res Library'));
+      await tester.pumpAndSettle();
+      expect(find.text('播放全部'), findsOneWidget);
+
+      await tester.tap(find.text('播放全部'));
+      await tester.pumpAndSettle();
+      expect(engine.playback.context?.type, 'folder');
+      expect(engine.playback.context?.id, 'src-local-demo');
+
+      // Pop /source/:id back to the shell where MiniPlayer is shown, then open Now Playing page
+      Navigator.of(tester.element(find.text('播放全部'))).pop();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(engine.playback.currentTrack!.title).last);
+      await tester.pumpAndSettle();
+
+      // Open EQ sheet: verify ReplayGain 前置增益 and 重采样质量 toggle
+      await tester.tap(find.text('EQ'));
+      await tester.pumpAndSettle();
+      expect(find.text('高质量 Sinc (Rubato)'), findsOneWidget);
+      expect(find.text('省电快速重采样'), findsOneWidget);
+      await tester.ensureVisible(find.text('省电快速重采样'));
+      await tester.tap(find.text('省电快速重采样'));
+      await tester.pumpAndSettle();
+      expect(engine.playback.dsp.highQualityResampler, isFalse);
+
+      Navigator.of(tester.element(find.text('均衡器与音效'))).pop();
+      await tester.pumpAndSettle();
+
+      // Open Speed sheet: verify 倍速作用域 toggle (全局保持 / 仅本曲生效)
+      await tester.tap(find.text('1.0x'));
+      await tester.pumpAndSettle();
+      expect(find.text('倍速作用域'), findsOneWidget);
+      await tester.tap(find.text('仅本曲生效'));
+      await tester.pumpAndSettle();
+      expect(engine.playback.dsp.speedPerTrack, isTrue);
+
+      await tester.tap(find.text('1.5x'));
+      await tester.pumpAndSettle();
+      expect(engine.playback.playbackSpeed, closeTo(1.5, 1e-6));
+
+      Navigator.of(tester.element(find.text('倍速播放'))).pop();
+      await tester.pumpAndSettle();
+
+      // Switching track under per-track speed scope resets speed back to 1.0x
+      await engine.playTrack(engine.tracks[2], queue: engine.tracks);
+      await tester.pumpAndSettle();
+      expect(engine.playback.playbackSpeed, closeTo(1.0, 1e-6));
+      // Direct play with queue and no playbackContext clears stale folder context
+      expect(engine.playback.context, isNull);
+    },
+  );
+
+  testWidgets(
+    'AgSeekBar cancels active drag when trackId changes so old position is never sent to next track',
+    (WidgetTester tester) async {
+      final seeked = <int>[];
+      Widget buildBar(String trackId) => MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 300,
+                  child: AgSeekBar(
+                    trackId: trackId,
+                    positionMs: 10_000,
+                    durationMs: 100_000,
+                    bufferedRatio: 0.5,
+                    enabled: true,
+                    onSeekMs: seeked.add,
+                  ),
+                ),
+              ),
+            ),
+          );
+
+      await tester.pumpWidget(buildBar('track-1'));
+      final sliderRect = tester.getRect(find.byType(Slider));
+      final gesture = await tester.startGesture(
+        Offset(sliderRect.left + sliderRect.width * 0.2, sliderRect.center.dy),
+      );
+      await gesture.moveTo(
+        Offset(sliderRect.left + sliderRect.width * 0.8, sliderRect.center.dy),
+      );
+      await tester.pump();
+
+      // Switch track while user is still dragging
+      await tester.pumpWidget(buildBar('track-2'));
+      await tester.pump();
+
+      // Release finger after track change: should NOT seek track-2 to track-1's 80s mark
+      await gesture.up();
+      await tester.pump();
+      expect(seeked.where((ms) => ms > 50_000), isEmpty);
     },
   );
 }

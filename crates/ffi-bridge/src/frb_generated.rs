@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 683894832;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -230311393;
 
 // Section: executor
 
@@ -1740,6 +1740,42 @@ fn wire__crate__api__set_playback_speed_impl(
         },
     )
 }
+fn wire__crate__api__set_playback_speed_scope_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "set_playback_speed_scope",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_per_track = <bool>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::set_playback_speed_scope(api_per_track).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__set_queue_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1999,6 +2035,7 @@ impl SseDecode for crate::api::AudioDspSnapshotDto {
         let mut var_replayGain = <crate::api::ReplayGainConfigDto>::sse_decode(deserializer);
         let mut var_equalizer = <crate::api::EqualizerConfigDto>::sse_decode(deserializer);
         let mut var_speed = <f32>::sse_decode(deserializer);
+        let mut var_speedPerTrack = <bool>::sse_decode(deserializer);
         let mut var_options = <crate::api::AudioDspOptionsDto>::sse_decode(deserializer);
         let mut var_activePresetId = <Option<String>>::sse_decode(deserializer);
         let mut var_presets = <Vec<crate::api::EqPresetDto>>::sse_decode(deserializer);
@@ -2006,6 +2043,7 @@ impl SseDecode for crate::api::AudioDspSnapshotDto {
             replay_gain: var_replayGain,
             equalizer: var_equalizer,
             speed: var_speed,
+            speed_per_track: var_speedPerTrack,
             options: var_options,
             active_preset_id: var_activePresetId,
             presets: var_presets,
@@ -2361,6 +2399,10 @@ impl SseDecode for crate::api::PlaybackEventDto {
                 return crate::api::PlaybackEventDto::QueueUpdated { queue: var_queue };
             }
             5 => {
+                let mut var_speed = <f32>::sse_decode(deserializer);
+                return crate::api::PlaybackEventDto::SpeedChanged { speed: var_speed };
+            }
+            6 => {
                 let mut var_message = <String>::sse_decode(deserializer);
                 return crate::api::PlaybackEventDto::Error {
                     message: var_message,
@@ -2715,10 +2757,11 @@ fn pde_ffi_dispatcher_primary_impl(
         43 => wire__crate__api__set_playback_context_impl(port, ptr, rust_vec_len, data_len),
         44 => wire__crate__api__set_playback_mode_impl(port, ptr, rust_vec_len, data_len),
         45 => wire__crate__api__set_playback_speed_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__set_queue_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__set_replay_gain_config_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__start_cloud_oauth_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__subscribe_playback_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__set_playback_speed_scope_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__set_queue_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__set_replay_gain_config_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__start_cloud_oauth_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__subscribe_playback_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2794,6 +2837,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::AudioDspSnapshotDto {
             self.replay_gain.into_into_dart().into_dart(),
             self.equalizer.into_into_dart().into_dart(),
             self.speed.into_into_dart().into_dart(),
+            self.speed_per_track.into_into_dart().into_dart(),
             self.options.into_into_dart().into_dart(),
             self.active_preset_id.into_into_dart().into_dart(),
             self.presets.into_into_dart().into_dart(),
@@ -2927,8 +2971,11 @@ impl flutter_rust_bridge::IntoDart for crate::api::PlaybackEventDto {
             crate::api::PlaybackEventDto::QueueUpdated { queue } => {
                 [4.into_dart(), queue.into_into_dart().into_dart()].into_dart()
             }
+            crate::api::PlaybackEventDto::SpeedChanged { speed } => {
+                [5.into_dart(), speed.into_into_dart().into_dart()].into_dart()
+            }
             crate::api::PlaybackEventDto::Error { message } => {
-                [5.into_dart(), message.into_into_dart().into_dart()].into_dart()
+                [6.into_dart(), message.into_into_dart().into_dart()].into_dart()
             }
             _ => {
                 unimplemented!("");
@@ -3315,6 +3362,7 @@ impl SseEncode for crate::api::AudioDspSnapshotDto {
         <crate::api::ReplayGainConfigDto>::sse_encode(self.replay_gain, serializer);
         <crate::api::EqualizerConfigDto>::sse_encode(self.equalizer, serializer);
         <f32>::sse_encode(self.speed, serializer);
+        <bool>::sse_encode(self.speed_per_track, serializer);
         <crate::api::AudioDspOptionsDto>::sse_encode(self.options, serializer);
         <Option<String>>::sse_encode(self.active_preset_id, serializer);
         <Vec<crate::api::EqPresetDto>>::sse_encode(self.presets, serializer);
@@ -3610,8 +3658,12 @@ impl SseEncode for crate::api::PlaybackEventDto {
                 <i32>::sse_encode(4, serializer);
                 <crate::api::QueueSnapshotDto>::sse_encode(queue, serializer);
             }
-            crate::api::PlaybackEventDto::Error { message } => {
+            crate::api::PlaybackEventDto::SpeedChanged { speed } => {
                 <i32>::sse_encode(5, serializer);
+                <f32>::sse_encode(speed, serializer);
+            }
+            crate::api::PlaybackEventDto::Error { message } => {
+                <i32>::sse_encode(6, serializer);
                 <String>::sse_encode(message, serializer);
             }
             _ => {

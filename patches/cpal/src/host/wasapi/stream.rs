@@ -1,3 +1,7 @@
+// MODIFIED BY OPEN MUSIC (Apache-2.0 Section 4(b) notice):
+// Modified `Command::Terminate` to call `audio_client.Stop()` before returning
+// and updated `boost_current_thread_priority` to use `Threading::GetCurrentThread()`
+// on top of upstream `cpal 0.15.3`.
 use super::windows_err_to_cpal_err;
 use crate::traits::StreamTrait;
 use crate::{

@@ -15,11 +15,40 @@ Future<MusicPlaylist?> showCreatePlaylistDialog(
   BuildContext context,
   OpenMusicEngineClient engine,
 ) async {
-  final nameCtrl = TextEditingController();
-  final descCtrl = TextEditingController();
-  final ok = await showDialog<bool>(
+  final result = await showDialog<({String name, String? description})>(
     context: context,
-    builder: (ctx) => AlertDialog(
+    builder: (_) => const _CreatePlaylistDialog(),
+  );
+  if (result != null && result.name.isNotEmpty) {
+    return engine.createPlaylist(
+      result.name,
+      description: result.description,
+    );
+  }
+  return null;
+}
+
+class _CreatePlaylistDialog extends StatefulWidget {
+  const _CreatePlaylistDialog();
+
+  @override
+  State<_CreatePlaylistDialog> createState() => _CreatePlaylistDialogState();
+}
+
+class _CreatePlaylistDialogState extends State<_CreatePlaylistDialog> {
+  final _nameCtrl = TextEditingController();
+  final _descCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _descCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
       title: const Text('新建歌单'),
       content: SizedBox(
         width: 360,
@@ -27,13 +56,13 @@ Future<MusicPlaylist?> showCreatePlaylistDialog(
           mainAxisSize: MainAxisSize.min,
           children: [
             TextField(
-              controller: nameCtrl,
+              controller: _nameCtrl,
               decoration: const InputDecoration(labelText: '歌单名称'),
               autofocus: true,
             ),
             const SizedBox(height: 12),
             TextField(
-              controller: descCtrl,
+              controller: _descCtrl,
               decoration: const InputDecoration(labelText: '描述 (可选)'),
             ),
           ],
@@ -41,23 +70,23 @@ Future<MusicPlaylist?> showCreatePlaylistDialog(
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
+          onPressed: () => Navigator.pop(context),
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
+          onPressed: () {
+            final name = _nameCtrl.text.trim();
+            final desc = _descCtrl.text.trim();
+            Navigator.pop(
+              context,
+              (name: name, description: desc.isEmpty ? null : desc),
+            );
+          },
           child: const Text('创建'),
         ),
       ],
-    ),
-  );
-  if (ok == true && nameCtrl.text.trim().isNotEmpty) {
-    return engine.createPlaylist(
-      nameCtrl.text.trim(),
-      description: descCtrl.text.trim().isEmpty ? null : descCtrl.text.trim(),
     );
   }
-  return null;
 }
 
 /// Opens the Antigravity-styled "导入 YouTube 公开歌单" dialog.
@@ -65,50 +94,15 @@ Future<MusicPlaylist?> showImportYouTubePlaylistDialog(
   BuildContext context,
   OpenMusicEngineClient engine,
 ) async {
-  final urlCtrl = TextEditingController();
-  final nameCtrl = TextEditingController();
-  final ok = await showDialog<bool>(
+  final result = await showDialog<({String urlOrId, String? name})>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('导入 YouTube 公开歌单'),
-      content: SizedBox(
-        width: 380,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: urlCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Playlist URL 或 ID',
-                hintText: 'https://www.youtube.com/playlist?list=...',
-              ),
-              autofocus: true,
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(labelText: '自定义名称 (可选)'),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: const Text('导入'),
-        ),
-      ],
-    ),
+    builder: (_) => const _ImportYouTubePlaylistDialog(),
   );
-  if (ok == true && urlCtrl.text.trim().isNotEmpty) {
+  if (result != null && result.urlOrId.isNotEmpty) {
     try {
       return await engine.importYouTubePlaylist(
-        urlCtrl.text.trim(),
-        name: nameCtrl.text.trim().isEmpty ? null : nameCtrl.text.trim(),
+        result.urlOrId,
+        name: result.name,
       );
     } catch (e) {
       if (context.mounted) {
@@ -119,6 +113,72 @@ Future<MusicPlaylist?> showImportYouTubePlaylistDialog(
     }
   }
   return null;
+}
+
+class _ImportYouTubePlaylistDialog extends StatefulWidget {
+  const _ImportYouTubePlaylistDialog();
+
+  @override
+  State<_ImportYouTubePlaylistDialog> createState() =>
+      _ImportYouTubePlaylistDialogState();
+}
+
+class _ImportYouTubePlaylistDialogState
+    extends State<_ImportYouTubePlaylistDialog> {
+  final _urlCtrl = TextEditingController();
+  final _nameCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('导入 YouTube 公开歌单'),
+      content: SizedBox(
+        width: 380,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _urlCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Playlist URL 或 ID',
+                hintText: 'https://www.youtube.com/playlist?list=...',
+              ),
+              autofocus: true,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _nameCtrl,
+              decoration: const InputDecoration(labelText: '自定义名称 (可选)'),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final url = _urlCtrl.text.trim();
+            final name = _nameCtrl.text.trim();
+            Navigator.pop(
+              context,
+              (urlOrId: url, name: name.isEmpty ? null : name),
+            );
+          },
+          child: const Text('导入'),
+        ),
+      ],
+    );
+  }
 }
 
 /// Opens a bottom sheet letting the user pick a track from the library to add

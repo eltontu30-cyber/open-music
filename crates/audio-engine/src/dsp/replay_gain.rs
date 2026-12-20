@@ -31,6 +31,27 @@ impl Default for ReplayGainConfig {
     }
 }
 
+impl ReplayGainConfig {
+    pub fn sanitized(&self) -> Self {
+        let preamp_db = if self.preamp_db.is_finite() {
+            self.preamp_db.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        let fallback_preamp_db = if self.fallback_preamp_db.is_finite() {
+            self.fallback_preamp_db.clamp(-24.0, 24.0)
+        } else {
+            -4.0
+        };
+        Self {
+            mode: self.mode,
+            preamp_db,
+            fallback_preamp_db,
+            prevent_clipping: self.prevent_clipping,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TrackReplayGain {
     pub track_gain_db: Option<f32>,
@@ -47,11 +68,12 @@ pub struct TrackReplayGain {
 /// - Missing loudness tags fall back to `config.fallback_preamp_db`.
 /// - When `prevent_clipping` is enabled and `peak > 0.0`, caps gain to `1.0 / peak`.
 pub fn compute_linear_gain(config: &ReplayGainConfig, track: &TrackReplayGain) -> f32 {
-    if config.mode == ReplayGainMode::Off {
+    let cfg = config.sanitized();
+    if cfg.mode == ReplayGainMode::Off {
         return 1.0;
     }
 
-    let (gain_opt, peak_opt) = match config.mode {
+    let (gain_opt, peak_opt) = match cfg.mode {
         ReplayGainMode::Off => unreachable!(),
         ReplayGainMode::Track => (
             track.track_gain_db.or(track.album_gain_db),
@@ -64,8 +86,8 @@ pub fn compute_linear_gain(config: &ReplayGainConfig, track: &TrackReplayGain) -
     };
 
     let db = match gain_opt.filter(|v| v.is_finite()) {
-        Some(g) => (g + config.preamp_db).clamp(-60.0, 24.0),
-        None => config.fallback_preamp_db.clamp(-60.0, 24.0),
+        Some(g) => (g + cfg.preamp_db).clamp(-60.0, 24.0),
+        None => cfg.fallback_preamp_db.clamp(-60.0, 24.0),
     };
 
     let mut linear = 10.0_f32.powf(db / 20.0);
@@ -73,8 +95,8 @@ pub fn compute_linear_gain(config: &ReplayGainConfig, track: &TrackReplayGain) -
         return 1.0;
     }
 
-    if config.prevent_clipping {
-        if let Some(peak) = peak_opt.filter(|v| v.is_finite() && *v > 0.0) {
+    if cfg.prevent_clipping {
+        if let Some(peak) = peak_opt.filter(|v| v.is_finite() && *v > 0.0 && *v <= 16.0) {
             linear = linear.min(1.0 / peak);
         }
     }

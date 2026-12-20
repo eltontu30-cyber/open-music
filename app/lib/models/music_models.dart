@@ -471,14 +471,20 @@ class AudioDspState {
   const AudioDspState({
     this.replayGain = const ReplayGainConfig(),
     this.equalizer = const EqualizerConfig(),
+    this.gapless = false,
+    this.crossfadeMs = 0,
     this.highQualityResampler = true,
+    this.speedPerTrack = false,
     this.activePresetId = 'flat',
     this.presets = EqPreset.builtins,
   });
 
   final ReplayGainConfig replayGain;
   final EqualizerConfig equalizer;
+  final bool gapless;
+  final int crossfadeMs;
   final bool highQualityResampler;
+  final bool speedPerTrack;
   final String? activePresetId;
   final List<EqPreset> presets;
 
@@ -494,7 +500,10 @@ class AudioDspState {
   AudioDspState copyWith({
     ReplayGainConfig? replayGain,
     EqualizerConfig? equalizer,
+    bool? gapless,
+    int? crossfadeMs,
     bool? highQualityResampler,
+    bool? speedPerTrack,
     String? activePresetId,
     bool clearActivePreset = false,
     List<EqPreset>? presets,
@@ -502,7 +511,10 @@ class AudioDspState {
     return AudioDspState(
       replayGain: replayGain ?? this.replayGain,
       equalizer: equalizer ?? this.equalizer,
+      gapless: gapless ?? this.gapless,
+      crossfadeMs: crossfadeMs ?? this.crossfadeMs,
       highQualityResampler: highQualityResampler ?? this.highQualityResampler,
+      speedPerTrack: speedPerTrack ?? this.speedPerTrack,
       activePresetId:
           clearActivePreset ? null : (activePresetId ?? this.activePresetId),
       presets: presets ?? this.presets,

@@ -39,6 +39,8 @@ abstract class SystemAudioController {
     VoidCallback? onRouteUnavailable,
     VoidCallback? onMediaServicesReset,
   });
+
+  void clearLifecycleCallbacks();
 }
 
 /// Native Android platform channel bridge (`MainActivity.kt`) providing:
@@ -163,6 +165,10 @@ class AndroidAudioNativeBridge {
     }
     _ensureHandlerRegistered();
   }
+
+  static void clearLifecycleCallbacks() {
+    _onAudioRouteUnavailable = null;
+  }
 }
 
 /// Production [SystemAudioController] automatically targeting iOS, Android,
@@ -275,6 +281,15 @@ class NativeSystemAudioController implements SystemAudioController {
       );
     }
   }
+
+  @override
+  void clearLifecycleCallbacks() {
+    if (_isIOS) {
+      IosNativeBridge.clearAudioLifecycleCallbacks();
+    } else if (_isAndroid) {
+      AndroidAudioNativeBridge.clearLifecycleCallbacks();
+    }
+  }
 }
 
 /// Desktop / default headless [SystemAudioController] (software volume mode).
@@ -325,4 +340,7 @@ class NoopSystemAudioController implements SystemAudioController {
     VoidCallback? onRouteUnavailable,
     VoidCallback? onMediaServicesReset,
   }) {}
+
+  @override
+  void clearLifecycleCallbacks() {}
 }

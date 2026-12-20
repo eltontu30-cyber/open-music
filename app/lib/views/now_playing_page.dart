@@ -399,6 +399,7 @@ class NowPlayingPage extends ConsumerWidget {
 
                                         // Integrated Buffered + Drag-Safe Seek Slider
                                         AgSeekBar(
+                                          trackId: track?.id,
                                           positionMs: snap.positionMs,
                                           durationMs: snap.durationMs,
                                           bufferedRatio: snap.bufferedRatio,

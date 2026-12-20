@@ -337,6 +337,14 @@ class IosNativeBridge {
     }
     _ensureHandlerRegistered();
   }
+
+  /// Clears registered audio lifecycle callbacks to avoid retaining stale handlers.
+  static void clearAudioLifecycleCallbacks() {
+    _onAudioInterruptionBegan = null;
+    _onAudioInterruptionEnded = null;
+    _onAudioRouteUnavailable = null;
+    _onAudioMediaServicesReset = null;
+  }
 }
 
 /// Interactive OAuth authenticator interface (injectable for widget/unit tests).

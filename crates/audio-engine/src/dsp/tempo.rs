@@ -60,13 +60,18 @@ impl TempoProcessor {
     }
 
     pub fn set_speed(&mut self, speed: f32) {
-        let clamped = clamp_speed(speed);
-        let was_bypass = self.is_bypass();
-        self.speed = clamped;
-        let now_bypass = self.is_bypass();
-        if !was_bypass && now_bypass {
-            // Drain seamlessly on next process/flush or clear stale WSOLA state
-            self.reset();
+        self.speed = clamp_speed(speed);
+    }
+
+    pub fn buffered_source_frames(&self) -> usize {
+        if self.channels == 0 {
+            return 0;
+        }
+        let total = self.input_buf.len() / self.channels;
+        if self.primed {
+            total.saturating_sub(self.analysis_pos.floor().max(0.0) as usize)
+        } else {
+            total
         }
     }
 
@@ -151,15 +156,37 @@ impl TempoProcessor {
         let mut out = Vec::new();
 
         if self.primed {
-            // Emit the remaining crossfaded tail against whatever unconsumed frames remain
+            // Emit a phase-aligned crossfade tail and preserve any unconsumed trailing frames
             let avail_frames = self.input_buf.len() / ch;
-            let start = (self.analysis_pos.round().max(0.0) as usize).min(avail_frames);
-            let rem = avail_frames.saturating_sub(start);
+            let nominal = (self.analysis_pos.round().max(0.0) as usize).min(avail_frames);
+            let best_pos = if nominal
+                .saturating_add(self.search_delta)
+                .saturating_add(self.window_frames)
+                <= avail_frames
+            {
+                let min_pos = nominal.saturating_sub(self.search_delta);
+                let max_pos = nominal + self.search_delta;
+                find_best_overlap(
+                    &self.input_buf,
+                    &self.natural_ref,
+                    ch,
+                    hop,
+                    min_pos,
+                    max_pos,
+                    nominal,
+                    self.corr_stride,
+                )
+            } else {
+                nominal
+            };
+            let rem = avail_frames.saturating_sub(best_pos);
             let blend_frames = rem.min(hop);
             for i in 0..blend_frames {
                 let w = self.hann[i];
                 for c in 0..ch {
-                    out.push(self.prev_tail[i * ch + c] + self.input_buf[(start + i) * ch + c] * w);
+                    out.push(
+                        self.prev_tail[i * ch + c] + self.input_buf[(best_pos + i) * ch + c] * w,
+                    );
                 }
             }
             if blend_frames < hop {
@@ -168,6 +195,10 @@ impl TempoProcessor {
                         out.push(self.prev_tail[i * ch + c]);
                     }
                 }
+            }
+            let tail_start = best_pos + blend_frames;
+            if tail_start < avail_frames {
+                out.extend_from_slice(&self.input_buf[tail_start * ch..avail_frames * ch]);
             }
         } else if !self.input_buf.is_empty() {
             out.extend_from_slice(&self.input_buf);

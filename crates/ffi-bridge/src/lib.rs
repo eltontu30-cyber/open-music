@@ -139,6 +139,7 @@ pub struct AudioDspSnapshot {
     pub replay_gain: ReplayGainConfig,
     pub equalizer: EqualizerConfig,
     pub speed: f32,
+    pub speed_per_track: bool,
     pub options: AudioDspOptions,
     pub active_preset_id: Option<String>,
     pub presets: Vec<EqPreset>,
@@ -156,6 +157,7 @@ pub struct RestoredPlaybackSession {
 const SETTING_RG_CONFIG: &str = "dsp.replay_gain";
 const SETTING_EQ_CONFIG: &str = "dsp.equalizer";
 const SETTING_SPEED: &str = "dsp.speed";
+const SETTING_SPEED_PER_TRACK: &str = "dsp.speed_per_track";
 const SETTING_DSP_OPTIONS: &str = "dsp.options";
 const SETTING_ACTIVE_PRESET: &str = "dsp.active_preset_id";
 const SETTING_CUSTOM_PRESETS: &str = "dsp.custom_presets";
@@ -165,6 +167,7 @@ const SESSION_PERSIST_DEBOUNCE: Duration = Duration::from_secs(5);
 pub enum AppPlaybackEvent {
     Playback(PlaybackEvent),
     QueueUpdated(QueueSnapshot),
+    SpeedChanged(f32),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +212,7 @@ struct OpenMusicAppInner {
     restored_position_ms: AtomicU64,
     last_session_persist: Mutex<Instant>,
     playback_state: Mutex<PlaybackState>,
+    speed_per_track: AtomicBool,
     app_events_tx: broadcast::Sender<AppPlaybackEvent>,
     auto_advance_started: AtomicBool,
     token_provider: Arc<cloud::InMemoryTokenProvider>,
@@ -277,6 +281,7 @@ impl OpenMusicApp {
                 restored_position_ms: AtomicU64::new(0),
                 last_session_persist: Mutex::new(Instant::now() - SESSION_PERSIST_DEBOUNCE),
                 playback_state: Mutex::new(PlaybackState::Idle),
+                speed_per_track: AtomicBool::new(false),
                 app_events_tx,
                 auto_advance_started: AtomicBool::new(false),
                 token_provider,
@@ -457,7 +462,7 @@ impl OpenMusicApp {
             ));
         }
         if let Some(snap) = updated_snap {
-            let _ = self.inner.persist_session_now(None);
+            let _ = self.inner.persist_full_session_now(None);
             let _ = self
                 .inner
                 .app_events_tx
@@ -955,7 +960,7 @@ impl OpenMusicApp {
         };
         self.inner.audio.send_command(cmd);
         if should_persist {
-            let _ = self.inner.persist_session_now(None);
+            let _ = self.inner.persist_position_only(None);
         }
     }
 
@@ -1006,11 +1011,33 @@ impl OpenMusicApp {
     pub fn set_playback_speed(&self, speed: f32) -> Result<f32, AppError> {
         let clamped = clamp_speed(speed);
         self.inner.audio.set_playback_speed(clamped);
-        let json =
-            serde_json::to_string(&clamped).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
-        self.inner.db.set_setting(SETTING_SPEED, &json)?;
-        let _ = self.inner.persist_session_now(None);
+        if !self.inner.speed_per_track.load(Ordering::Relaxed) {
+            let json = serde_json::to_string(&clamped)
+                .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+            self.inner.db.set_setting(SETTING_SPEED, &json)?;
+        }
+        let _ = self.inner.persist_position_only(None);
+        let _ = self
+            .inner
+            .app_events_tx
+            .send(AppPlaybackEvent::SpeedChanged(clamped));
         Ok(clamped)
+    }
+
+    pub fn set_playback_speed_scope(&self, per_track: bool) -> Result<(), AppError> {
+        self.inner
+            .speed_per_track
+            .store(per_track, Ordering::Relaxed);
+        let json = serde_json::to_string(&per_track)
+            .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_SPEED_PER_TRACK, &json)?;
+        if !per_track {
+            let cur_speed = clamp_speed(self.inner.audio.get_dsp_config().speed);
+            let speed_json = serde_json::to_string(&cur_speed)
+                .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+            self.inner.db.set_setting(SETTING_SPEED, &speed_json)?;
+        }
+        Ok(())
     }
 
     pub fn set_audio_dsp_options(&self, options: AudioDspOptions) -> Result<(), AppError> {
@@ -1032,6 +1059,7 @@ impl OpenMusicApp {
             replay_gain: cfg.replay_gain,
             equalizer: cfg.equalizer,
             speed: cfg.speed,
+            speed_per_track: self.inner.speed_per_track.load(Ordering::Relaxed),
             options: cfg.options,
             active_preset_id,
             presets: self.inner.all_eq_presets(),
@@ -1166,7 +1194,7 @@ impl OpenMusicApp {
             }
             QueueSnapshot::from(&*q)
         };
-        let _ = self.inner.persist_session_now(None);
+        let _ = self.inner.persist_full_session_now(None);
         let _ = self
             .inner
             .app_events_tx
@@ -1198,7 +1226,7 @@ impl OpenMusicApp {
             }
             QueueSnapshot::from(&*q)
         };
-        let _ = self.inner.persist_session_now(None);
+        let _ = self.inner.persist_full_session_now(None);
         let _ = self
             .inner
             .app_events_tx
@@ -1225,7 +1253,7 @@ impl OpenMusicApp {
             }
             QueueSnapshot::from(&*q)
         };
-        let _ = self.inner.persist_session_now(None);
+        let _ = self.inner.persist_full_session_now(None);
         let _ = self
             .inner
             .app_events_tx
@@ -1299,7 +1327,7 @@ impl OpenMusicApp {
             }
         }
 
-        let _ = self.inner.persist_session_now(None);
+        let _ = self.inner.persist_full_session_now(None);
         let _ = self
             .inner
             .app_events_tx
@@ -1319,7 +1347,7 @@ impl OpenMusicApp {
         self.inner.audio.send_command(AudioCommand::Stop);
         self.inner.last_position_ms.store(0, Ordering::Relaxed);
         self.inner.restored_position_ms.store(0, Ordering::Relaxed);
-        let _ = self.inner.persist_session_now(Some(0));
+        let _ = self.inner.persist_full_session_now(Some(0));
         let _ =
             self.inner
                 .app_events_tx
@@ -1342,7 +1370,7 @@ impl OpenMusicApp {
             q.context = context;
             QueueSnapshot::from(&*q)
         };
-        let _ = self.inner.persist_session_now(None);
+        let _ = self.inner.persist_full_session_now(None);
         let _ = self
             .inner
             .app_events_tx
@@ -1355,7 +1383,7 @@ impl OpenMusicApp {
     }
 
     pub fn persist_playback_session(&self, position_ms: Option<u64>) -> Result<(), AppError> {
-        self.inner.persist_session_now(position_ms)
+        self.inner.persist_position_only(position_ms)
     }
 
     pub fn set_playback_mode(&self, shuffle: bool, repeat_mode: RepeatMode) -> QueueSnapshot {
@@ -1369,7 +1397,7 @@ impl OpenMusicApp {
             }
             QueueSnapshot::from(&*q)
         };
-        let _ = self.inner.persist_session_now(None);
+        let _ = self.inner.persist_full_session_now(None);
         let _ = self
             .inner
             .app_events_tx
@@ -1421,9 +1449,16 @@ impl OpenMusicAppInner {
                 self.audio.set_equalizer_config(eq);
             }
         }
-        if let Ok(Some(raw)) = self.db.get_setting(SETTING_SPEED) {
-            if let Ok(speed) = serde_json::from_str::<f32>(&raw) {
-                self.audio.set_playback_speed(speed);
+        if let Ok(Some(raw)) = self.db.get_setting(SETTING_SPEED_PER_TRACK) {
+            if let Ok(per_track) = serde_json::from_str::<bool>(&raw) {
+                self.speed_per_track.store(per_track, Ordering::Relaxed);
+            }
+        }
+        if !self.speed_per_track.load(Ordering::Relaxed) {
+            if let Ok(Some(raw)) = self.db.get_setting(SETTING_SPEED) {
+                if let Ok(speed) = serde_json::from_str::<f32>(&raw) {
+                    self.audio.set_playback_speed(speed);
+                }
             }
         }
         if let Ok(Some(raw)) = self.db.get_setting(SETTING_DSP_OPTIONS) {
@@ -1490,16 +1525,40 @@ impl OpenMusicAppInner {
                 None => (false, RepeatMode::Off, None, 0, 1.0, None, None),
             };
 
-        if self.db.get_setting(SETTING_SPEED)?.is_none() {
+        if !self.speed_per_track.load(Ordering::Relaxed)
+            && self.db.get_setting(SETTING_SPEED)?.is_none()
+        {
             self.audio.set_playback_speed(speed);
         }
 
+        let mut position_ms = position_ms;
         let effective_idx = if stored_queue.is_empty() {
             None
-        } else if let Some(idx) = preferred_idx.filter(|&i| i < stored_queue.len()) {
-            Some(idx)
+        } else if let Some(idx) = preferred_idx {
+            let matches_tid = preferred_tid
+                .as_ref()
+                .map(|tid| stored_queue.get(idx).map(|t| &t.id) == Some(tid))
+                .unwrap_or(true);
+            if idx < stored_queue.len() && matches_tid {
+                Some(idx)
+            } else if let Some(ref tid) = preferred_tid {
+                if let Some(found) = stored_queue.iter().position(|t| &t.id == tid) {
+                    Some(found)
+                } else {
+                    position_ms = 0;
+                    Some(0)
+                }
+            } else {
+                position_ms = 0;
+                Some(0)
+            }
         } else if let Some(ref tid) = preferred_tid {
-            stored_queue.iter().position(|t| &t.id == tid)
+            if let Some(found) = stored_queue.iter().position(|t| &t.id == tid) {
+                Some(found)
+            } else {
+                position_ms = 0;
+                Some(0)
+            }
         } else {
             Some(0)
         };
@@ -1543,7 +1602,7 @@ impl OpenMusicAppInner {
         }))
     }
 
-    fn persist_session_now(&self, position_override_ms: Option<u64>) -> Result<(), AppError> {
+    fn persist_full_session_now(&self, position_override_ms: Option<u64>) -> Result<(), AppError> {
         if let Some(pos) = position_override_ms {
             self.last_position_ms.store(pos, Ordering::Relaxed);
         }
@@ -1566,8 +1625,7 @@ impl OpenMusicAppInner {
             )
         };
 
-        self.db.save_playback_queue(&track_ids)?;
-        self.db.save_playback_session(&StoredPlaybackSession {
+        let session = StoredPlaybackSession {
             current_track_id,
             current_index,
             position_ms: pos_ms,
@@ -1578,7 +1636,22 @@ impl OpenMusicAppInner {
             context_id: context.as_ref().map(|c| c.context_id.clone()),
             context_label: context.as_ref().map(|c| c.context_label.clone()),
             updated_at: Utc::now(),
-        })?;
+        };
+        self.db.save_playback_state_atomic(&track_ids, &session)?;
+        *self.last_session_persist.lock() = Instant::now();
+        Ok(())
+    }
+
+    fn persist_position_only(&self, position_override_ms: Option<u64>) -> Result<(), AppError> {
+        if let Some(pos) = position_override_ms {
+            self.last_position_ms.store(pos, Ordering::Relaxed);
+        }
+        let pos_ms = self.last_position_ms.load(Ordering::Relaxed);
+        let speed = self.audio.get_dsp_config().speed;
+        let updated = self.db.update_playback_position(pos_ms, Some(speed))?;
+        if !updated {
+            return self.persist_full_session_now(Some(pos_ms));
+        }
         *self.last_session_persist.lock() = Instant::now();
         Ok(())
     }
@@ -1607,7 +1680,7 @@ impl OpenMusicAppInner {
                                     let due = inner.last_session_persist.lock().elapsed()
                                         >= SESSION_PERSIST_DEBOUNCE;
                                     if due {
-                                        let _ = inner.persist_session_now(Some(*position_ms));
+                                        let _ = inner.persist_position_only(Some(*position_ms));
                                     }
                                     None
                                 }
@@ -1617,7 +1690,7 @@ impl OpenMusicAppInner {
                                         state,
                                         PlaybackState::Paused | PlaybackState::Stopped
                                     ) {
-                                        let _ = inner.persist_session_now(None);
+                                        let _ = inner.persist_position_only(None);
                                     }
                                     None
                                 }
@@ -1727,6 +1800,11 @@ impl OpenMusicAppInner {
 
         #[cfg(feature = "youtube-source")]
         if let Some(ref yt_r) = yt_range {
+            if track.rg_track_gain_db.is_none()
+                && yt_r.cached_track_gain_db(&track.remote_key).is_none()
+            {
+                let _ = source.stat(&track.remote_key).await;
+            }
             if let Some(gain_db) = yt_r.cached_track_gain_db(&track.remote_key) {
                 track.rg_track_gain_db = Some(gain_db);
                 let _ =
@@ -1785,6 +1863,22 @@ impl OpenMusicAppInner {
             rg_album_peak: track.rg_album_peak,
         };
 
+        let prev_track_id = {
+            let q = self.queue.lock();
+            q.current_index
+                .and_then(|i| q.tracks.get(i))
+                .map(|t| t.id.clone())
+        };
+
+        if self.speed_per_track.load(Ordering::Relaxed)
+            && start_position_ms.is_none()
+            && prev_track_id.as_ref() != Some(&track.id)
+            && (self.audio.get_dsp_config().speed - 1.0).abs() >= 1e-4
+        {
+            self.audio.set_playback_speed(1.0);
+            let _ = self.app_events_tx.send(AppPlaybackEvent::SpeedChanged(1.0));
+        }
+
         if sync_queue_on_direct_play {
             let snap = {
                 let mut q = self.queue.lock();
@@ -1797,6 +1891,7 @@ impl OpenMusicAppInner {
                 } else {
                     q.tracks = vec![track.clone()];
                     q.current_index = Some(0);
+                    q.context = None;
                     q.played_indices.clear();
                     q.played_indices.insert(0);
                 }
@@ -1810,7 +1905,7 @@ impl OpenMusicAppInner {
         let start_ms = start_position_ms.unwrap_or(0);
         self.last_position_ms.store(start_ms, Ordering::Relaxed);
         self.restored_position_ms.store(0, Ordering::Relaxed);
-        let _ = self.persist_session_now(Some(start_ms));
+        let _ = self.persist_full_session_now(Some(start_ms));
 
         self.audio
             .play_stream_from(reader, meta, start_position_ms)?;
@@ -1847,7 +1942,7 @@ impl OpenMusicAppInner {
         let next_track_id = q.tracks[next_idx].id.clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
-        let _ = self.persist_session_now(Some(0));
+        let _ = self.persist_full_session_now(Some(0));
         let _ = self
             .app_events_tx
             .send(AppPlaybackEvent::QueueUpdated(snap));
@@ -1883,7 +1978,7 @@ impl OpenMusicAppInner {
         let track = q.tracks[next_idx].clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
-        let _ = self.persist_session_now(Some(0));
+        let _ = self.persist_full_session_now(Some(0));
         let _ = self
             .app_events_tx
             .send(AppPlaybackEvent::QueueUpdated(snap));
@@ -1912,7 +2007,7 @@ impl OpenMusicAppInner {
         let track = q.tracks[prev_idx].clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
-        let _ = self.persist_session_now(Some(0));
+        let _ = self.persist_full_session_now(Some(0));
         let _ = self
             .app_events_tx
             .send(AppPlaybackEvent::QueueUpdated(snap));

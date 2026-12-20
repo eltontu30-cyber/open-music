@@ -24,8 +24,62 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stream_cache::CachedStreamReader;
+
+const POS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
+const RB_FLUSH_WAIT_POLLS: usize = 60;
+const RB_FLUSH_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Compute the audible playback position (in source-track milliseconds) after
+/// accounting for buffered PCM waiting in the output ring buffer and unconsumed
+/// source frames queued inside the WSOLA time-stretcher.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_audible_position_ms(
+    decoded_pos_ms: u64,
+    rb_occupied_samples: usize,
+    out_channels: usize,
+    out_sample_rate: u32,
+    tempo_buffered_source_frames: usize,
+    src_sample_rate: u32,
+    speed: f32,
+    floor_ms: u64,
+) -> u64 {
+    let rb_out_ms = (rb_occupied_samples as f64 / out_channels.max(1) as f64) * 1000.0
+        / out_sample_rate.max(1) as f64;
+    let tempo_src_ms =
+        (tempo_buffered_source_frames as f64) * 1000.0 / src_sample_rate.max(1) as f64;
+    let delay_src_ms = (rb_out_ms * clamp_speed(speed) as f64 + tempo_src_ms)
+        .round()
+        .max(0.0) as u64;
+    decoded_pos_ms.saturating_sub(delay_src_ms).max(floor_ms)
+}
+
+/// Wait for the real-time `cpal` consumer callback to acknowledge `flush_rb` before
+/// pushing post-seek samples into the ring buffer. Returns `true` if flushed cleanly
+/// (or paused so flush remains deferred until resume), `false` if interrupted/timed out.
+fn wait_for_rb_flush(control: &SharedControl, stream_paused: bool) -> bool {
+    if stream_paused || control.paused.load(Ordering::Relaxed) {
+        return true;
+    }
+    for _ in 0..RB_FLUSH_WAIT_POLLS {
+        if !control.flush_rb.load(Ordering::Acquire) {
+            return true;
+        }
+        if control.stop_flag.load(Ordering::Relaxed)
+            || control.rebuild_output.load(Ordering::Relaxed)
+            || control.paused.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        thread::sleep(RB_FLUSH_POLL_INTERVAL);
+    }
+    if control.flush_rb.load(Ordering::Acquire) {
+        control.rebuild_output.store(true, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
 use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{CodecParameters, Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -395,9 +449,10 @@ where
                     }
                 }
             },
-            move |err| {
-                tracing::warn!("cpal output stream error (scheduling rebuild): {err}");
-                err_control.rebuild_output.store(true, Ordering::SeqCst);
+            move |_err| {
+                // Keep real-time error callback 100% lock-free and allocation-free
+                // (CoreAudio may invoke this synchronously on the render thread).
+                err_control.rebuild_output.store(true, Ordering::Release);
             },
             None,
         )
@@ -536,8 +591,10 @@ fn run_playback_loop(
     let dsp_snap = dsp.snapshot();
     let mut dsp_chain = DspChain::new(track_rg, &dsp_snap, dsp_ver);
 
-    let mut last_event_ms: u64 = u64::MAX;
+    let mut last_pos_emit: Option<Instant> = None;
+    let mut seek_floor_ms: u64 = 0;
     let mut decoded_frames_acc: u64 = 0;
+    let mut await_rb_flush = false;
 
     if let Some(initial_ms) = start_position_ms.filter(|&ms| ms > 0) {
         let secs = initial_ms / 1000;
@@ -557,7 +614,8 @@ fn run_playback_loop(
                 })
                 .unwrap_or(initial_ms);
             decoded_frames_acc = (pos_ms.saturating_mul(src_sample_rate.max(1) as u64)) / 1000;
-            last_event_ms = pos_ms;
+            seek_floor_ms = pos_ms;
+            last_pos_emit = Some(Instant::now());
             let _ = events_tx.send(PlaybackEvent::PositionUpdated {
                 position_ms: pos_ms,
                 duration_ms,
@@ -589,9 +647,10 @@ fn run_playback_loop(
     let mut sample_buf: Option<(SignalSpec, SampleBuffer<f32>)> = None;
     let mut stream_paused = false;
 
-    while !control.stop_flag.load(Ordering::Relaxed) {
+    'decode: while !control.stop_flag.load(Ordering::Relaxed) {
         // Rebuild output stream cleanly if route changed / CoreAudio interrupted
         if control.rebuild_output.swap(false, Ordering::SeqCst) {
+            tracing::warn!("cpal output stream rebuild scheduled");
             drop(stream);
             match open_output_stream(&control, Some(src_sample_rate)) {
                 Ok((new_stream, new_rate, new_ch, new_prod)) => {
@@ -599,6 +658,7 @@ fn run_playback_loop(
                     out_sample_rate = new_rate;
                     out_channels = new_ch;
                     prod = new_prod;
+                    await_rb_flush = false;
                     if control.paused.load(Ordering::Relaxed) {
                         stream_paused = true;
                     } else if let Err(e) = stream.play() {
@@ -626,6 +686,13 @@ fn run_playback_loop(
                 decoder.reset();
                 dsp_chain.reset();
                 control.flush_rb.store(true, Ordering::Release);
+                await_rb_flush = true;
+                if !stream_paused
+                    && !control.paused.load(Ordering::Relaxed)
+                    && wait_for_rb_flush(&control, false)
+                {
+                    await_rb_flush = false;
+                }
                 let pos_ms = time_base
                     .map(|tb| {
                         let t = tb.calc_time(seeked.actual_ts);
@@ -633,7 +700,8 @@ fn run_playback_loop(
                     })
                     .unwrap_or(seek_target);
                 decoded_frames_acc = (pos_ms.saturating_mul(src_sample_rate.max(1) as u64)) / 1000;
-                last_event_ms = pos_ms;
+                seek_floor_ms = pos_ms;
+                last_pos_emit = Some(Instant::now());
                 let _ = events_tx.send(PlaybackEvent::PositionUpdated {
                     position_ms: pos_ms,
                     duration_ms,
@@ -660,6 +728,17 @@ fn run_playback_loop(
                 continue;
             }
             stream_paused = false;
+            if await_rb_flush || control.flush_rb.load(Ordering::Acquire) {
+                if !wait_for_rb_flush(&control, false) {
+                    continue;
+                }
+                await_rb_flush = false;
+            }
+        } else if await_rb_flush || control.flush_rb.load(Ordering::Acquire) {
+            if !wait_for_rb_flush(&control, false) {
+                continue;
+            }
+            await_rb_flush = false;
         }
 
         let packet = match format.next_packet() {
@@ -669,22 +748,87 @@ fn run_playback_loop(
             {
                 let tail = dsp_chain.flush(out_channels, out_sample_rate);
                 let mut offset = 0;
+                let mut interrupted_for_seek = false;
+                let mut aborted_dead_output = false;
                 while offset < tail.len() && !control.stop_flag.load(Ordering::Relaxed) {
+                    if control.pending_seek_ms.load(Ordering::Relaxed) != u64::MAX {
+                        interrupted_for_seek = true;
+                        break;
+                    }
+                    if control.rebuild_output.load(Ordering::Relaxed) {
+                        tracing::warn!("output rebuild during EOF tail push; skipping dead buffer");
+                        aborted_dead_output = true;
+                        break;
+                    }
+                    if control.paused.load(Ordering::Relaxed) {
+                        if !stream_paused {
+                            let _ = stream.pause();
+                            stream_paused = true;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    } else if stream_paused {
+                        let format_changed = default_output_format()
+                            .map(|(sr, ch)| sr != out_sample_rate || ch != out_channels)
+                            .unwrap_or(false);
+                        if format_changed || stream.play().is_err() {
+                            control.rebuild_output.store(true, Ordering::SeqCst);
+                            aborted_dead_output = true;
+                            break;
+                        }
+                        stream_paused = false;
+                    }
                     let pushed = prod.push_slice(&tail[offset..]);
                     offset += pushed;
                     if offset < tail.len() {
                         thread::sleep(Duration::from_millis(5));
                     }
                 }
+                if interrupted_for_seek {
+                    continue 'decode;
+                }
                 // Drain remaining ring buffer samples before signaling TrackFinished
-                while !control.stop_flag.load(Ordering::Relaxed) && prod.occupied_len() > 0 {
+                while !aborted_dead_output
+                    && !control.stop_flag.load(Ordering::Relaxed)
+                    && prod.occupied_len() > 0
+                {
+                    if control.pending_seek_ms.load(Ordering::Relaxed) != u64::MAX {
+                        interrupted_for_seek = true;
+                        break;
+                    }
+                    if control.rebuild_output.load(Ordering::Relaxed) {
+                        tracing::warn!(
+                            "output rebuild during EOF drain; releasing decode thread cleanly"
+                        );
+                        break;
+                    }
+                    if control.paused.load(Ordering::Relaxed) {
+                        if !stream_paused {
+                            let _ = stream.pause();
+                            stream_paused = true;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    } else if stream_paused {
+                        let format_changed = default_output_format()
+                            .map(|(sr, ch)| sr != out_sample_rate || ch != out_channels)
+                            .unwrap_or(false);
+                        if format_changed || stream.play().is_err() {
+                            control.rebuild_output.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        stream_paused = false;
+                    }
                     thread::sleep(Duration::from_millis(15));
+                }
+                if interrupted_for_seek {
+                    continue 'decode;
                 }
                 if !control.stop_flag.load(Ordering::Relaxed) {
                     let _ = events_tx.send(PlaybackEvent::TrackFinished(meta.track_id.clone()));
                     let _ = events_tx.send(PlaybackEvent::StateChanged(PlaybackState::Idle));
                 }
-                break;
+                break 'decode;
             }
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
@@ -704,23 +848,37 @@ fn run_playback_loop(
             Err(e) => return Err(AudioError::Decoder(e.to_string())),
         };
 
-        // Emit throttled position updates (~250ms), falling back to decoded frame count if time_base is absent
+        // Emit wall-clock throttled audible position (~200ms), subtracting ringbuf & WSOLA latency
         let actual_rate_for_pos = if decoded.spec().rate > 0 {
             decoded.spec().rate
         } else {
             src_sample_rate
         };
-        let pos_ms = if let Some(tb) = time_base {
+        let decoded_pos_ms = if let Some(tb) = time_base {
             let t = tb.calc_time(packet.ts());
             t.seconds * 1000 + (t.frac * 1000.0) as u64
         } else {
             (decoded_frames_acc * 1000) / (actual_rate_for_pos.max(1) as u64)
         };
         decoded_frames_acc = decoded_frames_acc.saturating_add(decoded.frames() as u64);
-        if last_event_ms == u64::MAX || pos_ms.abs_diff(last_event_ms) >= 250 {
-            last_event_ms = pos_ms;
+        let should_emit = last_pos_emit
+            .map(|t| t.elapsed() >= POS_EMIT_INTERVAL)
+            .unwrap_or(true);
+        if should_emit {
+            let audible_ms = compute_audible_position_ms(
+                decoded_pos_ms,
+                prod.occupied_len(),
+                out_channels,
+                out_sample_rate,
+                dsp_chain.tempo.buffered_source_frames(),
+                actual_rate_for_pos,
+                dsp_chain.tempo.speed(),
+                seek_floor_ms,
+            );
+            seek_floor_ms = audible_ms;
+            last_pos_emit = Some(Instant::now());
             let _ = events_tx.send(PlaybackEvent::PositionUpdated {
-                position_ms: pos_ms,
+                position_ms: audible_ms,
                 duration_ms,
                 buffered_bytes: cache_ref.cached_bytes(),
                 total_bytes: Some(total_bytes),
@@ -786,6 +944,19 @@ fn run_playback_loop(
                     break;
                 }
                 stream_paused = false;
+                if await_rb_flush || control.flush_rb.load(Ordering::Acquire) {
+                    if !wait_for_rb_flush(&control, false) {
+                        break;
+                    }
+                    await_rb_flush = false;
+                }
+            }
+
+            if await_rb_flush || control.flush_rb.load(Ordering::Acquire) {
+                if !wait_for_rb_flush(&control, stream_paused) {
+                    break;
+                }
+                await_rb_flush = false;
             }
 
             let pushed = prod.push_slice(&adapted[offset..]);
@@ -1672,5 +1843,297 @@ mod tests {
         );
         let up_mono: Vec<f32> = up_out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
         assert!(goertzel_mag(&up_mono[512..up_mono.len() - 512], 48_000.0, 1000.0) > 0.2);
+    }
+
+    #[test]
+    fn test_dsp_chain_extreme_combined_soft_limiter_and_tempo_only_guard() {
+        // 1. ReplayGainConfig sanitization against NaN / +/-Inf and corrupt peaks
+        let bad_rg = ReplayGainConfig {
+            mode: ReplayGainMode::Track,
+            preamp_db: f32::INFINITY,
+            fallback_preamp_db: f32::NAN,
+            prevent_clipping: true,
+        };
+        let sanitized = bad_rg.sanitized();
+        assert_eq!(sanitized.preamp_db, 0.0);
+        assert_eq!(sanitized.fallback_preamp_db, -4.0);
+        let corrupt_peak_track = TrackReplayGain {
+            track_gain_db: Some(0.0),
+            track_peak: Some(32_767.0),
+            album_gain_db: None,
+            album_peak: None,
+        };
+        let g = compute_linear_gain(&sanitized, &corrupt_peak_track);
+        assert!(
+            (g - 1.0).abs() < 1e-4,
+            "corrupt integer peak must be ignored, got {g}"
+        );
+
+        // 2. Tempo-only (RG off, EQ off, matching rate/ch) must still soft-limit > 1.0 samples
+        let sr = 48_000u32;
+        let shared_tempo = SharedDspState::new();
+        shared_tempo.set_speed(1.5);
+        let mut chain_tempo = DspChain::new(
+            TrackReplayGain::default(),
+            &shared_tempo.snapshot(),
+            shared_tempo.version(),
+        );
+        let hot_input: Vec<f32> = (0..8192)
+            .flat_map(|i| {
+                let s = ((i as f32 / sr as f32) * 440.0 * std::f32::consts::TAU).sin() * 1.4;
+                [s, s]
+            })
+            .collect();
+        let mut out_tempo = chain_tempo.process(&hot_input, 2, sr, 2, sr, &shared_tempo);
+        out_tempo.extend_from_slice(&chain_tempo.flush(2, sr));
+        assert!(!out_tempo.is_empty());
+        for &s in &out_tempo {
+            assert!(
+                s.is_finite() && s.abs() <= 1.0,
+                "tempo-only output clipped: {s}"
+            );
+        }
+
+        // 3. RG boost + EQ off + resampler must soft-limit smoothly (not flat 1.0 hard clip)
+        let shared_rg_rs = SharedDspState::new();
+        shared_rg_rs.set_replay_gain(ReplayGainConfig {
+            mode: ReplayGainMode::Track,
+            preamp_db: 12.0,
+            fallback_preamp_db: 0.0,
+            prevent_clipping: false,
+        });
+        let mut chain_rg_rs = DspChain::new(
+            TrackReplayGain {
+                track_gain_db: Some(0.0),
+                track_peak: None,
+                album_gain_db: None,
+                album_peak: None,
+            },
+            &shared_rg_rs.snapshot(),
+            shared_rg_rs.version(),
+        );
+        let sig_44k: Vec<f32> = (0..8192)
+            .flat_map(|i| {
+                let s = ((i as f32 / 44_100.0) * 500.0 * std::f32::consts::TAU).sin() * 0.6;
+                [s, s]
+            })
+            .collect();
+        let mut out_rg_rs = chain_rg_rs.process(&sig_44k, 2, 44_100, 2, 48_000, &shared_rg_rs);
+        out_rg_rs.extend_from_slice(&chain_rg_rs.flush(2, 48_000));
+        assert!(!out_rg_rs.is_empty());
+        for &s in &out_rg_rs {
+            assert!(
+                s.is_finite() && s.abs() <= 1.0,
+                "RG+resample exceeded unity: {s}"
+            );
+        }
+        assert!(
+            out_rg_rs.iter().any(|&s| s.abs() > 0.95 && s.abs() < 1.0),
+            "expected smooth tanh soft-limiting above 0.95 rather than flat hard clip"
+        );
+
+        // 4. Full extreme combined stack: 2.0x + RG +10dB no-clip + EQ +12dB all bands + preamp +12dB + balance 0.5 + 96k->48k
+        let shared_ext = SharedDspState::new();
+        shared_ext.set_speed(2.0);
+        shared_ext.set_replay_gain(ReplayGainConfig {
+            mode: ReplayGainMode::Track,
+            preamp_db: 10.0,
+            fallback_preamp_db: 0.0,
+            prevent_clipping: false,
+        });
+        shared_ext.set_equalizer(EqualizerConfig {
+            enabled: true,
+            preamp_db: 12.0,
+            bands_db: [12.0; EQ_BAND_COUNT],
+            balance: 0.5,
+        });
+        let mut chain_ext = DspChain::new(
+            TrackReplayGain {
+                track_gain_db: Some(6.0),
+                track_peak: None,
+                album_gain_db: None,
+                album_peak: None,
+            },
+            &shared_ext.snapshot(),
+            shared_ext.version(),
+        );
+        let sig_96k: Vec<f32> = (0..16_384)
+            .flat_map(|i| {
+                let s = ((i as f32 / 96_000.0) * 1000.0 * std::f32::consts::TAU).sin() * 0.9;
+                [s, -s]
+            })
+            .collect();
+        let mut out_ext = chain_ext.process(&sig_96k, 2, 96_000, 2, 48_000, &shared_ext);
+        out_ext.extend_from_slice(&chain_ext.flush(2, 48_000));
+        assert!(!out_ext.is_empty());
+        for &s in &out_ext {
+            assert!(
+                s.is_finite() && s.abs() <= 1.0,
+                "full extreme stack overflowed: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tempo_hot_switch_click_free_and_complete_flush() {
+        let sr = 48_000u32;
+        let shared = SharedDspState::new();
+        shared.set_speed(1.5);
+        let mut chain = DspChain::new(
+            TrackReplayGain::default(),
+            &shared.snapshot(),
+            shared.version(),
+        );
+        let block = 2048usize;
+        let speeds = [1.5f32, 1.5, 1.0, 1.0, 0.5, 0.5, 2.0, 2.0, 1.0, 1.0];
+        let mut prev_l = 0.0f32;
+        let mut max_delta = 0.0f32;
+        let mut total_out_frames = 0usize;
+
+        for (blk, &spd) in speeds.iter().enumerate() {
+            shared.set_speed(spd);
+            let input: Vec<f32> = (0..block)
+                .flat_map(|i| {
+                    let n = blk * block + i;
+                    let s = ((n as f32 / sr as f32) * 440.0 * std::f32::consts::TAU).sin() * 0.4;
+                    [s, s]
+                })
+                .collect();
+            let out = chain.process(&input, 2, sr, 2, sr, &shared);
+            for frame in out.as_chunks::<2>().0 {
+                assert!(frame[0].is_finite() && frame[0].abs() <= 1.0);
+                if total_out_frames > 0 {
+                    let d = (frame[0] - prev_l).abs();
+                    if d > max_delta {
+                        max_delta = d;
+                    }
+                }
+                prev_l = frame[0];
+                total_out_frames += 1;
+            }
+        }
+        let tail = chain.flush(2, sr);
+        for frame in tail.as_chunks::<2>().0 {
+            assert!(frame[0].is_finite() && frame[0].abs() <= 1.0);
+            if total_out_frames > 0 {
+                let d = (frame[0] - prev_l).abs();
+                if d > max_delta {
+                    max_delta = d;
+                }
+            }
+            prev_l = frame[0];
+            total_out_frames += 1;
+        }
+        assert!(total_out_frames > 0);
+        assert!(
+            max_delta < 0.25,
+            "discontinuity during tempo hot switch: max_delta={max_delta}"
+        );
+
+        // Verify TempoProcessor::flush does not truncate buffered samples after hop
+        let mut tp = dsp::TempoProcessor::new(1.5);
+        let one_sec: Vec<f32> = (0..48_000)
+            .flat_map(|i| {
+                let s = ((i as f32 / sr as f32) * 440.0 * std::f32::consts::TAU).sin() * 0.5;
+                [s, s]
+            })
+            .collect();
+        let mut out = tp.process(&one_sec, sr, 2);
+        let before_flush = out.len() / 2;
+        let flushed = tp.flush(sr, 2);
+        assert!(!flushed.is_empty());
+        out.extend_from_slice(&flushed);
+        let total = out.len() / 2;
+        assert!(
+            total > before_flush,
+            "flush should emit remaining audio tail"
+        );
+    }
+
+    #[test]
+    fn test_audible_position_ms_timeline_consistency_across_speeds_and_seek() {
+        // 400ms ring buffer (19,200 stereo frames @ 48kHz)
+        let rb_samples_400ms = 19_200 * 2;
+        // At 1.0x: 400ms rb + 50ms WSOLA (2400 frames @ 48kHz) = 450ms delay
+        let pos_1x =
+            compute_audible_position_ms(10_000, rb_samples_400ms, 2, 48_000, 2_400, 48_000, 1.0, 0);
+        assert_eq!(pos_1x, 9_550);
+
+        // At 2.0x: 400ms output rb corresponds to 800ms source + 50ms WSOLA = 850ms delay
+        let pos_2x =
+            compute_audible_position_ms(10_000, rb_samples_400ms, 2, 48_000, 2_400, 48_000, 2.0, 0);
+        assert_eq!(pos_2x, 9_150);
+
+        // At 0.5x: 400ms output rb corresponds to 200ms source + 50ms WSOLA = 250ms delay
+        let pos_half =
+            compute_audible_position_ms(10_000, rb_samples_400ms, 2, 48_000, 2_400, 48_000, 0.5, 0);
+        assert_eq!(pos_half, 9_750);
+
+        // Seek floor prevents position from dipping below seek target
+        let pos_seek = compute_audible_position_ms(
+            5_100,
+            rb_samples_400ms,
+            2,
+            48_000,
+            2_400,
+            48_000,
+            2.0,
+            5_000,
+        );
+        assert_eq!(pos_seek, 5_000);
+    }
+
+    #[test]
+    fn test_multichannel_downmix_preserves_center_and_mono_to_stereo_balance() {
+        let sr = 48_000u32;
+        let frames = 2048usize;
+
+        // 1. Mono input -> Stereo output with balance = -1.0 must mute right channel and keep left
+        let shared = SharedDspState::new();
+        shared.set_equalizer(EqualizerConfig {
+            enabled: false,
+            preamp_db: 0.0,
+            bands_db: [0.0; EQ_BAND_COUNT],
+            balance: -1.0,
+        });
+        let mut chain = DspChain::new(
+            TrackReplayGain::default(),
+            &shared.snapshot(),
+            shared.version(),
+        );
+        let mono: Vec<f32> = (0..frames)
+            .map(|i| ((i as f32 / sr as f32) * 440.0 * std::f32::consts::TAU).sin() * 0.5)
+            .collect();
+        let stereo_out = chain.process(&mono, 1, sr, 2, sr, &shared);
+        assert_eq!(stereo_out.len(), frames * 2);
+        assert!(rms_channel(&stereo_out, 2, 0, 0) > 0.3);
+        assert!(rms_channel(&stereo_out, 2, 1, 0) < 1e-6);
+
+        // 2. Mono input -> Mono output still bypasses balance
+        let mut chain_mono = DspChain::new(
+            TrackReplayGain::default(),
+            &shared.snapshot(),
+            shared.version(),
+        );
+        let mono_out = chain_mono.process(&mono, 1, sr, 1, sr, &shared);
+        assert_eq!(mono_out.len(), frames);
+        assert!((rms_channel(&mono_out, 1, 0, 0) - rms_channel(&mono, 1, 0, 0)).abs() < 1e-5);
+
+        // 3. 5.1 (6ch) center-only vocal signal downmixed to 2ch preserves energy on both L and R
+        let ch6_center_only: Vec<f32> = (0..frames)
+            .flat_map(|i| {
+                let fc = ((i as f32 / sr as f32) * 1000.0 * std::f32::consts::TAU).sin() * 0.8;
+                [0.0, 0.0, fc, 0.0, 0.0, 0.0]
+            })
+            .collect();
+        let downmixed = dsp::map_channels(&ch6_center_only, 6, 2);
+        assert_eq!(downmixed.len(), frames * 2);
+        let l_rms = rms_channel(&downmixed, 2, 0, 0);
+        let r_rms = rms_channel(&downmixed, 2, 1, 0);
+        assert!(l_rms > 0.15, "center vocal dropped on L: {l_rms}");
+        assert!(
+            (l_rms - r_rms).abs() < 1e-6,
+            "center vocal asymmetric: L={l_rms}, R={r_rms}"
+        );
     }
 }

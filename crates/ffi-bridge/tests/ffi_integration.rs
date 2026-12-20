@@ -714,3 +714,96 @@ async fn test_phase3a_queue_ops_context_restore_and_dsp_persistence() {
     assert!(q_cleared.current_index.is_none());
     assert!(q_cleared.context.is_none());
 }
+
+#[tokio::test]
+async fn test_phase3a_restore_alignment_on_cascade_delete_and_per_track_speed_scope() {
+    let _api_guard = API_TEST_LOCK.lock().await;
+    let data_dir = tempdir().unwrap();
+    let music_a = tempdir().unwrap();
+    let music_b = tempdir().unwrap();
+    write_demo_wav(&music_a.path().join("a1.wav"), 440.0);
+    write_demo_wav(&music_b.path().join("b1.wav"), 554.37);
+    write_demo_wav(&music_b.path().join("b2.wav"), 659.25);
+
+    api::init_app(data_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let src_a = api::add_local_source(
+        "Src A".into(),
+        music_a.path().to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    let src_b = api::add_local_source(
+        "Src B".into(),
+        music_b.path().to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    let app = OpenMusicApp::open(data_dir.path()).unwrap();
+    app.scan_source(&SourceId(src_a.id.clone()), None)
+        .await
+        .unwrap();
+    app.scan_source(&SourceId(src_b.id.clone()), None)
+        .await
+        .unwrap();
+
+    let all_tracks = api::list_tracks(10, 0).await.unwrap();
+    let t_a1 = all_tracks
+        .iter()
+        .find(|t| t.source_id == src_a.id)
+        .unwrap()
+        .id
+        .clone();
+    let mut b_tracks: Vec<_> = all_tracks
+        .iter()
+        .filter(|t| t.source_id == src_b.id)
+        .map(|t| t.id.clone())
+        .collect();
+    b_tracks.sort();
+    let t_b1 = b_tracks[0].clone();
+    let t_b2 = b_tracks[1].clone();
+
+    // Put [t_a1, t_b1, t_b2] in queue with current_index = 1 (t_b1)
+    api::set_queue(vec![t_a1.clone(), t_b1.clone(), t_b2.clone()], Some(1))
+        .await
+        .unwrap();
+    api::persist_playback_session(Some(12_345)).await.unwrap();
+
+    // Simulate out-of-band cascade delete of src_a (index 0) directly in SQLite
+    app.db().delete_source(&SourceId(src_a.id)).unwrap();
+
+    // Cold restart must re-align current_index to 0 (t_b1) instead of trusting stale index 1 (t_b2)
+    api::init_app(data_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let restored = api::restore_playback_session()
+        .await
+        .unwrap()
+        .expect("restored session should exist");
+    assert_eq!(restored.queue.tracks.len(), 2);
+    assert_eq!(restored.queue.current_index, Some(0));
+    assert_eq!(
+        restored.current_track.as_ref().map(|t| t.id.as_str()),
+        Some(t_b1.as_str())
+    );
+    assert_eq!(restored.position_ms, 12_345);
+
+    // Enable per-track speed scope and verify speed resets to 1.0x when switching tracks
+    api::set_playback_speed_scope(true).await.unwrap();
+    api::set_playback_speed(1.75).await.unwrap();
+    let dsp_before = api::get_audio_dsp_snapshot().await.unwrap();
+    assert!(dsp_before.speed_per_track);
+    assert!((dsp_before.speed - 1.75).abs() < 1e-4);
+
+    api::play_track(t_b2.clone()).await.unwrap();
+    let dsp_after = api::get_audio_dsp_snapshot().await.unwrap();
+    assert!(
+        (dsp_after.speed - 1.0).abs() < 1e-4,
+        "per-track speed must reset to 1.0x on track switch, got {}",
+        dsp_after.speed
+    );
+    api::send_audio_command(api::AudioCommandDto::Stop)
+        .await
+        .unwrap();
+}

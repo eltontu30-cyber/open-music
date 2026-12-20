@@ -30,7 +30,7 @@ void navigateToPlaybackContext(BuildContext context, PlaybackContext ctx) {
     case 'artist':
       context.push('/singer/${Uri.encodeComponent(id)}');
     case 'folder':
-      context.go('/sources');
+      context.push('/source/${Uri.encodeComponent(id)}');
     default:
       context.go('/library');
   }
@@ -41,6 +41,7 @@ void navigateToPlaybackContext(BuildContext context, PlaybackContext ctx) {
 class AgSeekBar extends StatefulWidget {
   const AgSeekBar({
     super.key,
+    this.trackId,
     required this.positionMs,
     required this.durationMs,
     required this.bufferedRatio,
@@ -53,6 +54,7 @@ class AgSeekBar extends StatefulWidget {
     this.onPreviewPositionChanged,
   });
 
+  final String? trackId;
   final int positionMs;
   final int durationMs;
   final double bufferedRatio;
@@ -70,12 +72,16 @@ class AgSeekBar extends StatefulWidget {
 
 class _AgSeekBarState extends State<AgSeekBar> {
   double? _dragMs;
+  bool _dragCancelledByTrackChange = false;
 
   @override
   void didUpdateWidget(covariant AgSeekBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.enabled && _dragMs != null) {
+    if ((!widget.enabled || oldWidget.trackId != widget.trackId) &&
+        _dragMs != null) {
       _dragMs = null;
+      _dragCancelledByTrackChange = oldWidget.trackId != widget.trackId;
+      widget.onPreviewPositionChanged?.call(null);
     }
   }
 
@@ -103,22 +109,28 @@ class _AgSeekBarState extends State<AgSeekBar> {
         onChangeStart: !widget.enabled
             ? null
             : (v) {
+                _dragCancelledByTrackChange = false;
                 setState(() => _dragMs = v);
                 widget.onPreviewPositionChanged?.call(v.round());
               },
         onChanged: !widget.enabled
             ? null
             : (v) {
+                if (_dragCancelledByTrackChange) return;
                 setState(() => _dragMs = v);
                 widget.onPreviewPositionChanged?.call(v.round());
               },
         onChangeEnd: !widget.enabled
             ? null
             : (v) {
+                final cancelled = _dragCancelledByTrackChange;
+                _dragCancelledByTrackChange = false;
                 final target = v.round();
                 setState(() => _dragMs = null);
                 widget.onPreviewPositionChanged?.call(null);
-                widget.onSeekMs(target);
+                if (!cancelled) {
+                  widget.onSeekMs(target);
+                }
               },
       ),
     );
@@ -793,6 +805,11 @@ Future<void> showTrackActionSheet(
                 track,
                 queue: engine.tracks,
                 playlistExternalId: playlistExternalId,
+                playbackContext: const PlaybackContext(
+                  type: 'library',
+                  id: 'all',
+                  label: '全部曲库',
+                ),
               );
             },
           ),

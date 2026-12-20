@@ -121,6 +121,12 @@ class _OpenMusicRootAppState extends State<OpenMusicRootApp>
           ),
         ),
         GoRoute(
+          path: '/source/:id',
+          builder: (_, state) => SourceFolderDetailPage(
+            sourceId: Uri.decodeComponent(state.pathParameters['id'] ?? ''),
+          ),
+        ),
+        GoRoute(
           path: '/now-playing',
           pageBuilder: (context, state) => CustomTransitionPage<void>(
             key: state.pageKey,
@@ -160,6 +166,10 @@ class _OpenMusicRootAppState extends State<OpenMusicRootApp>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    final handler = widget.audioHandler;
+    if (handler != null) {
+      unawaited(handler.disposeHandler());
+    }
     _router.dispose();
     super.dispose();
   }
@@ -830,6 +840,7 @@ class _DesktopPlayerBarState extends State<_DesktopPlayerBar> {
               SizedBox(
                 height: 10,
                 child: AgSeekBar(
+                  trackId: track?.id,
                   positionMs: snap.positionMs,
                   durationMs: snap.durationMs,
                   bufferedRatio: snap.bufferedRatio,

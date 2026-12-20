@@ -471,6 +471,7 @@ pub struct AudioDspSnapshotDto {
     pub replay_gain: ReplayGainConfigDto,
     pub equalizer: EqualizerConfigDto,
     pub speed: f32,
+    pub speed_per_track: bool,
     pub options: AudioDspOptionsDto,
     pub active_preset_id: Option<String>,
     pub presets: Vec<EqPresetDto>,
@@ -482,6 +483,7 @@ impl From<AudioDspSnapshot> for AudioDspSnapshotDto {
             replay_gain: s.replay_gain.into(),
             equalizer: s.equalizer.into(),
             speed: s.speed,
+            speed_per_track: s.speed_per_track,
             options: s.options.into(),
             active_preset_id: s.active_preset_id,
             presets: s.presets.into_iter().map(EqPresetDto::from).collect(),
@@ -551,6 +553,9 @@ pub enum PlaybackEventDto {
     QueueUpdated {
         queue: QueueSnapshotDto,
     },
+    SpeedChanged {
+        speed: f32,
+    },
     Error {
         message: String,
     },
@@ -579,6 +584,7 @@ impl From<AppPlaybackEvent> for PlaybackEventDto {
                 PlaybackEvent::Error(message) => Self::Error { message },
             },
             AppPlaybackEvent::QueueUpdated(q) => Self::QueueUpdated { queue: q.into() },
+            AppPlaybackEvent::SpeedChanged(speed) => Self::SpeedChanged { speed },
         }
     }
 }
@@ -976,6 +982,12 @@ pub async fn set_equalizer_config(
 pub async fn set_playback_speed(speed: f32) -> Result<f32, String> {
     let app = require_app()?;
     app.set_playback_speed(speed).map_err(|e| e.to_string())
+}
+
+pub async fn set_playback_speed_scope(per_track: bool) -> Result<(), String> {
+    let app = require_app()?;
+    app.set_playback_speed_scope(per_track)
+        .map_err(|e| e.to_string())
 }
 
 pub async fn set_audio_dsp_options(

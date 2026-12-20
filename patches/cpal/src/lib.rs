@@ -1,3 +1,5 @@
+// MODIFIED BY OPEN MUSIC (Apache-2.0 Section 4(b) notice):
+// Added `#![allow(warnings)]` on top of upstream `cpal 0.15.3`.
 #![allow(warnings)]
 //! # How to use cpal
 //!

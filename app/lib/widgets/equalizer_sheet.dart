@@ -151,6 +151,39 @@ Future<void> showPlaybackSpeedSheet(
                     ),
                   ],
                 ),
+                const SizedBox(height: 14),
+                const Divider(height: 1),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    const Text(
+                      '倍速作用域',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                    const Spacer(),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        ChoiceChip(
+                          label: const Text('全局保持'),
+                          selected: !engine.playback.dsp.speedPerTrack,
+                          onSelected: (_) =>
+                              unawaited(engine.setPlaybackSpeedScope(false)),
+                        ),
+                        ChoiceChip(
+                          label: const Text('仅本曲生效'),
+                          selected: engine.playback.dsp.speedPerTrack,
+                          onSelected: (_) =>
+                              unawaited(engine.setPlaybackSpeedScope(true)),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -171,30 +204,9 @@ class _EqualizerSheetBody extends StatefulWidget {
 
 class _EqualizerSheetBodyState extends State<_EqualizerSheetBody> {
   Future<void> _showSavePresetDialog(EqualizerConfig eq) async {
-    final ctrl = TextEditingController();
     final name = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('保存自定义 EQ 预设'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: '预设名称',
-            hintText: '例如：我的耳机调音',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+      builder: (_) => const _SaveEqPresetDialog(),
     );
     if (name == null || name.isEmpty) return;
     final id = 'custom_${DateTime.now().millisecondsSinceEpoch}';
@@ -630,6 +642,38 @@ class _EqualizerSheetBodyState extends State<_EqualizerSheetBody> {
                       Row(
                         children: [
                           const Text(
+                            '前置增益',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '${_formatDb(rg.preampDb)} dB',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: AppColors.accent,
+                              fontFeatures: AppTheme.tabularFigures,
+                            ),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              min: -12.0,
+                              max: 12.0,
+                              value: rg.preampDb.clamp(-12.0, 12.0),
+                              onChanged: (v) => unawaited(
+                                engine.setReplayGainConfig(
+                                  rg.copyWith(preampDb: v),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          const Text(
                             '无标签兜底',
                             style: TextStyle(
                               fontSize: 12,
@@ -662,11 +706,107 @@ class _EqualizerSheetBodyState extends State<_EqualizerSheetBody> {
                     ],
                   ),
                 ),
+                const SizedBox(height: 14),
+
+                // Resampler quality toggle
+                Container(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(AppRadii.md),
+                    border: Border.all(color: AppColors.borderSubtle),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Row(
+                        children: [
+                          Icon(
+                            Icons.waves_rounded,
+                            size: 16,
+                            color: AppColors.textSecondary,
+                          ),
+                          SizedBox(width: 6),
+                          Text(
+                            '重采样质量',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          ChoiceChip(
+                            label: const Text('高质量 Sinc (Rubato)'),
+                            selected: dsp.highQualityResampler,
+                            onSelected: (_) => unawaited(
+                              engine.setHighQualityResampler(true),
+                            ),
+                          ),
+                          ChoiceChip(
+                            label: const Text('省电快速重采样'),
+                            selected: !dsp.highQualityResampler,
+                            onSelected: (_) => unawaited(
+                              engine.setHighQualityResampler(false),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),
         );
       },
+    );
+  }
+}
+
+class _SaveEqPresetDialog extends StatefulWidget {
+  const _SaveEqPresetDialog();
+
+  @override
+  State<_SaveEqPresetDialog> createState() => _SaveEqPresetDialogState();
+}
+
+class _SaveEqPresetDialogState extends State<_SaveEqPresetDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('保存自定义 EQ 预设'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        decoration: const InputDecoration(
+          labelText: '预设名称',
+          hintText: '例如：我的耳机调音',
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, _ctrl.text.trim()),
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }

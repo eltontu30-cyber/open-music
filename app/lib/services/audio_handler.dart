@@ -174,7 +174,10 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
       return;
     }
     if (snap.currentTrack != null) {
-      await engine.playTrack(snap.currentTrack!);
+      await engine.playTrack(
+        snap.currentTrack!,
+        playbackContext: snap.context,
+      );
       return;
     }
     if (engine.tracks.isNotEmpty) {
@@ -238,6 +241,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
 
   Future<void> disposeHandler() async {
     _disposed = true;
+    engine.systemAudio.clearLifecycleCallbacks();
     engine.removeListener(_syncFromEngine);
   }
 }

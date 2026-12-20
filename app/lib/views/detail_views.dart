@@ -841,6 +841,230 @@ class SingerDetailPage extends ConsumerWidget {
   }
 }
 
+// ============================================================================
+// Source / Folder Detail Page (`context_type = "folder"`)
+// ============================================================================
+
+class SourceFolderDetailPage extends ConsumerWidget {
+  const SourceFolderDetailPage({super.key, required this.sourceId});
+
+  final String sourceId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final engine = ref.watch(engineClientProvider);
+
+    return ListenableBuilder(
+      listenable: engine,
+      builder: (context, _) {
+        final source =
+            engine.sources.where((s) => s.id == sourceId).firstOrNull;
+        final tracks =
+            engine.tracks.where((t) => t.sourceId == sourceId).toList();
+        final currentId = engine.playback.currentTrack?.id;
+        final isPlaying = engine.playback.state == PlaybackState.playing;
+        final title = source?.name ?? '音源文件夹';
+        final folderCtx = PlaybackContext(
+          type: 'folder',
+          id: source?.id ?? sourceId,
+          label: title,
+        );
+        final tint = ArtworkPalette.ambientTint(title);
+
+        return Scaffold(
+          backgroundColor: AppColors.canvas,
+          body: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(0, -0.95),
+                radius: 1.05,
+                colors: [tint, AppColors.canvas],
+              ),
+            ),
+            child: SafeArea(
+              bottom: false,
+              child: Column(
+                children: [
+                  _DetailTopBar(
+                    onBack: () {
+                      if (context.canPop()) {
+                        context.pop();
+                      } else {
+                        context.go('/sources');
+                      }
+                    },
+                  ),
+                  Expanded(
+                    child: source == null
+                        ? const AgEmptyState(
+                            icon: Icons.folder_off_rounded,
+                            title: '音源不存在或已删除',
+                            message: '返回音源管理查看其他可用音源。',
+                          )
+                        : CustomScrollView(
+                            slivers: [
+                              SliverToBoxAdapter(
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    24,
+                                    6,
+                                    24,
+                                    22,
+                                  ),
+                                  child: Column(
+                                    children: [
+                                      Container(
+                                        width: 96,
+                                        height: 96,
+                                        decoration: BoxDecoration(
+                                          color: AppColors.surfaceElevated,
+                                          borderRadius:
+                                              BorderRadius.circular(24),
+                                          border: Border.all(
+                                            color: AppColors.borderStrong,
+                                          ),
+                                        ),
+                                        child: const Icon(
+                                          Icons.folder_open_rounded,
+                                          size: 42,
+                                          color: AppColors.accent,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 16),
+                                      Text(
+                                        title,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          fontSize: 22,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: -0.45,
+                                          color: AppColors.textPrimary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '${source.kind.label} · ${source.endpoint}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 12.5,
+                                          color: AppColors.textSecondary,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        '共 ${tracks.length} 首曲目',
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          color: AppColors.textTertiary,
+                                          fontFeatures: AppTheme.tabularFigures,
+                                        ),
+                                      ),
+                                      if (tracks.isNotEmpty) ...[
+                                        const SizedBox(height: 18),
+                                        ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                            maxWidth: 420,
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              Expanded(
+                                                child: FilledButton.icon(
+                                                  onPressed: () =>
+                                                      engine.playTrack(
+                                                    tracks.first,
+                                                    queue: tracks,
+                                                    playbackContext: folderCtx,
+                                                  ),
+                                                  icon: const Icon(
+                                                    Icons.play_arrow_rounded,
+                                                    size: 20,
+                                                  ),
+                                                  label: const Text('播放全部'),
+                                                ),
+                                              ),
+                                              const SizedBox(width: 10),
+                                              Expanded(
+                                                child: OutlinedButton.icon(
+                                                  onPressed: () async {
+                                                    await engine.setPlaybackMode(
+                                                      shuffle: true,
+                                                    );
+                                                    await engine.playTrack(
+                                                      tracks.first,
+                                                      queue: tracks,
+                                                      playbackContext:
+                                                          folderCtx,
+                                                    );
+                                                  },
+                                                  icon: const Icon(
+                                                    Icons.shuffle_rounded,
+                                                    size: 18,
+                                                  ),
+                                                  label: const Text('随机播放'),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              const SliverToBoxAdapter(
+                                child: Divider(height: 1),
+                              ),
+                              if (tracks.isEmpty)
+                                const SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: EdgeInsets.symmetric(vertical: 28),
+                                    child: AgEmptyState(
+                                      icon: Icons.music_note_rounded,
+                                      title: '该音源暂无曲目',
+                                      message: '请在音源页点击扫描按钮索引音频文件。',
+                                    ),
+                                  ),
+                                )
+                              else
+                                SliverPadding(
+                                  padding: const EdgeInsets.only(
+                                    top: 6,
+                                    bottom: 32,
+                                  ),
+                                  sliver: SliverList.separated(
+                                    itemCount: tracks.length,
+                                    separatorBuilder: (_, _) =>
+                                        const Divider(height: 1, indent: 74),
+                                    itemBuilder: (context, index) {
+                                      final t = tracks[index];
+                                      return AgTrackTile(
+                                        track: t,
+                                        engine: engine,
+                                        isCurrent: t.id == currentId,
+                                        isPlaying: isPlaying,
+                                        onTap: () => engine.playTrack(
+                                          t,
+                                          queue: tracks,
+                                          playbackContext: folderCtx,
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                            ],
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 class _DetailTopBar extends StatelessWidget {
   const _DetailTopBar({required this.onBack, this.actions = const []});
 

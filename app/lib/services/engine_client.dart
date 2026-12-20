@@ -218,6 +218,7 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
   });
   Future<void> deleteCustomEqPreset(String id);
   Future<void> setPlaybackSpeed(double speed);
+  Future<void> setPlaybackSpeedScope(bool perTrack);
   Future<void> setHighQualityResampler(bool enabled);
 
   Future<void> togglePlayPause();
@@ -273,6 +274,10 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   String? _pendingColdStartResumeTrackId;
   int _pendingColdStartResumeMs = 0;
   Timer? _prefsSaveTimer;
+  Timer? _eqDebounceTimer;
+  Timer? _speedDebounceTimer;
+  int _eqUpdateSeq = 0;
+  int _speedUpdateSeq = 0;
   StreamSubscription<rust_api.PlaybackEventDto>? _playbackSub;
 
   static ExternalLibrary? defaultExternalLibrary() {
@@ -394,6 +399,9 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
           balance: snap.equalizer.balance,
         ),
         highQualityResampler: snap.options.highQualityResampler,
+        gapless: snap.options.gapless,
+        crossfadeMs: snap.options.crossfadeMs,
+        speedPerTrack: snap.speedPerTrack,
         activePresetId: snap.activePresetId,
         presets: mappedPresets.isEmpty ? EqPreset.builtins : mappedPresets,
       ),
@@ -542,6 +550,10 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
           context: ctx,
           clearContext: ctx == null,
         );
+        notifyListeners();
+      },
+      speedChanged: (speed) {
+        _playback = _playback.copyWith(playbackSpeed: speed.clamp(0.5, 2.0));
         notifyListeners();
       },
       error: (message) {
@@ -1067,6 +1079,17 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     _clearColdStartResume();
     if (playbackContext != null) {
       await setPlaybackContext(playbackContext);
+    } else if (queue != null && queue.isNotEmpty) {
+      final snap = await rust_api.setPlaybackContext(
+        contextType: '',
+        contextId: '',
+        contextLabel: '',
+      );
+      _playback = _playback.copyWith(
+        queue: _mapQueue(snap),
+        clearContext: true,
+      );
+      notifyListeners();
     }
     if (queue != null && queue.isNotEmpty) {
       final idx = queue.indexWhere((t) => t.id == track.id);
@@ -1275,22 +1298,55 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> setEqualizerConfig(EqualizerConfig config) async {
-    await rust_api.setEqualizerConfig(
-      enabled: config.enabled,
-      preampDb: config.preampDb,
-      bandsDb: config.bandsDb,
-      balance: config.balance,
+    final normalizedBands = List<double>.generate(
+      EqualizerConfig.frequenciesHz.length,
+      (i) => (i < config.bandsDb.length ? config.bandsDb[i] : 0.0)
+          .clamp(-12.0, 12.0),
     );
-    final snap = await rust_api.getAudioDspSnapshot();
-    _applyDspSnapshot(snap);
+    final sanitized = config.copyWith(
+      preampDb: config.preampDb.isFinite ? config.preampDb.clamp(-12.0, 12.0) : 0.0,
+      bandsDb: normalizedBands,
+      balance: config.balance.isFinite ? config.balance.clamp(-1.0, 1.0) : 0.0,
+    );
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(equalizer: sanitized),
+    );
     notifyListeners();
+
+    final seq = ++_eqUpdateSeq;
+    _eqDebounceTimer?.cancel();
+    final completer = Completer<void>();
+    _eqDebounceTimer = Timer(const Duration(milliseconds: 35), () async {
+      try {
+        await rust_api.setEqualizerConfig(
+          enabled: sanitized.enabled,
+          preampDb: sanitized.preampDb,
+          bandsDb: sanitized.bandsDb,
+          balance: sanitized.balance,
+        );
+        final snap = await rust_api.getAudioDspSnapshot();
+        if (seq == _eqUpdateSeq) {
+          _applyDspSnapshot(snap);
+          notifyListeners();
+        }
+      } catch (_) {
+        // Ignore transient errors while dragging sliders rapidly.
+      } finally {
+        if (!completer.isCompleted) completer.complete();
+      }
+    });
+    return completer.future;
   }
 
   @override
   Future<void> selectEqPreset(String presetId) async {
+    _eqDebounceTimer?.cancel();
+    final seq = ++_eqUpdateSeq;
     final snap = await rust_api.selectEqPreset(presetId: presetId);
-    _applyDspSnapshot(snap);
-    notifyListeners();
+    if (seq == _eqUpdateSeq) {
+      _applyDspSnapshot(snap);
+      notifyListeners();
+    }
   }
 
   @override
@@ -1306,31 +1362,62 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       preampDb: preampDb,
       bandsDb: bandsDb,
     );
+    final seq = ++_eqUpdateSeq;
     final snap = await rust_api.getAudioDspSnapshot();
-    _applyDspSnapshot(snap);
-    notifyListeners();
+    if (seq == _eqUpdateSeq) {
+      _applyDspSnapshot(snap);
+      notifyListeners();
+    }
   }
 
   @override
   Future<void> deleteCustomEqPreset(String id) async {
     await rust_api.deleteCustomEqPreset(id: id);
+    final seq = ++_eqUpdateSeq;
     final snap = await rust_api.getAudioDspSnapshot();
-    _applyDspSnapshot(snap);
-    notifyListeners();
+    if (seq == _eqUpdateSeq) {
+      _applyDspSnapshot(snap);
+      notifyListeners();
+    }
   }
 
   @override
   Future<void> setPlaybackSpeed(double speed) async {
-    final clamped = await rust_api.setPlaybackSpeed(speed: speed);
-    _playback = _playback.copyWith(playbackSpeed: clamped.clamp(0.5, 2.0));
+    final optimistic = speed.isFinite ? speed.clamp(0.5, 2.0) : 1.0;
+    _playback = _playback.copyWith(playbackSpeed: optimistic);
+    notifyListeners();
+
+    final seq = ++_speedUpdateSeq;
+    _speedDebounceTimer?.cancel();
+    final completer = Completer<void>();
+    _speedDebounceTimer = Timer(const Duration(milliseconds: 35), () async {
+      try {
+        final clamped = await rust_api.setPlaybackSpeed(speed: optimistic);
+        if (seq == _speedUpdateSeq) {
+          _playback = _playback.copyWith(playbackSpeed: clamped.clamp(0.5, 2.0));
+          notifyListeners();
+        }
+      } finally {
+        if (!completer.isCompleted) completer.complete();
+      }
+    });
+    return completer.future;
+  }
+
+  @override
+  Future<void> setPlaybackSpeedScope(bool perTrack) async {
+    await rust_api.setPlaybackSpeedScope(perTrack: perTrack);
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(speedPerTrack: perTrack),
+    );
     notifyListeners();
   }
 
   @override
   Future<void> setHighQualityResampler(bool enabled) async {
     await rust_api.setAudioDspOptions(
-      gapless: false,
-      crossfadeMs: 0,
+      gapless: _playback.dsp.gapless,
+      crossfadeMs: _playback.dsp.crossfadeMs,
       highQualityResampler: enabled,
     );
     _playback = _playback.copyWith(
@@ -1556,6 +1643,8 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   @override
   void dispose() {
     _prefsSaveTimer?.cancel();
+    _eqDebounceTimer?.cancel();
+    _speedDebounceTimer?.cancel();
     if (_systemAudio.usesSystemVolume) {
       _systemAudio.removeVolumeListener(_handleSystemVolumeChanged);
       _systemAudio.removeRouteListener(_handleAudioRouteChanged);
@@ -2324,11 +2413,23 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
       }
     }
 
-    final nextContext = playbackContext ?? _playback.context;
+    final prevTrackId = _playback.currentTrack?.id;
+    final clearStaleCtx =
+        playbackContext == null && queue != null && queue.isNotEmpty;
+    final nextContext =
+        clearStaleCtx ? null : (playbackContext ?? _playback.context);
+    final nextSpeed = (_playback.dsp.speedPerTrack && prevTrackId != track.id)
+        ? 1.0
+        : _playback.playbackSpeed;
 
     if (isYouTubeTrack(track) &&
         _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
-      _playback = _playback.copyWith(queue: nextQueue, context: nextContext);
+      _playback = _playback.copyWith(
+        queue: nextQueue,
+        context: nextContext,
+        clearContext: clearStaleCtx,
+        playbackSpeed: nextSpeed,
+      );
       await openYouTubeTrackInApp(
         track,
         playlistExternalId: playlistExternalId,
@@ -2343,8 +2444,10 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
       durationMs: track.durationMs ?? 0,
       bufferedBytes: 1024 * 512,
       totalBytes: 1024 * 1024,
+      playbackSpeed: nextSpeed,
       queue: nextQueue,
       context: nextContext,
+      clearContext: clearStaleCtx,
       clearError: true,
       clearHandoffNotice: true,
     );
@@ -2534,6 +2637,14 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   Future<void> setPlaybackSpeed(double speed) async {
     final clamped = speed.isFinite ? speed.clamp(0.5, 2.0) : 1.0;
     _playback = _playback.copyWith(playbackSpeed: clamped);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setPlaybackSpeedScope(bool perTrack) async {
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(speedPerTrack: perTrack),
+    );
     notifyListeners();
   }
 

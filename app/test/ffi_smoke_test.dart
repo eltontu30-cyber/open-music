@@ -13,12 +13,18 @@ String? _findFfiBridgeDll() {
     p.normalize(p.join(Directory.current.path, 'build', 'windows', 'x64', 'runner', 'Release', 'ffi_bridge.dll')),
     p.normalize(p.join(Directory.current.path, 'build', 'windows', 'x64', 'runner', 'Debug', 'ffi_bridge.dll')),
   ];
+  File? newest;
+  DateTime? newestMtime;
   for (final candidate in candidates) {
-    if (File(candidate).existsSync()) {
-      return candidate;
+    final file = File(candidate);
+    if (!file.existsSync()) continue;
+    final mtime = file.lastModifiedSync();
+    if (newestMtime == null || mtime.isAfter(newestMtime)) {
+      newest = file;
+      newestMtime = mtime;
     }
   }
-  return null;
+  return newest?.path;
 }
 
 void _writeDemoWav(String filePath) {
@@ -123,12 +129,26 @@ void main() {
       );
       expect(client.playback.context?.label, 'Smoke Playlist');
       await client.persistSessionNow();
-      await client.clearQueue();
-      expect(client.playback.queue.tracks, isEmpty);
-      expect(client.playback.context, isNull);
 
-      await client.deleteSource(client.sources.first.id);
-      expect(client.tracks, isEmpty);
+      // Cold-start reopen against the same dataDir must restore queue, context, speed, and EQ
+      client.dispose();
+      final reopened = await RustFfiEngineClient.create(
+        dataDir: dataDir.path,
+        externalLibrary: ExternalLibrary.open(dllPath),
+      );
+      expect(reopened.playback.queue.tracks.length, 3);
+      expect(reopened.playback.context?.label, 'Smoke Playlist');
+      expect(reopened.playback.playbackSpeed, closeTo(1.25, 1e-5));
+      expect(reopened.playback.dsp.equalizer.enabled, isTrue);
+      expect(reopened.playback.dsp.equalizer.balance, closeTo(-0.25, 1e-5));
+      expect(reopened.playback.state, PlaybackState.paused);
+
+      await reopened.clearQueue();
+      expect(reopened.playback.queue.tracks, isEmpty);
+      expect(reopened.playback.context, isNull);
+
+      await reopened.deleteSource(reopened.sources.first.id);
+      expect(reopened.tracks, isEmpty);
 
       const vaultStore = RustVaultTokenStore();
       await vaultStore.write('[{"source_id":"s1","token_json":"{}"}]');
@@ -140,7 +160,7 @@ void main() {
         File(p.join(dataDir.path, 'cloud_tokens.vault')).existsSync(),
         isTrue,
       );
-      client.dispose();
+      reopened.dispose();
     } finally {
       try {
         if (tmpRoot.existsSync()) {

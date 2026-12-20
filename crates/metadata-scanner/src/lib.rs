@@ -186,13 +186,15 @@ impl MetadataScanner {
                 let sidecar_entry = sidecars.find(&entry.name);
 
                 // Incremental check: skip if size + etag/mtime unchanged,
-                // unless artwork is currently missing and a matching same-name image now exists.
+                // unless artwork is currently missing with a matching sidecar image
+                // or the track was migrated from Phase 2 and has not been RG-scanned yet.
                 let existing = self.db.find_track_scan_state(&source_id, &entry.path)?;
                 if let Some(state) = &existing {
                     let unchanged = state.file_size == entry.size
                         && ((entry.etag.is_some() && state.etag == entry.etag)
                             || (entry.mtime.is_some() && state.mtime == entry.mtime));
                     if unchanged {
+                        let mut updated_any = false;
                         if state.artwork_hash.is_none() {
                             if let Some(sidecar) = sidecar_entry {
                                 if let Some(bytes) =
@@ -200,14 +202,35 @@ impl MetadataScanner {
                                 {
                                     if let Ok(hash) = self.db.save_artwork(&bytes) {
                                         self.db.update_track_artwork(&state.id, &hash)?;
-                                        progress.updated_tracks += 1;
-                                        emit(&progress_tx, &progress).await;
-                                        continue;
+                                        updated_any = true;
                                     }
                                 }
                             }
                         }
-                        progress.skipped_files += 1;
+                        if !state.rg_scanned {
+                            let rg = self
+                                .probe_replay_gain_sparse(source.clone(), &entry, state.file_size)
+                                .await;
+                            let has_new_rg = rg.track_gain_db.is_some()
+                                || rg.track_peak.is_some()
+                                || rg.album_gain_db.is_some()
+                                || rg.album_peak.is_some();
+                            self.db.mark_track_rg_scanned(
+                                &state.id,
+                                rg.track_gain_db,
+                                rg.track_peak,
+                                rg.album_gain_db,
+                                rg.album_peak,
+                            )?;
+                            if has_new_rg {
+                                updated_any = true;
+                            }
+                        }
+                        if updated_any {
+                            progress.updated_tracks += 1;
+                        } else {
+                            progress.skipped_files += 1;
+                        }
                         emit(&progress_tx, &progress).await;
                         continue;
                     }
@@ -221,6 +244,8 @@ impl MetadataScanner {
                 {
                     Ok(track) => {
                         self.db.upsert_track(&track)?;
+                        self.db
+                            .mark_track_rg_scanned(&track.id, None, None, None, None)?;
                         progress.updated_tracks += 1;
                     }
                     Err(err) => {
@@ -414,6 +439,105 @@ impl MetadataScanner {
         }
         Ok(track)
     }
+
+    async fn probe_replay_gain_sparse(
+        &self,
+        source: Arc<dyn FileSystemSource>,
+        entry: &RemoteEntry,
+        known_size: Option<u64>,
+    ) -> ReplayGainTags {
+        let size = match known_size.or(entry.size) {
+            Some(s) if s > 0 => s,
+            _ => match source.stat(&entry.path).await {
+                Ok(st) => match st.size {
+                    Some(s) if s > 0 => s,
+                    _ => return ReplayGainTags::default(),
+                },
+                Err(_) => return ReplayGainTags::default(),
+            },
+        };
+
+        let rt = Handle::current();
+        let entry_path = entry.path.clone();
+        let entry_name = entry.name.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut reader = SparseRangeReader::new(source, entry_path.clone(), size, rt);
+            let ext_lower = path_extension_lower(&entry_name);
+            let is_iso_bmff = matches!(
+                ext_lower.as_deref(),
+                Some("mp4" | "m4v" | "mov" | "m4a" | "alac")
+            );
+            let opts = ParseOptions::new().read_properties(false);
+            if let Ok(tagged) = probe_with_lofty(&mut reader, is_iso_bmff, opts) {
+                return extract_lofty_replay_gain(&tagged);
+            }
+
+            if reader.seek(SeekFrom::Start(0)).is_err() {
+                return ReplayGainTags::default();
+            }
+            let mut hint = Hint::new();
+            if let Some(ext) = ext_lower.as_deref() {
+                hint.with_extension(ext);
+            }
+            let mss = MediaSourceStream::new(
+                Box::new(SparseMediaSource { inner: reader }),
+                Default::default(),
+            );
+            let Ok(mut probed) = symphonia::default::get_probe().format(
+                &hint,
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            ) else {
+                return ReplayGainTags::default();
+            };
+            let now = Utc::now();
+            let mut temp_track = Track {
+                id: TrackId(String::new()),
+                source_id: core_model::SourceId(String::new()),
+                remote_key: entry_path,
+                title: String::new(),
+                artist: None,
+                album: None,
+                album_artist: None,
+                track_number: None,
+                disc_number: None,
+                year: None,
+                genre: None,
+                duration_ms: None,
+                codec: None,
+                sample_rate: None,
+                bit_depth: None,
+                channels: None,
+                bitrate_kbps: None,
+                file_size: Some(size),
+                etag: None,
+                mtime: None,
+                artwork_hash: None,
+                rg_track_gain_db: None,
+                rg_track_peak: None,
+                rg_album_gain_db: None,
+                rg_album_peak: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let mut art_opt = None;
+            if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current()) {
+                apply_symphonia_metadata(rev, "", &mut temp_track, &mut art_opt);
+            }
+            if let Some(rev) = probed.format.metadata().current() {
+                apply_symphonia_metadata(rev, "", &mut temp_track, &mut art_opt);
+            }
+            ReplayGainTags {
+                track_gain_db: temp_track.rg_track_gain_db,
+                track_peak: temp_track.rg_track_peak,
+                album_gain_db: temp_track.rg_album_gain_db,
+                album_peak: temp_track.rg_album_peak,
+            }
+        })
+        .await
+        .unwrap_or_default()
+    }
 }
 
 fn probe_with_lofty(
@@ -462,10 +586,11 @@ pub fn parse_replay_gain_db(raw: &str) -> Option<f32> {
     }
 }
 
-/// Parse ReplayGain linear peak values (`> 0.0`, finite).
+/// Parse ReplayGain linear peak values (`0.0 < peak <= 16.0`, finite).
+/// Rejects corrupt unnormalized integer peaks (e.g. `32767`) that would mute output.
 pub fn parse_replay_gain_peak(raw: &str) -> Option<f32> {
     let val = raw.trim().parse::<f32>().ok()?;
-    if val.is_finite() && val > 0.0 {
+    if val.is_finite() && val > 0.0 && val <= 16.0 {
         Some(val)
     } else {
         None
@@ -1654,5 +1779,166 @@ mod tests {
         assert!((rg.track_gain_db.unwrap() - (-6.0206)).abs() < 1e-2);
         assert!((rg.track_peak.unwrap() - 0.9).abs() < 1e-2);
         assert_eq!(rg.album_gain_db, Some(-4.25));
+
+        // Corrupt unnormalized integer peak (> 16.0) must be rejected
+        assert_eq!(parse_replay_gain_peak("32767"), None);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_phase2_db_backfills_replay_gain_once_then_skips() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(LibraryDb::open_in_memory(dir.path()).unwrap());
+
+        let mean_box = mp4_full_box(b"mean", 0, 0, b"com.apple.iTunes");
+        let itun_name = mp4_full_box(b"name", 0, 0, b"iTunNORM");
+        let itun_data = mp4_box(
+            b"data",
+            &[
+                &1u32.to_be_bytes()[..],
+                &0u32.to_be_bytes()[..],
+                b"00000FA0 00000FA0 00000000 00000000 00000000 00000000 00007333 00007333 00000000 00000000",
+            ]
+            .concat(),
+        );
+        let freeform = mp4_box(b"----", &[mean_box, itun_name, itun_data].concat());
+        let ilst = mp4_box(
+            b"ilst",
+            &[ilst_text_atom(b"\xa9nam", "Legacy M4A"), freeform].concat(),
+        );
+        let hdlr = mp4_full_box(
+            b"hdlr",
+            0,
+            0,
+            &[&[0u8; 4][..], b"mdir", b"appl", &[0u8; 8][..], &[0u8][..]].concat(),
+        );
+        let meta = mp4_full_box(b"meta", 0, 0, &[hdlr, ilst].concat());
+        let udta = mp4_box(b"udta", &meta);
+        let moov = mp4_box(b"moov", &udta);
+        let ftyp = mp4_box(b"ftyp", b"M4A \x00\x00\x02\x00M4A mp42isom");
+        let mp4_bytes = [ftyp, moov].concat();
+        let mp4_size = mp4_bytes.len() as u64;
+
+        let src_id = core_model::SourceId::new();
+        db.upsert_source(&core_model::SourceRecord {
+            id: src_id.clone(),
+            kind: core_model::SourceKind::WebDav,
+            name: "Legacy".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        })
+        .unwrap();
+
+        // Insert a Phase-2 track with matching size/etag and rg_scanned = 0 (default)
+        let legacy_track_id = TrackId::new();
+        db.upsert_track(&Track {
+            id: legacy_track_id.clone(),
+            source_id: src_id.clone(),
+            remote_key: "/Legacy.m4a".into(),
+            title: "Legacy M4A".into(),
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+            duration_ms: None,
+            codec: Some("M4A".into()),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            bitrate_kbps: None,
+            file_size: Some(mp4_size),
+            etag: Some("\"etag-v1\"".into()),
+            mtime: Some(1_700_000_000),
+            artwork_hash: Some("already-present".into()),
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .unwrap();
+
+        struct MemWebDavSource {
+            source_id: SourceId,
+            entry: RemoteEntry,
+            data: Vec<u8>,
+        }
+
+        #[async_trait::async_trait]
+        impl FileSystemSource for MemWebDavSource {
+            fn source_id(&self) -> &SourceId {
+                &self.source_id
+            }
+            fn kind(&self) -> SourceKind {
+                SourceKind::WebDav
+            }
+            async fn test_connection(&self) -> Result<(), SourceError> {
+                Ok(())
+            }
+            async fn list_dir(&self, _path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+                Ok(vec![self.entry.clone()])
+            }
+            async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+                if path == self.entry.path {
+                    Ok(self.entry.clone())
+                } else {
+                    Err(SourceError::NotFound(path.to_string()))
+                }
+            }
+            async fn read_range(
+                &self,
+                path: &str,
+                offset: u64,
+                len: u64,
+            ) -> Result<Bytes, SourceError> {
+                if path != self.entry.path {
+                    return Err(SourceError::NotFound(path.to_string()));
+                }
+                let start = (offset as usize).min(self.data.len());
+                let end = start.saturating_add(len as usize).min(self.data.len());
+                Ok(Bytes::copy_from_slice(&self.data[start..end]))
+            }
+        }
+
+        let counting = Arc::new(CountingSource::new(Arc::new(MemWebDavSource {
+            source_id: src_id.clone(),
+            entry: RemoteEntry {
+                path: "/Legacy.m4a".into(),
+                name: "Legacy.m4a".into(),
+                is_dir: false,
+                size: Some(mp4_size),
+                etag: Some("\"etag-v1\"".into()),
+                mtime: Some(1_700_000_000),
+                content_type: Some("audio/mp4".into()),
+            },
+            data: mp4_bytes,
+        })));
+        let scanner = MetadataScanner::new(db.clone());
+
+        // First scan backfills RG even though file size + etag are unchanged
+        let first = scanner
+            .scan_source(counting.clone(), "/", None)
+            .await
+            .unwrap();
+        assert_eq!(first.updated_tracks, 1);
+        assert_eq!(first.skipped_files, 0);
+        let updated = db.get_track(&legacy_track_id).unwrap().unwrap();
+        assert!((updated.rg_track_gain_db.unwrap() - (-6.0206)).abs() < 1e-2);
+        assert!((updated.rg_track_peak.unwrap() - 0.9).abs() < 1e-2);
+        let reads_after_first = counting.bytes_read("/Legacy.m4a");
+        assert!(reads_after_first > 0);
+
+        // Second scan must skip completely with 0 additional bytes read
+        let second = scanner
+            .scan_source(counting.clone(), "/", None)
+            .await
+            .unwrap();
+        assert_eq!(second.updated_tracks, 0);
+        assert_eq!(second.skipped_files, 1);
+        assert_eq!(counting.bytes_read("/Legacy.m4a"), reads_after_first);
     }
 }

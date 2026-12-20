@@ -26,6 +26,7 @@ pub struct TrackScanState {
     pub etag: Option<String>,
     pub mtime: Option<i64>,
     pub artwork_hash: Option<String>,
+    pub rg_scanned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -240,6 +241,7 @@ impl LibraryDb {
             ("rg_track_peak", "REAL"),
             ("rg_album_gain_db", "REAL"),
             ("rg_album_peak", "REAL"),
+            ("rg_scanned", "INTEGER NOT NULL DEFAULT 0"),
             ("is_favorite", "INTEGER NOT NULL DEFAULT 0"),
             ("play_count", "INTEGER NOT NULL DEFAULT 0"),
             ("last_played_at", "TEXT"),
@@ -393,7 +395,7 @@ impl LibraryDb {
     ) -> Result<Option<TrackScanState>, StorageError> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT id, file_size, etag, mtime, artwork_hash FROM tracks WHERE source_id = ?1 AND remote_key = ?2",
+            "SELECT id, file_size, etag, mtime, artwork_hash, COALESCE(rg_scanned, 0) FROM tracks WHERE source_id = ?1 AND remote_key = ?2",
             params![source_id.0, remote_key],
             |row| {
                 let id: String = row.get(0)?;
@@ -401,12 +403,14 @@ impl LibraryDb {
                 let etag: Option<String> = row.get(2)?;
                 let mtime: Option<i64> = row.get(3)?;
                 let artwork_hash: Option<String> = row.get(4)?;
+                let rg_scanned_int: i64 = row.get(5)?;
                 Ok(TrackScanState {
                     id: TrackId(id),
                     file_size: size.map(|v| v as u64),
                     etag,
                     mtime,
                     artwork_hash,
+                    rg_scanned: rg_scanned_int != 0,
                 })
             },
         )
@@ -442,6 +446,36 @@ impl LibraryDb {
                 rg_track_peak = COALESCE(?2, rg_track_peak),
                 rg_album_gain_db = COALESCE(?3, rg_album_gain_db),
                 rg_album_peak = COALESCE(?4, rg_album_peak),
+                updated_at = ?5
+             WHERE id = ?6",
+            params![
+                rg_track_gain_db.map(|v| v as f64),
+                rg_track_peak.map(|v| v as f64),
+                rg_album_gain_db.map(|v| v as f64),
+                rg_album_peak.map(|v| v as f64),
+                Utc::now().to_rfc3339(),
+                track_id.0,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_track_rg_scanned(
+        &self,
+        track_id: &TrackId,
+        rg_track_gain_db: Option<f32>,
+        rg_track_peak: Option<f32>,
+        rg_album_gain_db: Option<f32>,
+        rg_album_peak: Option<f32>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE tracks SET
+                rg_track_gain_db = COALESCE(?1, rg_track_gain_db),
+                rg_track_peak = COALESCE(?2, rg_track_peak),
+                rg_album_gain_db = COALESCE(?3, rg_album_gain_db),
+                rg_album_peak = COALESCE(?4, rg_album_peak),
+                rg_scanned = 1,
                 updated_at = ?5
              WHERE id = ?6",
             params![
@@ -878,6 +912,85 @@ impl LibraryDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically persist both the playback queue and playback session inside a single
+    /// SQLite transaction so crashes or concurrent writers can never tear `current_index`.
+    pub fn save_playback_state_atomic(
+        &self,
+        track_ids: &[TrackId],
+        session: &StoredPlaybackSession,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM playback_queue_items", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO playback_queue_items (position, track_id)
+                 SELECT ?1, id FROM tracks WHERE id = ?2",
+            )?;
+            let mut pos = 0i64;
+            for tid in track_ids {
+                let inserted = stmt.execute(params![pos, tid.0])?;
+                if inserted > 0 {
+                    pos += 1;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO playback_session (
+                 id, current_track_id, current_index, position_ms, shuffle,
+                 repeat_mode, speed, context_type, context_id, context_label, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                 current_track_id = excluded.current_track_id,
+                 current_index = excluded.current_index,
+                 position_ms = excluded.position_ms,
+                 shuffle = excluded.shuffle,
+                 repeat_mode = excluded.repeat_mode,
+                 speed = excluded.speed,
+                 context_type = excluded.context_type,
+                 context_id = excluded.context_id,
+                 context_label = excluded.context_label,
+                 updated_at = excluded.updated_at",
+            params![
+                session.current_track_id.as_ref().map(|id| &id.0),
+                session.current_index.map(|i| i as i64),
+                session.position_ms as i64,
+                if session.shuffle { 1i64 } else { 0i64 },
+                session.repeat_mode,
+                session.speed as f64,
+                session.context_type,
+                session.context_id,
+                session.context_label,
+                session.updated_at.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lightweight update for periodic position/speed persistence without rewriting queue rows.
+    /// Returns `Ok(true)` if a `playback_session` row existed and was updated.
+    pub fn update_playback_position(
+        &self,
+        position_ms: u64,
+        speed: Option<f32>,
+    ) -> Result<bool, StorageError> {
+        let conn = self.conn.lock();
+        let affected = conn.execute(
+            "UPDATE playback_session
+             SET position_ms = ?1,
+                 speed = COALESCE(?2, speed),
+                 updated_at = ?3
+             WHERE id = 1",
+            params![
+                position_ms as i64,
+                speed.map(|s| s as f64),
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(affected > 0)
     }
 
     pub fn load_playback_queue(&self) -> Result<Vec<Track>, StorageError> {
@@ -1524,5 +1637,55 @@ mod tests {
         // Deleting source cascades playback_queue_items
         db.delete_source(&src.id).unwrap();
         assert!(db.load_playback_queue().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_save_playback_state_atomic_and_update_playback_position() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        let src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::Local,
+            name: "Atomic Src".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        db.upsert_source(&src).unwrap();
+        let t1 = make_test_track(&src.id, "/a.flac", "Alpha");
+        let t2 = make_test_track(&src.id, "/b.flac", "Beta");
+        db.upsert_tracks_batch(&[t1.clone(), t2.clone()]).unwrap();
+
+        // update_playback_position returns false before any session row exists
+        assert!(!db.update_playback_position(1234, Some(1.25)).unwrap());
+
+        let session = StoredPlaybackSession {
+            current_track_id: Some(t2.id.clone()),
+            current_index: Some(1),
+            position_ms: 10_000,
+            shuffle: false,
+            repeat_mode: "all".into(),
+            speed: 1.0,
+            context_type: Some("album".into()),
+            context_id: Some("alb-1".into()),
+            context_label: Some("Album One".into()),
+            updated_at: Utc::now(),
+        };
+        db.save_playback_state_atomic(&[t1.id.clone(), t2.id.clone()], &session)
+            .unwrap();
+
+        assert!(db.update_playback_position(55_000, Some(1.75)).unwrap());
+        let loaded = db.load_playback_session().unwrap().unwrap();
+        assert_eq!(loaded.position_ms, 55_000);
+        assert!((loaded.speed - 1.75).abs() < 1e-6);
+        assert_eq!(loaded.current_track_id, Some(t2.id.clone()));
+        assert_eq!(loaded.current_index, Some(1));
+        assert_eq!(loaded.context_id.as_deref(), Some("alb-1"));
+
+        let q = db.load_playback_queue().unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].id, t1.id);
+        assert_eq!(q[1].id, t2.id);
     }
 }
