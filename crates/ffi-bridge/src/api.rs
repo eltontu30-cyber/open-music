@@ -1,6 +1,11 @@
 use crate::frb_generated::StreamSink;
 use crate::{
-    AppPlaybackEvent, OpenMusicApp, PkceStartResult, QueueSnapshot, RepeatMode, TokenHydrationEntry,
+    AppPlaybackEvent, AudioDspSnapshot, OpenMusicApp, PkceStartResult, PlaybackContext,
+    QueueSnapshot, RepeatMode, RestoredPlaybackSession, TokenHydrationEntry,
+};
+use audio_engine::{
+    AudioDspOptions, EqPreset, EqualizerConfig, ReplayGainConfig, ReplayGainMode, EQ_BAND_COUNT,
+    EQ_MAX_DB, EQ_MIN_DB,
 };
 use core_model::{
     AudioCommand, PlaybackEvent, PlaybackState, Playlist, PlaylistId, ScanProgress, SourceId,
@@ -171,6 +176,10 @@ pub struct TrackDto {
     pub channels: Option<u8>,
     pub bitrate_kbps: Option<u32>,
     pub artwork_hash: Option<String>,
+    pub rg_track_gain_db: Option<f32>,
+    pub rg_track_peak: Option<f32>,
+    pub rg_album_gain_db: Option<f32>,
+    pub rg_album_peak: Option<f32>,
 }
 
 impl From<Track> for TrackDto {
@@ -194,6 +203,10 @@ impl From<Track> for TrackDto {
             channels: t.channels,
             bitrate_kbps: t.bitrate_kbps,
             artwork_hash: t.artwork_hash,
+            rg_track_gain_db: t.rg_track_gain_db,
+            rg_track_peak: t.rg_track_peak,
+            rg_album_gain_db: t.rg_album_gain_db,
+            rg_album_peak: t.rg_album_peak,
         }
     }
 }
@@ -324,11 +337,165 @@ impl From<RepeatModeDto> for RepeatMode {
 }
 
 #[derive(Debug, Clone)]
+pub struct PlaybackContextDto {
+    pub context_type: String,
+    pub context_id: String,
+    pub context_label: String,
+}
+
+impl From<PlaybackContext> for PlaybackContextDto {
+    fn from(c: PlaybackContext) -> Self {
+        Self {
+            context_type: c.context_type,
+            context_id: c.context_id,
+            context_label: c.context_label,
+        }
+    }
+}
+
+impl From<PlaybackContextDto> for PlaybackContext {
+    fn from(c: PlaybackContextDto) -> Self {
+        Self {
+            context_type: c.context_type,
+            context_id: c.context_id,
+            context_label: c.context_label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayGainModeDto {
+    Off,
+    Track,
+    Album,
+}
+
+impl From<ReplayGainMode> for ReplayGainModeDto {
+    fn from(m: ReplayGainMode) -> Self {
+        match m {
+            ReplayGainMode::Off => Self::Off,
+            ReplayGainMode::Track => Self::Track,
+            ReplayGainMode::Album => Self::Album,
+        }
+    }
+}
+
+impl From<ReplayGainModeDto> for ReplayGainMode {
+    fn from(m: ReplayGainModeDto) -> Self {
+        match m {
+            ReplayGainModeDto::Off => Self::Off,
+            ReplayGainModeDto::Track => Self::Track,
+            ReplayGainModeDto::Album => Self::Album,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayGainConfigDto {
+    pub mode: ReplayGainModeDto,
+    pub preamp_db: f32,
+    pub fallback_preamp_db: f32,
+    pub prevent_clipping: bool,
+}
+
+impl From<ReplayGainConfig> for ReplayGainConfigDto {
+    fn from(c: ReplayGainConfig) -> Self {
+        Self {
+            mode: c.mode.into(),
+            preamp_db: c.preamp_db,
+            fallback_preamp_db: c.fallback_preamp_db,
+            prevent_clipping: c.prevent_clipping,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EqualizerConfigDto {
+    pub enabled: bool,
+    pub preamp_db: f32,
+    pub bands_db: Vec<f32>,
+    pub balance: f32,
+}
+
+impl From<EqualizerConfig> for EqualizerConfigDto {
+    fn from(c: EqualizerConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            preamp_db: c.preamp_db,
+            bands_db: c.bands_db.to_vec(),
+            balance: c.balance,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EqPresetDto {
+    pub id: String,
+    pub name: String,
+    pub preamp_db: f32,
+    pub bands_db: Vec<f32>,
+    pub is_builtin: bool,
+}
+
+impl From<EqPreset> for EqPresetDto {
+    fn from(p: EqPreset) -> Self {
+        Self {
+            id: p.id,
+            name: p.name,
+            preamp_db: p.preamp_db,
+            bands_db: p.bands_db.to_vec(),
+            is_builtin: p.is_builtin,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioDspOptionsDto {
+    pub gapless: bool,
+    pub crossfade_ms: u32,
+    pub high_quality_resampler: bool,
+}
+
+impl From<AudioDspOptions> for AudioDspOptionsDto {
+    fn from(o: AudioDspOptions) -> Self {
+        Self {
+            gapless: o.gapless,
+            crossfade_ms: o.crossfade_ms,
+            high_quality_resampler: o.high_quality_resampler,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioDspSnapshotDto {
+    pub replay_gain: ReplayGainConfigDto,
+    pub equalizer: EqualizerConfigDto,
+    pub speed: f32,
+    pub options: AudioDspOptionsDto,
+    pub active_preset_id: Option<String>,
+    pub presets: Vec<EqPresetDto>,
+}
+
+impl From<AudioDspSnapshot> for AudioDspSnapshotDto {
+    fn from(s: AudioDspSnapshot) -> Self {
+        Self {
+            replay_gain: s.replay_gain.into(),
+            equalizer: s.equalizer.into(),
+            speed: s.speed,
+            options: s.options.into(),
+            active_preset_id: s.active_preset_id,
+            presets: s.presets.into_iter().map(EqPresetDto::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct QueueSnapshotDto {
     pub tracks: Vec<TrackDto>,
     pub current_index: Option<u32>,
     pub shuffle: bool,
     pub repeat_mode: RepeatModeDto,
+    pub context: Option<PlaybackContextDto>,
 }
 
 impl From<QueueSnapshot> for QueueSnapshotDto {
@@ -338,6 +505,28 @@ impl From<QueueSnapshot> for QueueSnapshotDto {
             current_index: q.current_index.map(|i| i as u32),
             shuffle: q.shuffle,
             repeat_mode: q.repeat_mode.into(),
+            context: q.context.map(PlaybackContextDto::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoredPlaybackSessionDto {
+    pub queue: QueueSnapshotDto,
+    pub current_track: Option<TrackDto>,
+    pub position_ms: u64,
+    pub speed: f32,
+    pub context: Option<PlaybackContextDto>,
+}
+
+impl From<RestoredPlaybackSession> for RestoredPlaybackSessionDto {
+    fn from(r: RestoredPlaybackSession) -> Self {
+        Self {
+            queue: r.queue.into(),
+            current_track: r.current_track.map(TrackDto::from),
+            position_ms: r.position_ms,
+            speed: r.speed,
+            context: r.context.map(PlaybackContextDto::from),
         }
     }
 }
@@ -724,10 +913,183 @@ pub async fn play_track(track_id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+pub async fn play_track_from_position(
+    track_id: String,
+    start_position_ms: u64,
+) -> Result<(), String> {
+    let app = require_app()?;
+    app.play_track_from_position(&TrackId(track_id), start_position_ms)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub async fn send_audio_command(cmd: AudioCommandDto) -> Result<(), String> {
     let app = require_app()?;
     app.send_audio_command(cmd.into());
     Ok(())
+}
+
+// ============================================================================
+// Phase 3A Audio DSP & Preset Controls
+// ============================================================================
+
+pub async fn set_replay_gain_config(
+    mode: ReplayGainModeDto,
+    preamp_db: f32,
+    fallback_preamp_db: f32,
+    prevent_clipping: bool,
+) -> Result<(), String> {
+    let app = require_app()?;
+    app.set_replay_gain_config(ReplayGainConfig {
+        mode: mode.into(),
+        preamp_db,
+        fallback_preamp_db,
+        prevent_clipping,
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub async fn set_equalizer_config(
+    enabled: bool,
+    preamp_db: f32,
+    bands_db: Vec<f32>,
+    balance: f32,
+) -> Result<(), String> {
+    let app = require_app()?;
+    let mut bands = [0.0f32; EQ_BAND_COUNT];
+    for (i, &val) in bands_db.iter().take(EQ_BAND_COUNT).enumerate() {
+        bands[i] = if val.is_finite() {
+            val.clamp(EQ_MIN_DB, EQ_MAX_DB)
+        } else {
+            0.0
+        };
+    }
+    app.set_equalizer_config(EqualizerConfig {
+        enabled,
+        preamp_db,
+        bands_db: bands,
+        balance,
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub async fn set_playback_speed(speed: f32) -> Result<f32, String> {
+    let app = require_app()?;
+    app.set_playback_speed(speed).map_err(|e| e.to_string())
+}
+
+pub async fn set_audio_dsp_options(
+    gapless: bool,
+    crossfade_ms: u32,
+    high_quality_resampler: bool,
+) -> Result<(), String> {
+    let app = require_app()?;
+    app.set_audio_dsp_options(AudioDspOptions {
+        gapless,
+        crossfade_ms,
+        high_quality_resampler,
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub async fn get_audio_dsp_snapshot() -> Result<AudioDspSnapshotDto, String> {
+    let app = require_app()?;
+    app.get_audio_dsp_snapshot()
+        .map(AudioDspSnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn save_custom_eq_preset(
+    id: String,
+    name: String,
+    preamp_db: f32,
+    bands_db: Vec<f32>,
+) -> Result<Vec<EqPresetDto>, String> {
+    let app = require_app()?;
+    app.save_custom_eq_preset(id, name, preamp_db, bands_db)
+        .map(|v| v.into_iter().map(EqPresetDto::from).collect())
+        .map_err(|e| e.to_string())
+}
+
+pub async fn delete_custom_eq_preset(id: String) -> Result<Vec<EqPresetDto>, String> {
+    let app = require_app()?;
+    app.delete_custom_eq_preset(&id)
+        .map(|v| v.into_iter().map(EqPresetDto::from).collect())
+        .map_err(|e| e.to_string())
+}
+
+pub async fn select_eq_preset(preset_id: String) -> Result<AudioDspSnapshotDto, String> {
+    let app = require_app()?;
+    app.select_eq_preset(&preset_id)
+        .map(AudioDspSnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Phase 3A Queue Operations & Context Memory
+// ============================================================================
+
+pub async fn play_next(track_id: String) -> Result<QueueSnapshotDto, String> {
+    let app = require_app()?;
+    app.play_next(&TrackId(track_id))
+        .map(QueueSnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn enqueue_tracks(track_ids: Vec<String>) -> Result<QueueSnapshotDto, String> {
+    let app = require_app()?;
+    let ids: Vec<TrackId> = track_ids.into_iter().map(TrackId).collect();
+    app.enqueue_tracks(&ids)
+        .map(QueueSnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn remove_queue_item(index: u32) -> Result<QueueSnapshotDto, String> {
+    let app = require_app()?;
+    app.remove_queue_item(index as usize)
+        .await
+        .map(QueueSnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn clear_queue() -> Result<QueueSnapshotDto, String> {
+    let app = require_app()?;
+    app.clear_queue()
+        .map(QueueSnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn set_playback_context(
+    context_type: String,
+    context_id: String,
+    context_label: String,
+) -> Result<QueueSnapshotDto, String> {
+    let app = require_app()?;
+    let ctx = if context_type.trim().is_empty() || context_id.trim().is_empty() {
+        None
+    } else {
+        Some(PlaybackContext {
+            context_type,
+            context_id,
+            context_label,
+        })
+    };
+    app.set_playback_context(ctx)
+        .map(QueueSnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn restore_playback_session() -> Result<Option<RestoredPlaybackSessionDto>, String> {
+    let app = require_app()?;
+    app.restore_playback_session()
+        .map(|opt| opt.map(RestoredPlaybackSessionDto::from))
+        .map_err(|e| e.to_string())
+}
+
+pub async fn persist_playback_session(position_ms: Option<u64>) -> Result<(), String> {
+    let app = require_app()?;
+    app.persist_playback_session(position_ms)
+        .map_err(|e| e.to_string())
 }
 
 pub async fn set_queue(

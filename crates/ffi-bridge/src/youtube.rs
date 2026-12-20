@@ -60,6 +60,11 @@ impl YouTubeRangeSource {
         self.cache.write().insert(key, stream);
     }
 
+    pub fn cached_track_gain_db(&self, video_id: &str) -> Option<f32> {
+        self.get_cached_stream(video_id)
+            .and_then(|s| s.rg_track_gain_db)
+    }
+
     async fn get_or_refresh_stream(
         &self,
         video_id: &str,
@@ -269,6 +274,10 @@ pub async fn import_youtube_playlist(
             etag: None,
             mtime: None,
             artwork_hash: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
             created_at: now,
             updated_at: now,
         };

@@ -924,3 +924,475 @@ async fn test_s3_sigv4_pagination_no_refresh_and_stream_cache_scanner() {
     assert!(matches!(err, SourceError::Auth(_)));
     assert_eq!(refresh_hook_hits.load(Ordering::SeqCst), 0);
 }
+
+fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn mp4_full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.push(version);
+    body.extend_from_slice(&flags.to_be_bytes()[1..4]);
+    body.extend_from_slice(payload);
+    mp4_box(fourcc, &body)
+}
+
+fn build_demo_video_mp4(title: Option<&str>, embedded_png: Option<&[u8]>) -> Vec<u8> {
+    const AAC_SILENT_FRAME: [u8; 7] = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E];
+    let audio_frames: u32 = 4;
+    let video_sample = [0x00u8, 0x00, 0x00, 0x02, 0x09, 0x10];
+
+    let mut ftyp_payload = Vec::new();
+    ftyp_payload.extend_from_slice(b"isom");
+    ftyp_payload.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+    ftyp_payload.extend_from_slice(b"isomiso2mp41");
+    let ftyp = mp4_box(b"ftyp", &ftyp_payload);
+
+    let mut mdat_payload = Vec::new();
+    mdat_payload.extend_from_slice(&video_sample);
+    let audio_rel_offset = mdat_payload.len() as u32;
+    for _ in 0..audio_frames {
+        mdat_payload.extend_from_slice(&AAC_SILENT_FRAME);
+    }
+    let mdat = mp4_box(b"mdat", &mdat_payload);
+
+    let mdat_data_start = (ftyp.len() + 8) as u32;
+    let sample_rate: u32 = 44_100;
+    let total_audio_samples = audio_frames * 1024;
+    let duration_ms = (total_audio_samples * 1000) / sample_rate;
+
+    let mut mvhd_p = Vec::new();
+    mvhd_p.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_p.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_p.extend_from_slice(&1000u32.to_be_bytes());
+    mvhd_p.extend_from_slice(&duration_ms.to_be_bytes());
+    mvhd_p.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd_p.extend_from_slice(&0x0100u16.to_be_bytes());
+    mvhd_p.extend_from_slice(&[0u8; 10]);
+    for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        mvhd_p.extend_from_slice(&v.to_be_bytes());
+    }
+    mvhd_p.extend_from_slice(&[0u8; 24]);
+    mvhd_p.extend_from_slice(&3u32.to_be_bytes());
+    let mvhd = mp4_full_box(b"mvhd", 0, 0, &mvhd_p);
+
+    let url_box = mp4_full_box(b"url ", 0, 1, &[]);
+    let dinf = mp4_box(
+        b"dinf",
+        &mp4_full_box(
+            b"dref",
+            0,
+            0,
+            &[1u32.to_be_bytes().to_vec(), url_box].concat(),
+        ),
+    );
+
+    // Track 1: Video (vide / avc1)
+    let mut v_tkhd_p = Vec::new();
+    v_tkhd_p.extend_from_slice(&0u32.to_be_bytes());
+    v_tkhd_p.extend_from_slice(&0u32.to_be_bytes());
+    v_tkhd_p.extend_from_slice(&1u32.to_be_bytes());
+    v_tkhd_p.extend_from_slice(&0u32.to_be_bytes());
+    v_tkhd_p.extend_from_slice(&duration_ms.to_be_bytes());
+    v_tkhd_p.extend_from_slice(&[0u8; 16]);
+    for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        v_tkhd_p.extend_from_slice(&v.to_be_bytes());
+    }
+    v_tkhd_p.extend_from_slice(&(1280u32 << 16).to_be_bytes());
+    v_tkhd_p.extend_from_slice(&(720u32 << 16).to_be_bytes());
+    let v_tkhd = mp4_full_box(b"tkhd", 0, 3, &v_tkhd_p);
+
+    let mut v_mdhd_p = [0u32, 0, 30, 30]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+    v_mdhd_p.extend_from_slice(&[0x55, 0xC4, 0, 0]);
+    let v_mdhd = mp4_full_box(b"mdhd", 0, 0, &v_mdhd_p);
+
+    let mut v_hdlr_p = vec![0u8; 4];
+    v_hdlr_p.extend_from_slice(b"vide");
+    v_hdlr_p.extend_from_slice(&[0u8; 12]);
+    v_hdlr_p.extend_from_slice(b"VideoHandler\0");
+    let v_hdlr = mp4_full_box(b"hdlr", 0, 0, &v_hdlr_p);
+    let vmhd = mp4_full_box(b"vmhd", 0, 1, &[0u8; 8]);
+
+    let mut avc1_p = vec![0u8; 6];
+    avc1_p.extend_from_slice(&1u16.to_be_bytes());
+    avc1_p.extend_from_slice(&[0u8; 16]);
+    avc1_p.extend_from_slice(&1280u16.to_be_bytes());
+    avc1_p.extend_from_slice(&720u16.to_be_bytes());
+    avc1_p.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1_p.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1_p.extend_from_slice(&0u32.to_be_bytes());
+    avc1_p.extend_from_slice(&1u16.to_be_bytes());
+    avc1_p.extend_from_slice(&[0u8; 32]);
+    avc1_p.extend_from_slice(&0x0018u16.to_be_bytes());
+    avc1_p.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    let avc1 = mp4_box(b"avc1", &avc1_p);
+
+    let v_stsd = mp4_full_box(b"stsd", 0, 0, &[1u32.to_be_bytes().to_vec(), avc1].concat());
+    let v_stts = mp4_full_box(
+        b"stts",
+        0,
+        0,
+        &[1u32.to_be_bytes(), 1u32.to_be_bytes(), 30u32.to_be_bytes()].concat(),
+    );
+    let v_stsc = mp4_full_box(
+        b"stsc",
+        0,
+        0,
+        &[1u32, 1, 1, 1]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let v_stsz = mp4_full_box(
+        b"stsz",
+        0,
+        0,
+        &[video_sample.len() as u32, 1]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let v_stco = mp4_full_box(
+        b"stco",
+        0,
+        0,
+        &[1u32, mdat_data_start]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let v_stbl = mp4_box(b"stbl", &[v_stsd, v_stts, v_stsc, v_stsz, v_stco].concat());
+    let v_minf = mp4_box(b"minf", &[vmhd, dinf.clone(), v_stbl].concat());
+    let v_mdia = mp4_box(b"mdia", &[v_mdhd, v_hdlr, v_minf].concat());
+    let v_trak = mp4_box(b"trak", &[v_tkhd, v_mdia].concat());
+
+    // Track 2: Audio (soun / mp4a AAC-LC 44.1 kHz stereo)
+    let mut a_tkhd_p = Vec::new();
+    a_tkhd_p.extend_from_slice(&0u32.to_be_bytes());
+    a_tkhd_p.extend_from_slice(&0u32.to_be_bytes());
+    a_tkhd_p.extend_from_slice(&2u32.to_be_bytes());
+    a_tkhd_p.extend_from_slice(&0u32.to_be_bytes());
+    a_tkhd_p.extend_from_slice(&duration_ms.to_be_bytes());
+    a_tkhd_p.extend_from_slice(&[0u8; 12]);
+    a_tkhd_p.extend_from_slice(&0x0100u16.to_be_bytes());
+    a_tkhd_p.extend_from_slice(&0u16.to_be_bytes());
+    for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        a_tkhd_p.extend_from_slice(&v.to_be_bytes());
+    }
+    a_tkhd_p.extend_from_slice(&[0u8; 8]);
+    let a_tkhd = mp4_full_box(b"tkhd", 0, 3, &a_tkhd_p);
+
+    let mut a_mdhd_p = [0u32, 0, sample_rate, total_audio_samples]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+    a_mdhd_p.extend_from_slice(&[0x55, 0xC4, 0, 0]);
+    let a_mdhd = mp4_full_box(b"mdhd", 0, 0, &a_mdhd_p);
+
+    let mut a_hdlr_p = vec![0u8; 4];
+    a_hdlr_p.extend_from_slice(b"soun");
+    a_hdlr_p.extend_from_slice(&[0u8; 12]);
+    a_hdlr_p.extend_from_slice(b"SoundHandler\0");
+    let a_hdlr = mp4_full_box(b"hdlr", 0, 0, &a_hdlr_p);
+    let smhd = mp4_full_box(b"smhd", 0, 0, &[0u8; 4]);
+
+    let esds_payload: [u8; 27] = [
+        0x03, 0x19, 0x00, 0x02, 0x00, 0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01, 0xF4,
+        0x00, 0x00, 0x01, 0xF4, 0x00, 0x05, 0x02, 0x12, 0x10, 0x06, 0x01, 0x02,
+    ];
+    let esds = mp4_full_box(b"esds", 0, 0, &esds_payload);
+    let mut mp4a_p = vec![0u8; 6];
+    mp4a_p.extend_from_slice(&1u16.to_be_bytes());
+    mp4a_p.extend_from_slice(&[0u8; 8]);
+    mp4a_p.extend_from_slice(&2u16.to_be_bytes());
+    mp4a_p.extend_from_slice(&16u16.to_be_bytes());
+    mp4a_p.extend_from_slice(&[0u8; 4]);
+    mp4a_p.extend_from_slice(&(sample_rate << 16).to_be_bytes());
+    mp4a_p.extend_from_slice(&esds);
+    let mp4a = mp4_box(b"mp4a", &mp4a_p);
+
+    let a_stsd = mp4_full_box(b"stsd", 0, 0, &[1u32.to_be_bytes().to_vec(), mp4a].concat());
+    let a_stts = mp4_full_box(
+        b"stts",
+        0,
+        0,
+        &[1u32, audio_frames, 1024]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let a_stsc = mp4_full_box(
+        b"stsc",
+        0,
+        0,
+        &[1u32, 1, audio_frames, 1]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let a_stsz = mp4_full_box(
+        b"stsz",
+        0,
+        0,
+        &[AAC_SILENT_FRAME.len() as u32, audio_frames]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let a_stco = mp4_full_box(
+        b"stco",
+        0,
+        0,
+        &[1u32, mdat_data_start + audio_rel_offset]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let a_stbl = mp4_box(b"stbl", &[a_stsd, a_stts, a_stsc, a_stsz, a_stco].concat());
+    let a_minf = mp4_box(b"minf", &[smhd, dinf, a_stbl].concat());
+    let a_mdia = mp4_box(b"mdia", &[a_mdhd, a_hdlr, a_minf].concat());
+    let a_trak = mp4_box(b"trak", &[a_tkhd, a_mdia].concat());
+
+    let mut moov_children = vec![mvhd, v_trak, a_trak];
+    let mut ilst_items = Vec::new();
+    if let Some(t) = title {
+        let mut dp = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        dp.extend_from_slice(t.as_bytes());
+        ilst_items.extend_from_slice(&mp4_box(&[0xA9, b'n', b'a', b'm'], &mp4_box(b"data", &dp)));
+    }
+    if let Some(png) = embedded_png {
+        let mut dp = vec![0, 0, 0, 14, 0, 0, 0, 0];
+        dp.extend_from_slice(png);
+        ilst_items.extend_from_slice(&mp4_box(b"covr", &mp4_box(b"data", &dp)));
+    }
+    if !ilst_items.is_empty() {
+        let mut mdir_p = vec![0u8; 4];
+        mdir_p.extend_from_slice(b"mdirappl");
+        mdir_p.extend_from_slice(&[0u8; 9]);
+        let mdir_hdlr = mp4_full_box(b"hdlr", 0, 0, &mdir_p);
+        let ilst = mp4_box(b"ilst", &ilst_items);
+        let meta = mp4_full_box(b"meta", 0, 0, &[mdir_hdlr, ilst].concat());
+        moov_children.push(mp4_box(b"udta", &meta));
+    }
+
+    let moov = mp4_box(b"moov", &moov_children.concat());
+    [ftyp, mdat, moov].concat()
+}
+
+#[tokio::test]
+async fn test_google_drive_mp4_embedded_and_sidecar_artwork_and_playback() {
+    let embedded_png: Vec<u8> = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR_EMBEDDED_MV".to_vec();
+    let unused_sidecar_jpg: Vec<u8> = [
+        &[0xFFu8, 0xD8, 0xFF, 0xE0][..],
+        b"UNUSED_SIDECAR",
+        &[0xFF, 0xD9],
+    ]
+    .concat();
+    let active_sidecar_jpg: Vec<u8> = [
+        &[0xFFu8, 0xD8, 0xFF, 0xE0][..],
+        b"DRIVE_SIDECAR_COVER",
+        &[0xFF, 0xD9],
+    ]
+    .concat();
+
+    let mp4_with_art = Arc::new(build_demo_video_mp4(
+        Some("MV Embedded"),
+        Some(&embedded_png),
+    ));
+    let mp4_no_art = Arc::new(build_demo_video_mp4(Some("Live Session"), None));
+
+    let files_map: Arc<HashMap<String, Vec<u8>>> = Arc::new(HashMap::from([
+        ("id-mv-art".to_string(), (*mp4_with_art).clone()),
+        ("id-mv-art-jpg".to_string(), unused_sidecar_jpg.clone()),
+        ("id-live-mp4".to_string(), (*mp4_no_art).clone()),
+        ("id-live-jpg".to_string(), active_sidecar_jpg.clone()),
+    ]));
+    let files_meta = json!({
+        "files": [
+            {
+                "id": "id-mv-art",
+                "name": "MV_With_Cover.mp4",
+                "mimeType": "video/mp4",
+                "size": mp4_with_art.len().to_string(),
+                "md5Checksum": "md5-mv-1"
+            },
+            {
+                "id": "id-mv-art-jpg",
+                "name": "MV_With_Cover.jpg",
+                "mimeType": "image/jpeg",
+                "size": unused_sidecar_jpg.len().to_string(),
+                "md5Checksum": "md5-mv-jpg-1"
+            },
+            {
+                "id": "id-live-mp4",
+                "name": "Live_No_Cover.mp4",
+                "mimeType": "video/mp4",
+                "size": mp4_no_art.len().to_string(),
+                "md5Checksum": "md5-live-1"
+            },
+            {
+                "id": "id-live-jpg",
+                "name": "Live_No_Cover.jpg",
+                "mimeType": "image/jpeg",
+                "size": active_sidecar_jpg.len().to_string(),
+                "md5Checksum": "md5-live-jpg-1"
+            }
+        ]
+    });
+
+    let files_meta_list = files_meta.clone();
+    let files_map_dl = files_map.clone();
+    let app = Router::new()
+        .route(
+            "/drive/v3/files",
+            get(move || {
+                let body = files_meta_list.clone();
+                async move { (StatusCode::OK, Json(body)) }
+            }),
+        )
+        .route(
+            "/drive/v3/files/:file_id",
+            get(
+                move |axum::extract::Path(file_id): axum::extract::Path<String>,
+                      headers: HeaderMap,
+                      Query(q): Query<HashMap<String, String>>| {
+                    let map = files_map_dl.clone();
+                    async move {
+                        let Some(data) = map.get(&file_id) else {
+                            return Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        };
+                        if q.get("alt").map(String::as_str) == Some("media") {
+                            if let Some((start, end)) = parse_range_header(&headers, data.len()) {
+                                return Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        "Content-Range",
+                                        format!("bytes {start}-{end}/{}", data.len()),
+                                    )
+                                    .body(axum::body::Body::from(data[start..=end].to_vec()))
+                                    .unwrap();
+                            }
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .body(axum::body::Body::from(data.clone()))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "application/json")
+                            .body(axum::body::Body::from(
+                                json!({
+                                    "id": file_id,
+                                    "name": file_id,
+                                    "size": data.len().to_string()
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap()
+                    }
+                },
+            ),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let source_id = SourceId::new();
+    let tokens = Arc::new(InMemoryTokenProvider::new());
+    tokens.set_oauth_tokens(
+        source_id.clone(),
+        OAuthTokens {
+            access_token: "gd-valid-token".into(),
+            refresh_token: None,
+            expires_at: None,
+            token_type: "Bearer".into(),
+        },
+        OAuthConfig::google_drive("gd-cid", "openmusic://cb"),
+    );
+
+    let record = SourceRecord {
+        id: source_id,
+        kind: SourceKind::GoogleDrive,
+        name: "My Video Drive".into(),
+        config_json: serde_json::to_string(&GoogleDriveConfig {
+            client_id: "gd-cid".into(),
+            root_folder_id: Some("root".into()),
+            api_base_url: Some(format!("http://{addr}/drive/v3")),
+        })
+        .unwrap(),
+        created_at: Utc::now(),
+        last_synced_at: None,
+    };
+    let src = build_cloud_fs_source(&record, tokens).unwrap();
+
+    let dir = tempdir().unwrap();
+    let db = Arc::new(LibraryDb::open(dir.path().join("lib.db"), dir.path().join("art")).unwrap());
+    db.upsert_source(&record).unwrap();
+
+    let scanner = MetadataScanner::new(db.clone());
+    let scan = scanner.scan_source(src.clone(), "/", None).await.unwrap();
+    assert_eq!(scan.scanned_files, 2);
+    assert_eq!(scan.updated_tracks, 2);
+    assert_eq!(scan.failed_files, 0);
+
+    let tracks_by_key: HashMap<String, core_model::Track> = db
+        .list_tracks(10, 0)
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.remote_key.clone(), t))
+        .collect();
+
+    // 1. Embedded cover in MV_With_Cover.mp4 takes precedence over MV_With_Cover.jpg
+    let mv_track = &tracks_by_key["/MV_With_Cover.mp4"];
+    assert_eq!(mv_track.title, "MV Embedded");
+    assert_eq!(mv_track.sample_rate, Some(44_100));
+    let expected_emb_hash = blake3::hash(&embedded_png).to_hex().to_string();
+    assert_eq!(
+        mv_track.artwork_hash.as_deref(),
+        Some(expected_emb_hash.as_str())
+    );
+    assert!(db.artwork_path(&expected_emb_hash).exists());
+
+    // 2. Live_No_Cover.mp4 automatically loads same-directory Live_No_Cover.jpg
+    let live_track = &tracks_by_key["/Live_No_Cover.mp4"];
+    assert_eq!(live_track.title, "Live Session");
+    assert_eq!(live_track.sample_rate, Some(44_100));
+    let expected_sidecar_hash = blake3::hash(&active_sidecar_jpg).to_hex().to_string();
+    assert_eq!(
+        live_track.artwork_hash.as_deref(),
+        Some(expected_sidecar_hash.as_str())
+    );
+    assert!(db.artwork_path(&expected_sidecar_hash).exists());
+
+    // 3. Stream-cache + Symphonia decode audio directly from Google Drive MP4
+    let cache = ChunkedStreamCache::open(
+        src,
+        "/Live_No_Cover.mp4".into(),
+        mp4_no_art.len() as u64,
+        dir.path().join("live_mp4.cache"),
+        64 * 1024,
+        2,
+    )
+    .unwrap();
+    let reader = CachedStreamReader::new(cache, Handle::current());
+    let (sr, ch, frames) =
+        tokio::task::spawn_blocking(move || decode_stream_summary(reader, Some("mp4")).unwrap())
+            .await
+            .unwrap();
+    assert_eq!(sr, 44_100);
+    assert_eq!(ch, 2);
+    assert_eq!(frames, 4 * 1024);
+}

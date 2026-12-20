@@ -1,8 +1,9 @@
 //! Dropbox API v2 `FileSystemSource` adapter.
 
 use crate::common::{
-    basename, build_http_client, join_logical_path, normalize_logical_path, parse_range_response,
-    parse_rfc3339_timestamp, send_with_bearer_refresh,
+    basename, build_direct_http_client, build_http_client, is_local_or_private_url_str,
+    join_logical_path, normalize_logical_path, parse_range_response, parse_rfc3339_timestamp,
+    send_with_bearer_refresh,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -103,6 +104,14 @@ impl DropboxSource {
             .filter(|p| p != "/")
             .unwrap_or_default();
 
+        let client = if is_local_or_private_url_str(&api_base)
+            || is_local_or_private_url_str(&content_base)
+        {
+            build_direct_http_client()?
+        } else {
+            build_http_client()?
+        };
+
         Ok(Self {
             id,
             config,
@@ -110,7 +119,7 @@ impl DropboxSource {
             content_base,
             root_prefix,
             tokens,
-            client: build_http_client()?,
+            client,
         })
     }
 

@@ -286,6 +286,8 @@ async fn test_youtube_range_source_expiry_refresh_403_retry_and_stream_cache() {
             mime_type: Some("audio/mp4".into()),
             expires_at: Some(Utc::now() + Duration::seconds(10)), // <= 30s safety margin
             supports_range: true,
+            loudness_db: None,
+            rg_track_gain_db: None,
         },
     );
 

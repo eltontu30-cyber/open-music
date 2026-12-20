@@ -17,7 +17,45 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use url::Url;
+use std::net::{IpAddr, Ipv4Addr};
+use url::{Host, Url};
+
+fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+}
+
+fn is_local_or_private_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => is_private_or_loopback_v4(ip),
+        Some(Host::Ipv6(ip)) => {
+            if ip.is_loopback() || ip.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_private_or_loopback_v4(v4);
+            }
+            let seg0 = ip.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+                return true;
+            }
+            match lower.parse::<IpAddr>() {
+                Ok(IpAddr::V4(v4)) => is_private_or_loopback_v4(v4),
+                Ok(IpAddr::V6(v6)) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+                Err(_) => false,
+            }
+        }
+        None => false,
+    }
+}
 
 const DEFAULT_BASE_URL: &str = "https://www.youtube.com";
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -81,6 +119,7 @@ pub struct YouTubeSource {
     base_url: Url,
     user_agent: String,
     client: Client,
+    direct_client: Client,
 }
 
 impl YouTubeSource {
@@ -108,9 +147,17 @@ impl YouTubeSource {
             .unwrap_or(DEFAULT_USER_AGENT)
             .to_string();
 
-        let client = Client::builder()
+        let direct_client = Client::builder()
+            .no_proxy()
             .build()
             .map_err(|e| SourceError::Network(e.to_string()))?;
+        let client = if is_local_or_private_url(&base_url) {
+            direct_client.clone()
+        } else {
+            Client::builder()
+                .build()
+                .map_err(|e| SourceError::Network(e.to_string()))?
+        };
 
         Ok(Self {
             id,
@@ -118,7 +165,19 @@ impl YouTubeSource {
             base_url,
             user_agent,
             client,
+            direct_client,
         })
+    }
+
+    fn client_for_url(&self, raw_url: &str) -> &Client {
+        if Url::parse(raw_url.trim())
+            .map(|u| is_local_or_private_url(&u))
+            .unwrap_or(false)
+        {
+            &self.direct_client
+        } else {
+            &self.client
+        }
     }
 
     pub fn config(&self) -> &YouTubeConfig {
@@ -216,9 +275,9 @@ impl YouTubeSource {
             return Ok(Some(len));
         }
 
+        let stream_client = self.client_for_url(&stream.url);
         let headers = build_header_map(&stream.headers, &self.user_agent)?;
-        let head_resp = self
-            .client
+        let head_resp = stream_client
             .head(&stream.url)
             .headers(headers.clone())
             .send()
@@ -247,8 +306,7 @@ impl YouTubeSource {
         }
 
         // Fall back to GET Range: bytes=0-0 and inspect Content-Range: bytes 0-0/<total>
-        let range_resp = self
-            .client
+        let range_resp = stream_client
             .get(&stream.url)
             .headers(headers)
             .header(RANGE, "bytes=0-0")
@@ -290,7 +348,7 @@ impl YouTubeSource {
             .map_err(|e| SourceError::InvalidConfig(e.to_string()))?;
 
         let resp = self
-            .client
+            .client_for_url(&stream.url)
             .get(&stream.url)
             .headers(headers)
             .header(RANGE, range_val)
@@ -1244,6 +1302,24 @@ fn parse_json_i64(v: Option<&Value>) -> Option<i64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
+fn parse_json_f32(v: Option<&Value>) -> Option<f32> {
+    let v = v?;
+    v.as_f64()
+        .map(|f| f as f32)
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f32>().ok()))
+        .filter(|f| f.is_finite())
+}
+
+/// Convert YouTube `loudnessDb` (relative to YouTube's -14 LUFS normalization target)
+/// into a ReplayGain track gain offset aligned to -14 LUFS.
+/// Positive `loudnessDb` means the track is louder than -14 LUFS and must be attenuated.
+pub fn youtube_loudness_to_replaygain_db(loudness_db: f32) -> Option<f32> {
+    if !loudness_db.is_finite() {
+        return None;
+    }
+    Some((-loudness_db).clamp(-30.0, 24.0))
+}
+
 #[derive(Debug, Clone)]
 struct CandidateFormat {
     itag: u64,
@@ -1252,6 +1328,7 @@ struct CandidateFormat {
     base_mime: String,
     bitrate: u64,
     content_length: Option<u64>,
+    loudness_db: Option<f32>,
     is_audio_only: bool,
     has_video: bool,
     is_aac_mp4: bool,
@@ -1290,6 +1367,14 @@ fn try_build_resolved_stream(
     headers.insert("User-Agent".to_string(), user_agent.to_string());
     headers.insert("Accept-Language".to_string(), "en-US,en;q=0.9".to_string());
 
+    let loudness_db = best
+        .loudness_db
+        .or_else(|| parse_json_f32(player.pointer("/playerConfig/audioConfig/loudnessDb")))
+        .or_else(|| {
+            parse_json_f32(player.pointer("/playerConfig/audioConfig/perceptualLoudnessDb"))
+        });
+    let rg_track_gain_db = loudness_db.and_then(youtube_loudness_to_replaygain_db);
+
     Ok(Some(ResolvedStream {
         url: best.url,
         headers,
@@ -1297,6 +1382,8 @@ fn try_build_resolved_stream(
         mime_type: Some(best.base_mime),
         expires_at,
         supports_range: true,
+        loudness_db,
+        rg_track_gain_db,
     }))
 }
 
@@ -1337,6 +1424,7 @@ fn parse_format_candidate(f: &Value) -> Option<CandidateFormat> {
         .or_else(|| parse_json_u64(f.get("averageBitrate")))
         .unwrap_or(0);
     let content_length = parse_json_u64(f.get("contentLength"));
+    let loudness_db = parse_json_f32(f.get("loudnessDb"));
 
     Some(CandidateFormat {
         itag,
@@ -1345,6 +1433,7 @@ fn parse_format_candidate(f: &Value) -> Option<CandidateFormat> {
         base_mime,
         bitrate,
         content_length,
+        loudness_db,
         is_audio_only,
         has_video,
         is_aac_mp4,
@@ -1528,6 +1617,8 @@ mod tests {
             mime_type: Some("audio/mp4".into()),
             expires_at: Some(now + Duration::seconds(120)),
             supports_range: true,
+            loudness_db: None,
+            rg_track_gain_db: None,
         };
         assert!(!is_stream_expired(&fresh, 30));
         assert!(is_stream_expired(&fresh, 150));
@@ -1543,6 +1634,56 @@ mod tests {
             ..fresh
         };
         assert!(!is_stream_expired(&no_expiry, 30));
+    }
+
+    #[test]
+    fn test_youtube_loudness_db_aligned_to_minus14_lufs() {
+        assert_eq!(youtube_loudness_to_replaygain_db(3.5), Some(-3.5));
+        assert_eq!(youtube_loudness_to_replaygain_db(-2.0), Some(2.0));
+        assert_eq!(youtube_loudness_to_replaygain_db(f32::NAN), None);
+
+        let player_audio_cfg = json!({
+            "playerConfig": {
+                "audioConfig": {
+                    "loudnessDb": 3.5,
+                    "perceptualLoudnessDb": -10.5
+                }
+            },
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 140,
+                    "url": "https://cdn.example/stream?expire=2000000000",
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "bitrate": 128000,
+                    "contentLength": "4096"
+                }]
+            }
+        });
+        let stream = try_build_resolved_stream(&player_audio_cfg, "UA")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.loudness_db, Some(3.5));
+        assert_eq!(stream.rg_track_gain_db, Some(-3.5));
+
+        let player_format_level = json!({
+            "playerConfig": {
+                "audioConfig": { "loudnessDb": 5.0 }
+            },
+            "streamingData": {
+                "adaptiveFormats": [{
+                    "itag": 140,
+                    "url": "https://cdn.example/stream?expire=2000000000",
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "bitrate": 128000,
+                    "loudnessDb": -1.25
+                }]
+            }
+        });
+        let stream2 = try_build_resolved_stream(&player_format_level, "UA")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream2.loudness_db, Some(-1.25));
+        assert_eq!(stream2.rg_track_gain_db, Some(1.25));
     }
 
     #[test]

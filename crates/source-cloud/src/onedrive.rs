@@ -1,8 +1,9 @@
 //! Microsoft OneDrive (Microsoft Graph v1.0) `FileSystemSource` adapter.
 
 use crate::common::{
-    basename, build_http_client, encode_uri_segment, join_logical_path, normalize_logical_path,
-    parse_range_response, parse_rfc3339_timestamp, send_with_bearer_refresh,
+    basename, build_http_client_for_url, encode_uri_segment, join_logical_path,
+    normalize_logical_path, parse_range_response, parse_rfc3339_timestamp,
+    send_with_bearer_refresh,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -91,13 +92,14 @@ impl OneDriveSource {
             .filter(|p| p != "/")
             .unwrap_or_default();
 
+        let client = build_http_client_for_url(&api_base)?;
         Ok(Self {
             id,
             config,
             api_base,
             root_prefix,
             tokens,
-            client: build_http_client()?,
+            client,
         })
     }
 

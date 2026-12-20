@@ -10,12 +10,15 @@ mod secure_store;
 #[cfg(feature = "youtube-source")]
 pub mod youtube;
 
-use audio_engine::{AudioEngine, AudioError};
+use audio_engine::{
+    builtin_eq_presets, clamp_speed, AudioDspOptions, AudioEngine, AudioError, EqPreset,
+    EqualizerConfig, ReplayGainConfig, EQ_BAND_COUNT, EQ_MAX_DB, EQ_MIN_DB,
+};
 use chrono::Utc;
 use core_model::{
-    AudioCommand, FileSystemSource, PlaybackEvent, Playlist, PlaylistId, ScanProgress, SourceError,
-    SourceId, SourceKind, SourceRecord, Track, TrackId, TrackPlaybackMeta,
-    SUPPORTED_AUDIO_EXTENSIONS,
+    AudioCommand, FileSystemSource, PlaybackEvent, PlaybackState, Playlist, PlaylistId,
+    ScanProgress, SourceError, SourceId, SourceKind, SourceRecord, Track, TrackId,
+    TrackPlaybackMeta, SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS,
 };
 use metadata_scanner::{MetadataScanner, ScanError};
 use parking_lot::Mutex;
@@ -24,9 +27,10 @@ use source_local::LocalSource;
 use source_webdav::{WebDavConfig, WebDavSource};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use storage_db::{LibraryDb, StorageError};
+use std::time::{Duration, Instant};
+use storage_db::{LibraryDb, StorageError, StoredPlaybackSession};
 use stream_cache::{
     CacheError, CachedStreamReader, ChunkedStreamCache, DEFAULT_CHUNK_SIZE, DEFAULT_PREFETCH_CHUNKS,
 };
@@ -74,12 +78,38 @@ pub enum RepeatMode {
     One,
 }
 
+impl RepeatMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Self::All,
+            "one" => Self::One,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackContext {
+    pub context_type: String,
+    pub context_id: String,
+    pub context_label: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PlaybackQueue {
     pub tracks: Vec<Track>,
     pub current_index: Option<usize>,
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
+    pub context: Option<PlaybackContext>,
     played_indices: HashSet<usize>,
 }
 
@@ -89,6 +119,7 @@ pub struct QueueSnapshot {
     pub current_index: Option<usize>,
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
+    pub context: Option<PlaybackContext>,
 }
 
 impl From<&PlaybackQueue> for QueueSnapshot {
@@ -98,9 +129,37 @@ impl From<&PlaybackQueue> for QueueSnapshot {
             current_index: q.current_index,
             shuffle: q.shuffle,
             repeat_mode: q.repeat_mode,
+            context: q.context.clone(),
         }
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct AudioDspSnapshot {
+    pub replay_gain: ReplayGainConfig,
+    pub equalizer: EqualizerConfig,
+    pub speed: f32,
+    pub options: AudioDspOptions,
+    pub active_preset_id: Option<String>,
+    pub presets: Vec<EqPreset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoredPlaybackSession {
+    pub queue: QueueSnapshot,
+    pub current_track: Option<Track>,
+    pub position_ms: u64,
+    pub speed: f32,
+    pub context: Option<PlaybackContext>,
+}
+
+const SETTING_RG_CONFIG: &str = "dsp.replay_gain";
+const SETTING_EQ_CONFIG: &str = "dsp.equalizer";
+const SETTING_SPEED: &str = "dsp.speed";
+const SETTING_DSP_OPTIONS: &str = "dsp.options";
+const SETTING_ACTIVE_PRESET: &str = "dsp.active_preset_id";
+const SETTING_CUSTOM_PRESETS: &str = "dsp.custom_presets";
+const SESSION_PERSIST_DEBOUNCE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum AppPlaybackEvent {
@@ -144,7 +203,12 @@ struct OpenMusicAppInner {
     audio: Arc<AudioEngine>,
     data_dir: PathBuf,
     cache_dir: PathBuf,
+    cache_session_seq: AtomicU64,
     queue: Mutex<PlaybackQueue>,
+    last_position_ms: AtomicU64,
+    restored_position_ms: AtomicU64,
+    last_session_persist: Mutex<Instant>,
+    playback_state: Mutex<PlaybackState>,
     app_events_tx: broadcast::Sender<AppPlaybackEvent>,
     auto_advance_started: AtomicBool,
     token_provider: Arc<cloud::InMemoryTokenProvider>,
@@ -153,7 +217,8 @@ struct OpenMusicAppInner {
 }
 
 /// Resolve a Symphonia probe extension hint from `remote_key` (only if in
-/// `core_model::SUPPORTED_AUDIO_EXTENSIONS`) or fall back to `track.codec`.
+/// `core_model::SUPPORTED_AUDIO_EXTENSIONS` or `SUPPORTED_VIDEO_EXTENSIONS`)
+/// or fall back to `track.codec`.
 pub fn resolve_extension_hint(remote_key: &str, codec: Option<&str>) -> Option<String> {
     if let Some(ext) = Path::new(remote_key)
         .extension()
@@ -162,6 +227,7 @@ pub fn resolve_extension_hint(remote_key: &str, codec: Option<&str>) -> Option<S
     {
         if SUPPORTED_AUDIO_EXTENSIONS
             .iter()
+            .chain(SUPPORTED_VIDEO_EXTENSIONS.iter())
             .any(|&supported| supported == ext)
         {
             return Some(ext);
@@ -169,7 +235,7 @@ pub fn resolve_extension_hint(remote_key: &str, codec: Option<&str>) -> Option<S
     }
 
     codec.and_then(|c| match c.trim().to_ascii_uppercase().as_str() {
-        "AAC" | "M4A" | "MP4" | "ALAC" => Some("m4a".to_string()),
+        "AAC" | "M4A" | "MP4" | "M4V" | "MOV" | "ALAC" => Some("m4a".to_string()),
         "FLAC" => Some("flac".to_string()),
         "WAV" | "PCM" => Some("wav".to_string()),
         "MP3" | "MPEG" => Some("mp3".to_string()),
@@ -205,7 +271,12 @@ impl OpenMusicApp {
                 audio,
                 data_dir,
                 cache_dir,
+                cache_session_seq: AtomicU64::new(0),
                 queue: Mutex::new(PlaybackQueue::default()),
+                last_position_ms: AtomicU64::new(0),
+                restored_position_ms: AtomicU64::new(0),
+                last_session_persist: Mutex::new(Instant::now() - SESSION_PERSIST_DEBOUNCE),
+                playback_state: Mutex::new(PlaybackState::Idle),
                 app_events_tx,
                 auto_advance_started: AtomicBool::new(false),
                 token_provider,
@@ -239,6 +310,12 @@ impl OpenMusicApp {
                     }
                 }
             }));
+
+        // Hydrate persisted Phase 3A DSP settings and playback session/queue
+        app.inner.hydrate_dsp_settings();
+        if let Err(err) = app.inner.hydrate_playback_session() {
+            tracing::warn!("failed to hydrate playback session on open: {err}");
+        }
 
         if let Ok(handle) = Handle::try_current() {
             app.inner.ensure_auto_advance_started(&handle);
@@ -282,12 +359,20 @@ impl OpenMusicApp {
         name: String,
         root_path: String,
     ) -> Result<SourceRecord, AppError> {
+        let clean_root = root_path.trim().trim_matches('"').trim().to_string();
+        if clean_root.is_empty() {
+            return Err(AppError::InvalidConfig(
+                "root_path must not be empty".to_string(),
+            ));
+        }
         let id = SourceId::new();
-        let src = LocalSource::new(id.clone(), &root_path);
+        let src = LocalSource::new(id.clone(), &clean_root);
         src.test_connection().await?;
 
-        let cfg = serde_json::to_string(&LocalConfig { root_path })
-            .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        let cfg = serde_json::to_string(&LocalConfig {
+            root_path: clean_root,
+        })
+        .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
         let record = SourceRecord {
             id,
             kind: SourceKind::Local,
@@ -334,6 +419,51 @@ impl OpenMusicApp {
     pub fn delete_source(&self, source_id: &SourceId) -> Result<(), AppError> {
         self.inner.db.delete_source(source_id)?;
         self.inner.token_provider.remove_tokens(source_id);
+
+        // Prune any queued tracks belonging to the deleted source and stop active playback if affected.
+        let (stop_active, updated_snap) = {
+            let mut q = self.inner.queue.lock();
+            let before_len = q.tracks.len();
+            let active_track = q.current_index.and_then(|i| q.tracks.get(i)).cloned();
+            let active_deleted = active_track
+                .as_ref()
+                .map(|t| &t.source_id == source_id)
+                .unwrap_or(false);
+
+            q.tracks.retain(|t| &t.source_id != source_id);
+            let changed = q.tracks.len() != before_len || active_deleted;
+            if changed {
+                q.current_index = if active_deleted || q.tracks.is_empty() {
+                    None
+                } else {
+                    active_track
+                        .as_ref()
+                        .and_then(|act| q.tracks.iter().position(|t| t.id == act.id))
+                };
+                q.played_indices.clear();
+                if let Some(idx) = q.current_index {
+                    q.played_indices.insert(idx);
+                }
+                (active_deleted, Some(QueueSnapshot::from(&*q)))
+            } else {
+                (false, None)
+            }
+        };
+
+        if stop_active {
+            self.inner.audio.send_command(AudioCommand::Stop);
+            let _ = self.inner.app_events_tx.send(AppPlaybackEvent::Playback(
+                PlaybackEvent::TrackChanged(None),
+            ));
+        }
+        if let Some(snap) = updated_snap {
+            let _ = self.inner.persist_session_now(None);
+            let _ = self
+                .inner
+                .app_events_tx
+                .send(AppPlaybackEvent::QueueUpdated(snap));
+        }
+
         Ok(())
     }
 
@@ -800,12 +930,212 @@ impl OpenMusicApp {
     }
 
     pub async fn play_track(&self, track_id: &TrackId) -> Result<(), AppError> {
-        self.inner.play_track_internal(track_id, true).await
+        self.inner.play_track_internal(track_id, true, None).await
+    }
+
+    pub async fn play_track_from_position(
+        &self,
+        track_id: &TrackId,
+        start_position_ms: u64,
+    ) -> Result<(), AppError> {
+        self.inner
+            .play_track_internal(track_id, true, Some(start_position_ms))
+            .await
     }
 
     pub fn send_audio_command(&self, cmd: AudioCommand) {
+        let should_persist = match &cmd {
+            AudioCommand::Pause | AudioCommand::Stop => true,
+            AudioCommand::SeekMs(ms) => {
+                self.inner.last_position_ms.store(*ms, Ordering::Relaxed);
+                self.inner.restored_position_ms.store(0, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        };
         self.inner.audio.send_command(cmd);
+        if should_persist {
+            let _ = self.inner.persist_session_now(None);
+        }
     }
+
+    // ========================================================================
+    // Phase 3A Audio DSP & Preset Controls
+    // ========================================================================
+
+    pub fn set_replay_gain_config(&self, config: ReplayGainConfig) -> Result<(), AppError> {
+        self.inner.audio.set_replay_gain_config(config.clone());
+        let json =
+            serde_json::to_string(&config).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_RG_CONFIG, &json)?;
+        Ok(())
+    }
+
+    pub fn set_equalizer_config(&self, config: EqualizerConfig) -> Result<(), AppError> {
+        let sanitized = config.sanitized();
+        self.inner.audio.set_equalizer_config(sanitized.clone());
+        let json = serde_json::to_string(&sanitized)
+            .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_EQ_CONFIG, &json)?;
+
+        let matched = self
+            .inner
+            .all_eq_presets()
+            .into_iter()
+            .find(|p| {
+                (p.preamp_db - sanitized.preamp_db).abs() < 1e-3
+                    && p.bands_db
+                        .iter()
+                        .zip(sanitized.bands_db.iter())
+                        .all(|(a, b)| (a - b).abs() < 1e-3)
+            })
+            .map(|p| p.id);
+        match matched {
+            Some(id) => {
+                let json_id = serde_json::to_string(&id)
+                    .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+                self.inner.db.set_setting(SETTING_ACTIVE_PRESET, &json_id)?;
+            }
+            None => {
+                self.inner.db.delete_setting(SETTING_ACTIVE_PRESET)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_playback_speed(&self, speed: f32) -> Result<f32, AppError> {
+        let clamped = clamp_speed(speed);
+        self.inner.audio.set_playback_speed(clamped);
+        let json =
+            serde_json::to_string(&clamped).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_SPEED, &json)?;
+        let _ = self.inner.persist_session_now(None);
+        Ok(clamped)
+    }
+
+    pub fn set_audio_dsp_options(&self, options: AudioDspOptions) -> Result<(), AppError> {
+        self.inner.audio.set_audio_dsp_options(options.clone());
+        let json =
+            serde_json::to_string(&options).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_DSP_OPTIONS, &json)?;
+        Ok(())
+    }
+
+    pub fn get_audio_dsp_snapshot(&self) -> Result<AudioDspSnapshot, AppError> {
+        let cfg = self.inner.audio.get_dsp_config();
+        let active_preset_id = self
+            .inner
+            .db
+            .get_setting(SETTING_ACTIVE_PRESET)?
+            .and_then(|s| serde_json::from_str::<String>(&s).ok());
+        Ok(AudioDspSnapshot {
+            replay_gain: cfg.replay_gain,
+            equalizer: cfg.equalizer,
+            speed: cfg.speed,
+            options: cfg.options,
+            active_preset_id,
+            presets: self.inner.all_eq_presets(),
+        })
+    }
+
+    pub fn save_custom_eq_preset(
+        &self,
+        id: String,
+        name: String,
+        preamp_db: f32,
+        bands_db: Vec<f32>,
+    ) -> Result<Vec<EqPreset>, AppError> {
+        let clean_id = id.trim();
+        let clean_name = name.trim();
+        if clean_id.is_empty() || clean_name.is_empty() {
+            return Err(AppError::InvalidConfig(
+                "preset id and name must not be empty".into(),
+            ));
+        }
+        if builtin_eq_presets().iter().any(|p| p.id == clean_id) {
+            return Err(AppError::InvalidConfig(format!(
+                "cannot overwrite built-in EQ preset '{clean_id}'"
+            )));
+        }
+        let mut bands = [0.0f32; EQ_BAND_COUNT];
+        for (i, &val) in bands_db.iter().take(EQ_BAND_COUNT).enumerate() {
+            bands[i] = if val.is_finite() {
+                val.clamp(EQ_MIN_DB, EQ_MAX_DB)
+            } else {
+                0.0
+            };
+        }
+        let preamp = if preamp_db.is_finite() {
+            preamp_db.clamp(EQ_MIN_DB, EQ_MAX_DB)
+        } else {
+            0.0
+        };
+
+        let mut custom = self.inner.load_custom_presets();
+        let preset = EqPreset {
+            id: clean_id.to_string(),
+            name: clean_name.to_string(),
+            preamp_db: preamp,
+            bands_db: bands,
+            is_builtin: false,
+        };
+        if let Some(existing) = custom.iter_mut().find(|p| p.id == clean_id) {
+            *existing = preset;
+        } else {
+            custom.push(preset);
+        }
+        let json =
+            serde_json::to_string(&custom).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_CUSTOM_PRESETS, &json)?;
+        Ok(self.inner.all_eq_presets())
+    }
+
+    pub fn delete_custom_eq_preset(&self, id: &str) -> Result<Vec<EqPreset>, AppError> {
+        if builtin_eq_presets().iter().any(|p| p.id == id) {
+            return Err(AppError::InvalidConfig(format!(
+                "cannot delete built-in EQ preset '{id}'"
+            )));
+        }
+        let mut custom = self.inner.load_custom_presets();
+        custom.retain(|p| p.id != id);
+        let json =
+            serde_json::to_string(&custom).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_CUSTOM_PRESETS, &json)?;
+        if let Ok(Some(raw)) = self.inner.db.get_setting(SETTING_ACTIVE_PRESET) {
+            if serde_json::from_str::<String>(&raw).ok().as_deref() == Some(id) {
+                let _ = self.inner.db.delete_setting(SETTING_ACTIVE_PRESET);
+            }
+        }
+        Ok(self.inner.all_eq_presets())
+    }
+
+    pub fn select_eq_preset(&self, preset_id: &str) -> Result<AudioDspSnapshot, AppError> {
+        let preset = self
+            .inner
+            .all_eq_presets()
+            .into_iter()
+            .find(|p| p.id == preset_id)
+            .ok_or_else(|| AppError::NotFound(format!("EQ preset '{preset_id}'")))?;
+        let current_eq = self.inner.audio.get_dsp_config().equalizer;
+        let next_eq = EqualizerConfig {
+            enabled: true,
+            preamp_db: preset.preamp_db,
+            bands_db: preset.bands_db,
+            balance: current_eq.balance,
+        };
+        self.inner.audio.set_equalizer_config(next_eq.clone());
+        let eq_json =
+            serde_json::to_string(&next_eq).map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_EQ_CONFIG, &eq_json)?;
+        let id_json = serde_json::to_string(&preset.id)
+            .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
+        self.inner.db.set_setting(SETTING_ACTIVE_PRESET, &id_json)?;
+        self.get_audio_dsp_snapshot()
+    }
+
+    // ========================================================================
+    // Phase 3A Queue Operations & Playback Context Memory
+    // ========================================================================
 
     pub fn set_queue(
         &self,
@@ -836,11 +1166,196 @@ impl OpenMusicApp {
             }
             QueueSnapshot::from(&*q)
         };
+        let _ = self.inner.persist_session_now(None);
         let _ = self
             .inner
             .app_events_tx
             .send(AppPlaybackEvent::QueueUpdated(snap.clone()));
         Ok(snap)
+    }
+
+    pub fn play_next(&self, track_id: &TrackId) -> Result<QueueSnapshot, AppError> {
+        let track = self
+            .inner
+            .db
+            .get_track(track_id)?
+            .ok_or_else(|| AppError::NotFound(format!("track {track_id}")))?;
+        let snap = {
+            let mut q = self.inner.queue.lock();
+            let insert_idx = q
+                .current_index
+                .map(|i| (i + 1).min(q.tracks.len()))
+                .unwrap_or(0);
+            let shifted: HashSet<usize> = q
+                .played_indices
+                .iter()
+                .map(|&idx| if idx >= insert_idx { idx + 1 } else { idx })
+                .collect();
+            q.played_indices = shifted;
+            q.tracks.insert(insert_idx, track);
+            if q.current_index.is_none() && q.tracks.len() == 1 {
+                q.current_index = Some(0);
+            }
+            QueueSnapshot::from(&*q)
+        };
+        let _ = self.inner.persist_session_now(None);
+        let _ = self
+            .inner
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap.clone()));
+        Ok(snap)
+    }
+
+    pub fn enqueue_tracks(&self, track_ids: &[TrackId]) -> Result<QueueSnapshot, AppError> {
+        let mut to_add = Vec::with_capacity(track_ids.len());
+        for tid in track_ids {
+            let track = self
+                .inner
+                .db
+                .get_track(tid)?
+                .ok_or_else(|| AppError::NotFound(format!("track {tid}")))?;
+            to_add.push(track);
+        }
+        let snap = {
+            let mut q = self.inner.queue.lock();
+            let was_empty = q.tracks.is_empty();
+            q.tracks.extend(to_add);
+            if was_empty && !q.tracks.is_empty() {
+                q.current_index = Some(0);
+            }
+            QueueSnapshot::from(&*q)
+        };
+        let _ = self.inner.persist_session_now(None);
+        let _ = self
+            .inner
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap.clone()));
+        Ok(snap)
+    }
+
+    pub async fn remove_queue_item(&self, index: usize) -> Result<QueueSnapshot, AppError> {
+        let was_active_playback = matches!(
+            *self.inner.playback_state.lock(),
+            PlaybackState::Playing | PlaybackState::Buffering
+        );
+        let (removed_current, replacement_id, snap) = {
+            let mut q = self.inner.queue.lock();
+            if index >= q.tracks.len() {
+                return Ok(QueueSnapshot::from(&*q));
+            }
+            let old_cur = q.current_index;
+            let removed_current = old_cur == Some(index);
+            q.tracks.remove(index);
+            if q.tracks.is_empty() {
+                q.current_index = None;
+                q.context = None;
+                q.played_indices.clear();
+                (true, None, QueueSnapshot::from(&*q))
+            } else if removed_current {
+                let next_idx = index.min(q.tracks.len() - 1);
+                q.current_index = Some(next_idx);
+                q.played_indices.clear();
+                q.played_indices.insert(next_idx);
+                (
+                    true,
+                    Some(q.tracks[next_idx].id.clone()),
+                    QueueSnapshot::from(&*q),
+                )
+            } else {
+                if let Some(cur) = old_cur {
+                    if index < cur {
+                        q.current_index = Some(cur - 1);
+                    } else if cur >= q.tracks.len() {
+                        q.current_index = Some(q.tracks.len() - 1);
+                    }
+                }
+                let shifted: HashSet<usize> = q
+                    .played_indices
+                    .iter()
+                    .filter(|&&i| i != index)
+                    .map(|&i| if i > index { i - 1 } else { i })
+                    .collect();
+                q.played_indices = shifted;
+                (false, None, QueueSnapshot::from(&*q))
+            }
+        };
+
+        if removed_current {
+            if let Some(next_id) = replacement_id {
+                if was_active_playback {
+                    self.inner
+                        .play_track_internal(&next_id, false, None)
+                        .await?;
+                } else {
+                    self.inner.audio.send_command(AudioCommand::Stop);
+                    self.inner.last_position_ms.store(0, Ordering::Relaxed);
+                }
+            } else {
+                self.inner.audio.send_command(AudioCommand::Stop);
+                self.inner.last_position_ms.store(0, Ordering::Relaxed);
+                let _ = self.inner.app_events_tx.send(AppPlaybackEvent::Playback(
+                    PlaybackEvent::TrackChanged(None),
+                ));
+            }
+        }
+
+        let _ = self.inner.persist_session_now(None);
+        let _ = self
+            .inner
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap.clone()));
+        Ok(snap)
+    }
+
+    pub fn clear_queue(&self) -> Result<QueueSnapshot, AppError> {
+        let snap = {
+            let mut q = self.inner.queue.lock();
+            q.tracks.clear();
+            q.current_index = None;
+            q.context = None;
+            q.played_indices.clear();
+            QueueSnapshot::from(&*q)
+        };
+        self.inner.audio.send_command(AudioCommand::Stop);
+        self.inner.last_position_ms.store(0, Ordering::Relaxed);
+        self.inner.restored_position_ms.store(0, Ordering::Relaxed);
+        let _ = self.inner.persist_session_now(Some(0));
+        let _ =
+            self.inner
+                .app_events_tx
+                .send(AppPlaybackEvent::Playback(PlaybackEvent::TrackChanged(
+                    None,
+                )));
+        let _ = self
+            .inner
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap.clone()));
+        Ok(snap)
+    }
+
+    pub fn set_playback_context(
+        &self,
+        context: Option<PlaybackContext>,
+    ) -> Result<QueueSnapshot, AppError> {
+        let snap = {
+            let mut q = self.inner.queue.lock();
+            q.context = context;
+            QueueSnapshot::from(&*q)
+        };
+        let _ = self.inner.persist_session_now(None);
+        let _ = self
+            .inner
+            .app_events_tx
+            .send(AppPlaybackEvent::QueueUpdated(snap.clone()));
+        Ok(snap)
+    }
+
+    pub fn restore_playback_session(&self) -> Result<Option<RestoredPlaybackSession>, AppError> {
+        self.inner.hydrate_playback_session()
+    }
+
+    pub fn persist_playback_session(&self, position_ms: Option<u64>) -> Result<(), AppError> {
+        self.inner.persist_session_now(position_ms)
     }
 
     pub fn set_playback_mode(&self, shuffle: bool, repeat_mode: RepeatMode) -> QueueSnapshot {
@@ -854,6 +1369,7 @@ impl OpenMusicApp {
             }
             QueueSnapshot::from(&*q)
         };
+        let _ = self.inner.persist_session_now(None);
         let _ = self
             .inner
             .app_events_tx
@@ -870,7 +1386,9 @@ impl OpenMusicApp {
         let next = self.inner.step_queue_next();
         match next {
             Some(track) => {
-                self.inner.play_track_internal(&track.id, false).await?;
+                self.inner
+                    .play_track_internal(&track.id, false, None)
+                    .await?;
                 Ok(Some(track))
             }
             None => Ok(None),
@@ -881,7 +1399,9 @@ impl OpenMusicApp {
         let prev = self.inner.step_queue_previous();
         match prev {
             Some(track) => {
-                self.inner.play_track_internal(&track.id, false).await?;
+                self.inner
+                    .play_track_internal(&track.id, false, None)
+                    .await?;
                 Ok(Some(track))
             }
             None => Ok(None),
@@ -890,6 +1410,179 @@ impl OpenMusicApp {
 }
 
 impl OpenMusicAppInner {
+    fn hydrate_dsp_settings(&self) {
+        if let Ok(Some(raw)) = self.db.get_setting(SETTING_RG_CONFIG) {
+            if let Ok(rg) = serde_json::from_str::<ReplayGainConfig>(&raw) {
+                self.audio.set_replay_gain_config(rg);
+            }
+        }
+        if let Ok(Some(raw)) = self.db.get_setting(SETTING_EQ_CONFIG) {
+            if let Ok(eq) = serde_json::from_str::<EqualizerConfig>(&raw) {
+                self.audio.set_equalizer_config(eq);
+            }
+        }
+        if let Ok(Some(raw)) = self.db.get_setting(SETTING_SPEED) {
+            if let Ok(speed) = serde_json::from_str::<f32>(&raw) {
+                self.audio.set_playback_speed(speed);
+            }
+        }
+        if let Ok(Some(raw)) = self.db.get_setting(SETTING_DSP_OPTIONS) {
+            if let Ok(opts) = serde_json::from_str::<AudioDspOptions>(&raw) {
+                self.audio.set_audio_dsp_options(opts);
+            }
+        }
+    }
+
+    fn load_custom_presets(&self) -> Vec<EqPreset> {
+        self.db
+            .get_setting(SETTING_CUSTOM_PRESETS)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Vec<EqPreset>>(&s).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut p| {
+                p.is_builtin = false;
+                p
+            })
+            .collect()
+    }
+
+    fn all_eq_presets(&self) -> Vec<EqPreset> {
+        let mut out = builtin_eq_presets();
+        out.extend(self.load_custom_presets());
+        out
+    }
+
+    fn hydrate_playback_session(&self) -> Result<Option<RestoredPlaybackSession>, AppError> {
+        let stored_queue = self.db.load_playback_queue()?;
+        let stored_session = self.db.load_playback_session()?;
+
+        if stored_queue.is_empty() && stored_session.is_none() {
+            return Ok(None);
+        }
+
+        let (shuffle, repeat_mode, context, position_ms, speed, preferred_idx, preferred_tid) =
+            match stored_session {
+                Some(s) => {
+                    let ctx = match (s.context_type, s.context_id, s.context_label) {
+                        (Some(t), Some(id), Some(label))
+                            if !t.trim().is_empty() && !id.trim().is_empty() =>
+                        {
+                            Some(PlaybackContext {
+                                context_type: t,
+                                context_id: id,
+                                context_label: label,
+                            })
+                        }
+                        _ => None,
+                    };
+                    (
+                        s.shuffle,
+                        RepeatMode::parse(&s.repeat_mode),
+                        ctx,
+                        s.position_ms,
+                        clamp_speed(s.speed),
+                        s.current_index,
+                        s.current_track_id,
+                    )
+                }
+                None => (false, RepeatMode::Off, None, 0, 1.0, None, None),
+            };
+
+        if self.db.get_setting(SETTING_SPEED)?.is_none() {
+            self.audio.set_playback_speed(speed);
+        }
+
+        let effective_idx = if stored_queue.is_empty() {
+            None
+        } else if let Some(idx) = preferred_idx.filter(|&i| i < stored_queue.len()) {
+            Some(idx)
+        } else if let Some(ref tid) = preferred_tid {
+            stored_queue.iter().position(|t| &t.id == tid)
+        } else {
+            Some(0)
+        };
+
+        let current_track = effective_idx
+            .and_then(|i| stored_queue.get(i).cloned())
+            .or_else(|| {
+                preferred_tid
+                    .as_ref()
+                    .and_then(|tid| self.db.get_track(tid).ok().flatten())
+            });
+
+        let snap = {
+            let mut q = self.queue.lock();
+            q.tracks = stored_queue;
+            q.current_index = effective_idx;
+            q.shuffle = shuffle;
+            q.repeat_mode = repeat_mode;
+            q.context = context.clone();
+            q.played_indices.clear();
+            if let Some(i) = effective_idx {
+                q.played_indices.insert(i);
+            }
+            QueueSnapshot::from(&*q)
+        };
+
+        self.last_position_ms.store(position_ms, Ordering::Relaxed);
+        self.restored_position_ms
+            .store(position_ms, Ordering::Relaxed);
+
+        if snap.tracks.is_empty() && current_track.is_none() {
+            return Ok(None);
+        }
+
+        Ok(Some(RestoredPlaybackSession {
+            queue: snap,
+            current_track,
+            position_ms,
+            speed: self.audio.get_dsp_config().speed,
+            context,
+        }))
+    }
+
+    fn persist_session_now(&self, position_override_ms: Option<u64>) -> Result<(), AppError> {
+        if let Some(pos) = position_override_ms {
+            self.last_position_ms.store(pos, Ordering::Relaxed);
+        }
+        let pos_ms = self.last_position_ms.load(Ordering::Relaxed);
+        let speed = self.audio.get_dsp_config().speed;
+
+        let (track_ids, current_track_id, current_index, shuffle, repeat_mode, context) = {
+            let q = self.queue.lock();
+            let ids: Vec<TrackId> = q.tracks.iter().map(|t| t.id.clone()).collect();
+            let cur_tid = q
+                .current_index
+                .and_then(|i| q.tracks.get(i).map(|t| t.id.clone()));
+            (
+                ids,
+                cur_tid,
+                q.current_index,
+                q.shuffle,
+                q.repeat_mode.as_str().to_string(),
+                q.context.clone(),
+            )
+        };
+
+        self.db.save_playback_queue(&track_ids)?;
+        self.db.save_playback_session(&StoredPlaybackSession {
+            current_track_id,
+            current_index,
+            position_ms: pos_ms,
+            shuffle,
+            repeat_mode,
+            speed,
+            context_type: context.as_ref().map(|c| c.context_type.clone()),
+            context_id: context.as_ref().map(|c| c.context_id.clone()),
+            context_label: context.as_ref().map(|c| c.context_label.clone()),
+            updated_at: Utc::now(),
+        })?;
+        *self.last_session_persist.lock() = Instant::now();
+        Ok(())
+    }
+
     fn ensure_auto_advance_started(self: &Arc<Self>, handle: &Handle) {
         if self
             .auto_advance_started
@@ -907,6 +1600,27 @@ impl OpenMusicAppInner {
                             };
                             let finished_id = match &event {
                                 PlaybackEvent::TrackFinished(tid) => Some(tid.clone()),
+                                PlaybackEvent::PositionUpdated { position_ms, .. } => {
+                                    inner
+                                        .last_position_ms
+                                        .store(*position_ms, Ordering::Relaxed);
+                                    let due = inner.last_session_persist.lock().elapsed()
+                                        >= SESSION_PERSIST_DEBOUNCE;
+                                    if due {
+                                        let _ = inner.persist_session_now(Some(*position_ms));
+                                    }
+                                    None
+                                }
+                                PlaybackEvent::StateChanged(state) => {
+                                    *inner.playback_state.lock() = *state;
+                                    if matches!(
+                                        state,
+                                        PlaybackState::Paused | PlaybackState::Stopped
+                                    ) {
+                                        let _ = inner.persist_session_now(None);
+                                    }
+                                    None
+                                }
                                 _ => None,
                             };
                             let _ = inner.app_events_tx.send(AppPlaybackEvent::Playback(event));
@@ -914,7 +1628,7 @@ impl OpenMusicAppInner {
                             if let Some(tid) = finished_id {
                                 if let Some(next_id) = inner.advance_on_track_finished(&tid) {
                                     if let Err(err) =
-                                        inner.play_track_internal(&next_id, false).await
+                                        inner.play_track_internal(&next_id, false, None).await
                                     {
                                         let _ = inner.app_events_tx.send(
                                             AppPlaybackEvent::Playback(PlaybackEvent::Error(
@@ -975,7 +1689,8 @@ impl OpenMusicAppInner {
         &self,
         track_id: &TrackId,
     ) -> Result<(CachedStreamReader, Track), AppError> {
-        let track = self
+        #[cfg_attr(not(feature = "youtube-source"), allow(unused_mut))]
+        let mut track = self
             .db
             .get_track(track_id)?
             .ok_or_else(|| AppError::NotFound(format!("track {track_id}")))?;
@@ -983,6 +1698,22 @@ impl OpenMusicAppInner {
             .db
             .get_source(&track.source_id)?
             .ok_or_else(|| AppError::NotFound(format!("source {}", track.source_id)))?;
+
+        #[cfg(feature = "youtube-source")]
+        let (source, yt_range): (
+            Arc<dyn FileSystemSource>,
+            Option<Arc<youtube::YouTubeRangeSource>>,
+        ) = if record.kind == SourceKind::YouTube {
+            let cfg: source_youtube::YouTubeConfig =
+                serde_json::from_str(&record.config_json).unwrap_or_default();
+            let yt = Arc::new(source_youtube::YouTubeSource::new(record.id.clone(), cfg)?);
+            let range = Arc::new(youtube::YouTubeRangeSource::new(yt));
+            let dyn_src: Arc<dyn FileSystemSource> = range.clone();
+            (dyn_src, Some(range))
+        } else {
+            (self.build_fs_source(&record)?, None)
+        };
+        #[cfg(not(feature = "youtube-source"))]
         let source = self.build_fs_source(&record)?;
 
         let total_size = match track.file_size {
@@ -994,7 +1725,30 @@ impl OpenMusicAppInner {
                 .ok_or_else(|| CacheError::UnknownLength(track.remote_key.clone()))?,
         };
 
-        let cache_file = self.cache_dir.join(format!("{}.cache", track.id.0));
+        #[cfg(feature = "youtube-source")]
+        if let Some(ref yt_r) = yt_range {
+            if let Some(gain_db) = yt_r.cached_track_gain_db(&track.remote_key) {
+                track.rg_track_gain_db = Some(gain_db);
+                let _ =
+                    self.db
+                        .update_track_replay_gain(&track.id, Some(gain_db), None, None, None);
+            }
+        }
+
+        // Best-effort cleanup of stale closed cache files for this track before allocating a new session file.
+        let prefix = format!("{}-", track.id.0);
+        let legacy = format!("{}.cache", track.id.0);
+        if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name == legacy || (name.starts_with(&prefix) && name.ends_with(".cache")) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
+        let cache_file = self.cache_dir.join(format!("{}-{seq}.cache", track.id.0));
         let cache = ChunkedStreamCache::open(
             source,
             track.remote_key.clone(),
@@ -1010,6 +1764,7 @@ impl OpenMusicAppInner {
         self: &Arc<Self>,
         track_id: &TrackId,
         sync_queue_on_direct_play: bool,
+        start_position_ms: Option<u64>,
     ) -> Result<(), AppError> {
         if let Ok(handle) = Handle::try_current() {
             self.ensure_auto_advance_started(&handle);
@@ -1024,6 +1779,10 @@ impl OpenMusicAppInner {
             album: track.album.clone(),
             duration_ms: track.duration_ms,
             extension_hint: ext,
+            rg_track_gain_db: track.rg_track_gain_db,
+            rg_track_peak: track.rg_track_peak,
+            rg_album_gain_db: track.rg_album_gain_db,
+            rg_album_peak: track.rg_album_peak,
         };
 
         if sync_queue_on_direct_play {
@@ -1031,6 +1790,9 @@ impl OpenMusicAppInner {
                 let mut q = self.queue.lock();
                 if let Some(idx) = q.tracks.iter().position(|t| t.id == track.id) {
                     q.current_index = Some(idx);
+                    if q.played_indices.len() >= q.tracks.len() {
+                        q.played_indices.clear();
+                    }
                     q.played_indices.insert(idx);
                 } else {
                     q.tracks = vec![track.clone()];
@@ -1045,7 +1807,13 @@ impl OpenMusicAppInner {
                 .send(AppPlaybackEvent::QueueUpdated(snap));
         }
 
-        self.audio.play_stream(reader, meta)?;
+        let start_ms = start_position_ms.unwrap_or(0);
+        self.last_position_ms.store(start_ms, Ordering::Relaxed);
+        self.restored_position_ms.store(0, Ordering::Relaxed);
+        let _ = self.persist_session_now(Some(start_ms));
+
+        self.audio
+            .play_stream_from(reader, meta, start_position_ms)?;
         Ok(())
     }
 
@@ -1079,6 +1847,7 @@ impl OpenMusicAppInner {
         let next_track_id = q.tracks[next_idx].id.clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
+        let _ = self.persist_session_now(Some(0));
         let _ = self
             .app_events_tx
             .send(AppPlaybackEvent::QueueUpdated(snap));
@@ -1114,6 +1883,7 @@ impl OpenMusicAppInner {
         let track = q.tracks[next_idx].clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
+        let _ = self.persist_session_now(Some(0));
         let _ = self
             .app_events_tx
             .send(AppPlaybackEvent::QueueUpdated(snap));
@@ -1142,6 +1912,7 @@ impl OpenMusicAppInner {
         let track = q.tracks[prev_idx].clone();
         let snap = QueueSnapshot::from(&*q);
         drop(q);
+        let _ = self.persist_session_now(Some(0));
         let _ = self
             .app_events_tx
             .send(AppPlaybackEvent::QueueUpdated(snap));
@@ -1240,6 +2011,18 @@ mod tests {
         assert_eq!(
             resolve_extension_hint("/music/Track01.FLAC", None),
             Some("flac".into())
+        );
+        assert_eq!(
+            resolve_extension_hint("/drive/Concert.MP4", None),
+            Some("mp4".into())
+        );
+        assert_eq!(
+            resolve_extension_hint("/drive/Clip.m4v", None),
+            Some("m4v".into())
+        );
+        assert_eq!(
+            resolve_extension_hint("/drive/Stage.MOV", None),
+            Some("mov".into())
         );
         // YouTube video ID without extension falls back to codec
         assert_eq!(
@@ -1401,6 +2184,10 @@ mod tests {
             etag: None,
             mtime: None,
             artwork_hash: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

@@ -117,6 +117,10 @@ fn qa_sqlite_fts5_10k_benchmark() {
                 etag: Some(format!("\"etag-{i}\"")),
                 mtime: Some(1_700_000_000 + i as i64),
                 artwork_hash: None,
+                rg_track_gain_db: None,
+                rg_track_peak: None,
+                rg_album_gain_db: None,
+                rg_album_peak: None,
                 created_at: now,
                 updated_at: now,
             }

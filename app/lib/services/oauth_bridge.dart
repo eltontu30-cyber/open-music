@@ -118,7 +118,7 @@ class OAuthRedirectHelper {
 /// Native iOS platform channel bridge (`AppDelegate.swift`) providing:
 /// - `ASWebAuthenticationSession` one-tap OAuth login
 /// - iOS Keychain encrypted token storage (`Security.framework`)
-/// - `AVAudioSession` background playback activation & interruption callbacks
+/// - `AVAudioSession` background/AirPods playback, system volume sync, and `AVRoutePickerView`
 class IosNativeBridge {
   static const MethodChannel _channel = MethodChannel(
     'dev.openmusic.openMusic/ios_native',
@@ -126,9 +126,58 @@ class IosNativeBridge {
 
   static bool _handlerRegistered = false;
   static VoidCallback? _onAudioInterruptionBegan;
+  static void Function(bool shouldResume)? _onAudioInterruptionEnded;
   static VoidCallback? _onAudioRouteUnavailable;
+  static VoidCallback? _onAudioMediaServicesReset;
+  static final List<void Function(double volume)> _volumeListeners = [];
+  static final List<void Function(AudioRouteInfo route, double? volume)>
+      _routeListeners = [];
 
   static bool get isSupported => !kIsWeb && Platform.isIOS;
+
+  static void _ensureHandlerRegistered() {
+    if (_handlerRegistered || !isSupported) return;
+    _handlerRegistered = true;
+    _channel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'onAudioInterruptionBegan':
+          _onAudioInterruptionBegan?.call();
+        case 'onAudioInterruptionEnded':
+          final args = call.arguments;
+          final shouldResume = args is Map && args['shouldResume'] == true;
+          _onAudioInterruptionEnded?.call(shouldResume);
+        case 'onAudioRouteUnavailable':
+          _onAudioRouteUnavailable?.call();
+        case 'onAudioMediaServicesReset':
+          _onAudioMediaServicesReset?.call();
+        case 'onSystemVolumeChanged':
+          final raw = call.arguments;
+          if (raw is num) {
+            final vol = raw.toDouble().clamp(0.0, 1.0);
+            for (final listener in List.of(_volumeListeners)) {
+              listener(vol);
+            }
+          }
+        case 'onAudioRouteChanged':
+          final args = call.arguments;
+          if (args is Map) {
+            final route = AudioRouteInfo.fromMap(args['route']);
+            final rawVol = args['volume'];
+            final vol = rawVol is num ? rawVol.toDouble().clamp(0.0, 1.0) : null;
+            if (route != null) {
+              for (final listener in List.of(_routeListeners)) {
+                listener(route, vol);
+              }
+            }
+            if (vol != null) {
+              for (final listener in List.of(_volumeListeners)) {
+                listener(vol);
+              }
+            }
+          }
+      }
+    });
+  }
 
   /// Launches iOS `ASWebAuthenticationSession` and resolves with the full
   /// redirect callback URL when the user approves access.
@@ -182,10 +231,11 @@ class IosNativeBridge {
     }
   }
 
-  /// Activates `AVAudioSession` with `.playback` category for background and
-  /// lock-screen lossless audio playback via `cpal` CoreAudio.
+  /// Activates `AVAudioSession` with `.playback` + `.longFormAudio` policy for
+  /// AirPods Automatic Switching and lock-screen lossless audio playback.
   static Future<void> configureAudioSession() async {
     if (!isSupported) return;
+    _ensureHandlerRegistered();
     try {
       await _channel.invokeMethod<void>('configureAudioSession');
     } on MissingPluginException {
@@ -193,25 +243,99 @@ class IosNativeBridge {
     }
   }
 
-  /// Registers callbacks invoked when iOS interrupts audio (e.g. phone call)
-  /// or when headphones/AirPods disconnect.
+  static Future<double?> getSystemVolume() async {
+    if (!isSupported) return null;
+    _ensureHandlerRegistered();
+    try {
+      final raw = await _channel.invokeMethod<num>('getSystemVolume');
+      return raw?.toDouble().clamp(0.0, 1.0);
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static Future<void> setSystemVolume(double volume) async {
+    if (!isSupported) return;
+    _ensureHandlerRegistered();
+    try {
+      await _channel.invokeMethod<void>(
+        'setSystemVolume',
+        <String, Object>{'volume': volume.clamp(0.0, 1.0)},
+      );
+    } on MissingPluginException {
+      // Ignore in headless unit tests.
+    }
+  }
+
+  static Future<AudioRouteInfo?> getAudioRoute() async {
+    if (!isSupported) return null;
+    _ensureHandlerRegistered();
+    try {
+      final raw = await _channel.invokeMethod<Object?>('getAudioRoute');
+      return AudioRouteInfo.fromMap(raw);
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static Future<bool> showAudioRoutePicker() async {
+    if (!isSupported) return false;
+    _ensureHandlerRegistered();
+    try {
+      return (await _channel.invokeMethod<bool>('showAudioRoutePicker')) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  static void addSystemVolumeListener(void Function(double volume) listener) {
+    if (!_volumeListeners.contains(listener)) {
+      _volumeListeners.add(listener);
+    }
+    _ensureHandlerRegistered();
+  }
+
+  static void removeSystemVolumeListener(void Function(double volume) listener) {
+    _volumeListeners.remove(listener);
+  }
+
+  static void addAudioRouteListener(
+    void Function(AudioRouteInfo route, double? volume) listener,
+  ) {
+    if (!_routeListeners.contains(listener)) {
+      _routeListeners.add(listener);
+    }
+    _ensureHandlerRegistered();
+  }
+
+  static void removeAudioRouteListener(
+    void Function(AudioRouteInfo route, double? volume) listener,
+  ) {
+    _routeListeners.remove(listener);
+  }
+
+  /// Registers callbacks invoked when iOS interrupts audio (e.g. phone call / Siri),
+  /// resets media services, or when headphones/AirPods disconnect.
   static void registerAudioLifecycleCallbacks({
     VoidCallback? onInterruptionBegan,
+    void Function(bool shouldResume)? onInterruptionEnded,
     VoidCallback? onRouteUnavailable,
+    VoidCallback? onMediaServicesReset,
   }) {
-    _onAudioInterruptionBegan = onInterruptionBegan;
-    _onAudioRouteUnavailable = onRouteUnavailable;
-
-    if (_handlerRegistered || !isSupported) return;
-    _handlerRegistered = true;
-    _channel.setMethodCallHandler((call) async {
-      switch (call.method) {
-        case 'onAudioInterruptionBegan':
-          _onAudioInterruptionBegan?.call();
-        case 'onAudioRouteUnavailable':
-          _onAudioRouteUnavailable?.call();
-      }
-    });
+    if (onInterruptionBegan != null) {
+      _onAudioInterruptionBegan = onInterruptionBegan;
+    }
+    if (onInterruptionEnded != null) {
+      _onAudioInterruptionEnded = onInterruptionEnded;
+    }
+    if (onRouteUnavailable != null) {
+      _onAudioRouteUnavailable = onRouteUnavailable;
+    }
+    if (onMediaServicesReset != null) {
+      _onAudioMediaServicesReset = onMediaServicesReset;
+    }
+    _ensureHandlerRegistered();
   }
 }
 

@@ -55,9 +55,13 @@ rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
 # Audio & Metadata (pure Rust)
 symphonia = { version = "0.5", features = ["all"] }
 lofty = "0.22"
+rubato = { version = "0.16", default-features = false }
 cpal = "0.15"
 ringbuf = "0.4"
 
 # Dev / testing
 tempfile = "3.14"
 axum = "0.7"
+
+[patch.crates-io]
+cpal = { path = "patches/cpal" }

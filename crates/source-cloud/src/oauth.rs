@@ -423,7 +423,7 @@ mod tests {
             scopes: vec!["read".into()],
         };
 
-        let client = reqwest::Client::new();
+        let client = crate::common::build_http_client_for_url(&cfg.token_endpoint).unwrap();
         let tokens = exchange_authorization_code(&client, &cfg, "auth-code", &pkce.code_verifier)
             .await
             .unwrap();

@@ -1,36 +1,344 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/music_models.dart';
 import '../providers/app_providers.dart';
 import '../services/engine_client.dart';
+import '../theme/app_theme.dart';
+import '../widgets/ag_components.dart';
+import '../widgets/artwork_box.dart';
+import 'detail_views.dart';
 
-class PlaylistsView extends ConsumerStatefulWidget {
+/// Opens the Antigravity-styled "新建歌单" dialog.
+Future<MusicPlaylist?> showCreatePlaylistDialog(
+  BuildContext context,
+  OpenMusicEngineClient engine,
+) async {
+  final nameCtrl = TextEditingController();
+  final descCtrl = TextEditingController();
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('新建歌单'),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameCtrl,
+              decoration: const InputDecoration(labelText: '歌单名称'),
+              autofocus: true,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: descCtrl,
+              decoration: const InputDecoration(labelText: '描述 (可选)'),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('创建'),
+        ),
+      ],
+    ),
+  );
+  if (ok == true && nameCtrl.text.trim().isNotEmpty) {
+    return engine.createPlaylist(
+      nameCtrl.text.trim(),
+      description: descCtrl.text.trim().isEmpty ? null : descCtrl.text.trim(),
+    );
+  }
+  return null;
+}
+
+/// Opens the Antigravity-styled "导入 YouTube 公开歌单" dialog.
+Future<MusicPlaylist?> showImportYouTubePlaylistDialog(
+  BuildContext context,
+  OpenMusicEngineClient engine,
+) async {
+  final urlCtrl = TextEditingController();
+  final nameCtrl = TextEditingController();
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('导入 YouTube 公开歌单'),
+      content: SizedBox(
+        width: 380,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: urlCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Playlist URL 或 ID',
+                hintText: 'https://www.youtube.com/playlist?list=...',
+              ),
+              autofocus: true,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: nameCtrl,
+              decoration: const InputDecoration(labelText: '自定义名称 (可选)'),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('导入'),
+        ),
+      ],
+    ),
+  );
+  if (ok == true && urlCtrl.text.trim().isNotEmpty) {
+    try {
+      return await engine.importYouTubePlaylist(
+        urlCtrl.text.trim(),
+        name: nameCtrl.text.trim().isEmpty ? null : nameCtrl.text.trim(),
+      );
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('YouTube 导入失败: $e')),
+        );
+      }
+    }
+  }
+  return null;
+}
+
+/// Opens a bottom sheet letting the user pick a track from the library to add
+/// to [playlist].
+Future<void> showAddTrackToPlaylistPicker(
+  BuildContext context,
+  OpenMusicEngineClient engine,
+  MusicPlaylist playlist,
+) async {
+  final allTracks = engine.tracks;
+  if (allTracks.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('曲库为空，请先扫描音源')),
+    );
+    return;
+  }
+
+  String filterQuery = '';
+  final chosen = await showModalBottomSheet<MusicTrack>(
+    context: context,
+    useRootNavigator: true,
+    backgroundColor: Colors.transparent,
+    isScrollControlled: true,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setSheetState) {
+        final q = filterQuery.trim().toLowerCase();
+        final filtered = q.isEmpty
+            ? allTracks
+            : allTracks.where((t) {
+                return t.title.toLowerCase().contains(q) ||
+                    (t.artist?.toLowerCase().contains(q) ?? false) ||
+                    (t.album?.toLowerCase().contains(q) ?? false);
+              }).toList();
+
+        return Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(ctx).viewInsets.bottom,
+          ),
+          child: FractionallySizedBox(
+            heightFactor: 0.72,
+            child: AgBottomSheetShell(
+              title: '添加曲目',
+              subtitle: '添加到「${playlist.name}」（共 ${allTracks.length} 首可选）',
+              child: Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                    child: TextField(
+                      onChanged: (val) =>
+                          setSheetState(() => filterQuery = val),
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        color: AppColors.textPrimary,
+                      ),
+                      decoration: const InputDecoration(
+                        prefixIcon: Icon(
+                          Icons.search_rounded,
+                          size: 18,
+                          color: AppColors.textTertiary,
+                        ),
+                        hintText: '筛选歌曲、歌手或专辑...',
+                      ),
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  Expanded(
+                    child: filtered.isEmpty
+                        ? const Center(
+                            child: Text(
+                              '无匹配曲目',
+                              style: TextStyle(color: AppColors.textSecondary),
+                            ),
+                          )
+                        : ListView.separated(
+                            itemCount: filtered.length,
+                            separatorBuilder: (_, _) =>
+                                const Divider(height: 1),
+                            itemBuilder: (_, index) {
+                              final t = filtered[index];
+                              return ListTile(
+                                leading: ArtworkBox(
+                                  artworkPath: engine.artworkPathForHash(
+                                    t.artworkHash,
+                                  ),
+                                  seed: t.album ?? t.title,
+                                  size: 40,
+                                  borderRadius: AppRadii.sm,
+                                  isYouTube: engine.isYouTubeTrack(t),
+                                ),
+                                title: Text(
+                                  t.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: Text(
+                                  '${t.artist ?? "未知歌手"} · ${t.compactQualityLabel}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                onTap: () => Navigator.pop(ctx, t),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    ),
+  );
+  if (chosen != null) {
+    await engine.addTrackToPlaylist(playlist.id, chosen.id);
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已添加「${chosen.title}」')),
+      );
+    }
+  }
+}
+
+/// Standalone route wrapper (`/playlists`) delegating to [PlaylistsTabSection].
+class PlaylistsView extends ConsumerWidget {
   const PlaylistsView({super.key});
 
   @override
-  ConsumerState<PlaylistsView> createState() => _PlaylistsViewState();
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Scaffold(
+      backgroundColor: AppColors.canvas,
+      body: SafeArea(
+        bottom: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 16, 4),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '返回',
+                    icon: const Icon(
+                      Icons.arrow_back_ios_new_rounded,
+                      size: 20,
+                      color: AppColors.textPrimary,
+                    ),
+                    onPressed: () {
+                      if (context.canPop()) {
+                        context.pop();
+                      } else {
+                        context.go('/library');
+                      }
+                    },
+                  ),
+                  const Text(
+                    '歌单',
+                    style: TextStyle(
+                      fontSize: 23,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.45,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Expanded(child: PlaylistsTabSection()),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
-class _PlaylistsViewState extends ConsumerState<PlaylistsView> {
+/// Reusable Playlists management section embedded inside [LibraryView] (`歌单` pill).
+///
+/// - On mobile/compact (`< 920px`): clean full-width playlist list pushing into
+///   [PlaylistDetailPage] (`/playlist/:id`) to avoid vertical split crowding.
+/// - On wide desktop (`>= 920px`): sleek master-detail split with inline detail pane.
+class PlaylistsTabSection extends ConsumerStatefulWidget {
+  const PlaylistsTabSection({super.key, this.searchQuery = ''});
+
+  final String searchQuery;
+
+  @override
+  ConsumerState<PlaylistsTabSection> createState() =>
+      _PlaylistsTabSectionState();
+}
+
+class _PlaylistsTabSectionState extends ConsumerState<PlaylistsTabSection> {
   String? _loadedPlaylistId;
 
   @override
   Widget build(BuildContext context) {
     final engine = ref.watch(engineClientProvider);
     final selectedId = ref.watch(selectedPlaylistIdProvider);
-    final isWide = MediaQuery.of(context).size.width >= 720;
+    final isMasterDetail = MediaQuery.of(context).size.width >= 920;
 
     return ListenableBuilder(
       listenable: engine,
       builder: (context, _) {
-        final playlists = engine.playlists;
+        final q = widget.searchQuery.trim().toLowerCase();
+        final playlists = q.isEmpty
+            ? engine.playlists
+            : engine.playlists
+                .where(
+                  (p) =>
+                      p.name.toLowerCase().contains(q) ||
+                      (p.description?.toLowerCase().contains(q) ?? false),
+                )
+                .toList();
+
         final effectiveId = (selectedId != null &&
                 playlists.any((p) => p.id == selectedId))
             ? selectedId
             : (playlists.isNotEmpty ? playlists.first.id : null);
 
-        if (effectiveId != null && _loadedPlaylistId != effectiveId) {
+        if (isMasterDetail &&
+            effectiveId != null &&
+            _loadedPlaylistId != effectiveId) {
           _loadedPlaylistId = effectiveId;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) {
@@ -43,429 +351,248 @@ class _PlaylistsViewState extends ConsumerState<PlaylistsView> {
             .where((p) => p.id == effectiveId)
             .firstOrNull;
 
-        return Padding(
-          padding: EdgeInsets.all(isWide ? 20 : 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Compact action strip
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
-                  Text(
-                    '歌单',
-                    style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const Spacer(),
-                  if (engine.isYouTubeEnabled) ...[
-                    OutlinedButton.icon(
-                      onPressed: () => _showImportYouTubeDialog(context, engine),
-                      icon: const Icon(Icons.smart_display_rounded),
-                      label: const Text('导入 YouTube'),
-                    ),
-                    const SizedBox(width: 8),
-                  ],
                   FilledButton.icon(
-                    onPressed: () => _showCreatePlaylistDialog(context, engine),
-                    icon: const Icon(Icons.add),
+                    onPressed: () async {
+                      final created =
+                          await showCreatePlaylistDialog(context, engine);
+                      if (created != null) {
+                        ref
+                            .read(selectedPlaylistIdProvider.notifier)
+                            .select(created.id);
+                      }
+                    },
+                    icon: const Icon(Icons.add_rounded, size: 17),
                     label: const Text('新建歌单'),
                   ),
+                  if (engine.isYouTubeEnabled)
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final imported = await showImportYouTubePlaylistDialog(
+                          context,
+                          engine,
+                        );
+                        if (imported != null) {
+                          ref
+                              .read(selectedPlaylistIdProvider.notifier)
+                              .select(imported.id);
+                        }
+                      },
+                      icon: const Icon(Icons.smart_display_rounded, size: 17),
+                      label: const Text('导入 YouTube'),
+                    ),
                 ],
               ),
-              const SizedBox(height: 16),
-              Expanded(
-                child: playlists.isEmpty
-                    ? const Center(child: Text('暂无歌单 — 点击右上角“新建歌单”创建'))
-                    : isWide
-                    ? Row(
-                        children: [
-                          SizedBox(
-                            width: 280,
-                            child: _PlaylistListPane(
-                              playlists: playlists,
-                              selectedId: effectiveId,
-                              onSelect: (id) {
-                                ref
-                                    .read(selectedPlaylistIdProvider.notifier)
-                                    .select(id);
-                                engine.loadPlaylistTracks(id);
-                              },
-                              onDelete: (id) => engine.deletePlaylist(id),
+            ),
+            Expanded(
+              child: playlists.isEmpty
+                  ? AgEmptyState(
+                      icon: Icons.queue_music_rounded,
+                      title: q.isEmpty ? '暂无歌单' : '未找到匹配的歌单',
+                      message: q.isEmpty
+                          ? '点击上方“新建歌单”创建你的无损收藏，或导入公开的 YouTube 歌单。'
+                          : '尝试更换关键词，或清空搜索框。',
+                    )
+                  : isMasterDetail
+                      ? Row(
+                          children: [
+                            SizedBox(
+                              width: 310,
+                              child: _PlaylistList(
+                                engine: engine,
+                                playlists: playlists,
+                                selectedId: effectiveId,
+                                isMasterDetail: true,
+                                onSelect: (pl) {
+                                  ref
+                                      .read(selectedPlaylistIdProvider.notifier)
+                                      .select(pl.id);
+                                  engine.loadPlaylistTracks(pl.id);
+                                },
+                              ),
                             ),
-                          ),
-                          const VerticalDivider(width: 24),
-                          Expanded(
-                            child: selectedPlaylist == null
-                                ? const SizedBox.shrink()
-                                : _PlaylistDetailPane(
-                                    engine: engine,
-                                    playlist: selectedPlaylist,
-                                  ),
-                          ),
-                        ],
-                      )
-                    : Column(
-                        children: [
-                          SizedBox(
-                            height: 170,
-                            child: _PlaylistListPane(
-                              playlists: playlists,
-                              selectedId: effectiveId,
-                              onSelect: (id) {
-                                ref
-                                    .read(selectedPlaylistIdProvider.notifier)
-                                    .select(id);
-                                engine.loadPlaylistTracks(id);
-                              },
-                              onDelete: (id) => engine.deletePlaylist(id),
+                            const VerticalDivider(width: 1),
+                            Expanded(
+                              child: selectedPlaylist == null
+                                  ? const SizedBox.shrink()
+                                  : PlaylistDetailBody(
+                                      engine: engine,
+                                      playlist: selectedPlaylist,
+                                      embedded: true,
+                                    ),
                             ),
-                          ),
-                          const Divider(height: 16),
-                          Expanded(
-                            child: selectedPlaylist == null
-                                ? const SizedBox.shrink()
-                                : _PlaylistDetailPane(
-                                    engine: engine,
-                                    playlist: selectedPlaylist,
-                                  ),
-                          ),
-                        ],
-                      ),
-              ),
-            ],
-          ),
+                          ],
+                        )
+                      : _PlaylistList(
+                          engine: engine,
+                          playlists: playlists,
+                          selectedId: null,
+                          isMasterDetail: false,
+                          onSelect: (pl) {
+                            ref
+                                .read(selectedPlaylistIdProvider.notifier)
+                                .select(pl.id);
+                            engine.loadPlaylistTracks(pl.id);
+                            context.push(
+                              '/playlist/${Uri.encodeComponent(pl.id)}',
+                            );
+                          },
+                        ),
+            ),
+          ],
         );
       },
     );
   }
-
-  Future<void> _showCreatePlaylistDialog(
-    BuildContext context,
-    OpenMusicEngineClient engine,
-  ) async {
-    final nameCtrl = TextEditingController();
-    final descCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('新建歌单'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(labelText: '歌单名称'),
-              autofocus: true,
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: descCtrl,
-              decoration: const InputDecoration(labelText: '描述 (可选)'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('创建'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true && nameCtrl.text.trim().isNotEmpty) {
-      final created = await engine.createPlaylist(
-        nameCtrl.text.trim(),
-        description: descCtrl.text.trim().isEmpty ? null : descCtrl.text.trim(),
-      );
-      ref.read(selectedPlaylistIdProvider.notifier).select(created.id);
-    }
-  }
-
-  Future<void> _showImportYouTubeDialog(
-    BuildContext context,
-    OpenMusicEngineClient engine,
-  ) async {
-    final urlCtrl = TextEditingController();
-    final nameCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导入 YouTube 公开歌单'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: urlCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Playlist URL 或 ID',
-                hintText: 'https://www.youtube.com/playlist?list=...',
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: nameCtrl,
-              decoration: const InputDecoration(labelText: '自定义名称 (可选)'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('导入'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true && urlCtrl.text.trim().isNotEmpty) {
-      try {
-        final pl = await engine.importYouTubePlaylist(
-          urlCtrl.text.trim(),
-          name: nameCtrl.text.trim().isEmpty ? null : nameCtrl.text.trim(),
-        );
-        ref.read(selectedPlaylistIdProvider.notifier).select(pl.id);
-      } catch (e) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('YouTube 导入失败: $e')),
-          );
-        }
-      }
-    }
-  }
 }
 
-class _PlaylistListPane extends StatelessWidget {
-  const _PlaylistListPane({
+class _PlaylistList extends StatelessWidget {
+  const _PlaylistList({
+    required this.engine,
     required this.playlists,
     required this.selectedId,
+    required this.isMasterDetail,
     required this.onSelect,
-    required this.onDelete,
-  });
-
-  final List<MusicPlaylist> playlists;
-  final String? selectedId;
-  final ValueChanged<String> onSelect;
-  final ValueChanged<String> onDelete;
-
-  @override
-  Widget build(BuildContext context) {
-    return ListView.builder(
-      itemCount: playlists.length,
-      itemBuilder: (context, index) {
-        final pl = playlists[index];
-        final selected = pl.id == selectedId;
-        return Card(
-          color: selected
-              ? Theme.of(context).colorScheme.primaryContainer.withValues(alpha: 0.3)
-              : null,
-          child: ListTile(
-            selected: selected,
-            leading: Icon(
-              pl.externalId != null
-                  ? Icons.smart_display_rounded
-                  : Icons.queue_music_rounded,
-            ),
-            title: Text(pl.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-            subtitle: pl.description != null
-                ? Text(
-                    pl.description!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  )
-                : null,
-            trailing: IconButton(
-              tooltip: '删除歌单',
-              icon: const Icon(Icons.delete_outline_rounded, size: 20),
-              onPressed: () => onDelete(pl.id),
-            ),
-            onTap: () => onSelect(pl.id),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _PlaylistDetailPane extends StatelessWidget {
-  const _PlaylistDetailPane({
-    required this.engine,
-    required this.playlist,
   });
 
   final OpenMusicEngineClient engine;
-  final MusicPlaylist playlist;
+  final List<MusicPlaylist> playlists;
+  final String? selectedId;
+  final bool isMasterDetail;
+  final ValueChanged<MusicPlaylist> onSelect;
 
   @override
   Widget build(BuildContext context) {
-    final tracks = engine.playlistTracks(playlist.id);
-    final isYouTubePlaylist =
-        playlist.externalId != null && playlist.externalId!.trim().isNotEmpty;
-    final useYouTubeHandoff = isYouTubePlaylist &&
-        engine.youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic;
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 24),
+      itemCount: playlists.length,
+      separatorBuilder: (_, _) => const SizedBox(height: 10),
+      itemBuilder: (context, index) {
+        final pl = playlists[index];
+        final isYt =
+            pl.externalId != null && pl.externalId!.trim().isNotEmpty;
+        final isSelected = isMasterDetail && pl.id == selectedId;
+        final cachedTracks = engine.playlistTracks(pl.id);
+        final subtitle = pl.description ??
+            (isYt ? 'YouTube 歌单 · 本机 YouTube Music 接力' : '本地无损歌单');
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        return Material(
+          color: isSelected ? AppColors.surfaceElevated : AppColors.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppRadii.lg),
+            side: BorderSide(
+              color: isSelected
+                  ? AppColors.accent.withValues(alpha: 0.45)
+                  : AppColors.borderSubtle,
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => onSelect(pl),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
                 children: [
-                  Text(
-                    playlist.name,
-                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                      fontWeight: FontWeight.w700,
+                  ArtworkBox(
+                    artworkPath: engine.artworkPathForHash(pl.artworkHash),
+                    seed: pl.name,
+                    size: 52,
+                    borderRadius: AppRadii.md,
+                    icon: isYt
+                        ? Icons.smart_display_rounded
+                        : Icons.queue_music_rounded,
+                    isYouTube: isYt,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                pl.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.textPrimary,
+                                ),
+                              ),
+                            ),
+                            if (isYt) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: AppColors.youtubeSurface,
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: const Text(
+                                  'YT Music',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.youtubeTint,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          cachedTracks.isNotEmpty
+                              ? '${cachedTracks.length} 首 · $subtitle'
+                              : subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.textSecondary,
+                            fontFeatures: AppTheme.tabularFigures,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  if (playlist.description != null)
-                    Text(
-                      playlist.description!,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    )
-                  else if (useYouTubeHandoff)
-                    Text(
-                      '点击曲目或按钮将交由本机 YouTube Music 播放（使用你的 Premium，不报 403）',
-                      style: Theme.of(context).textTheme.bodySmall,
+                  IconButton(
+                    tooltip: '删除歌单',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(
+                      Icons.delete_outline_rounded,
+                      size: 19,
+                      color: AppColors.textTertiary,
+                    ),
+                    onPressed: () => engine.deletePlaylist(pl.id),
+                  ),
+                  if (!isMasterDetail)
+                    const Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: AppColors.textTertiary,
                     ),
                 ],
               ),
             ),
-            if (!isYouTubePlaylist) ...[
-              OutlinedButton.icon(
-                onPressed: () => _showAddTrackDialog(context, engine, playlist),
-                icon: const Icon(Icons.add),
-                label: const Text('添加曲目'),
-              ),
-              const SizedBox(width: 8),
-            ],
-            if (useYouTubeHandoff)
-              FilledButton.icon(
-                onPressed: () async {
-                  final res = await engine.openYouTubePlaylistInApp(playlist);
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text(res.userNotice)),
-                    );
-                  }
-                },
-                icon: const Icon(Icons.open_in_new_rounded),
-                label: const Text('在 YouTube Music 中播放'),
-              )
-            else
-              FilledButton.icon(
-                onPressed: tracks.isEmpty
-                    ? null
-                    : () => engine.playTrack(
-                          tracks.first,
-                          queue: tracks,
-                          playlistExternalId: playlist.externalId,
-                        ),
-                icon: const Icon(Icons.play_arrow_rounded),
-                label: const Text('播放全部'),
-              ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        const Divider(height: 1),
-        Expanded(
-          child: tracks.isEmpty
-              ? const Center(child: Text('歌单内暂无曲目'))
-              : ListView.separated(
-                  itemCount: tracks.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (context, index) {
-                    final track = tracks[index];
-                    final isYtTrack =
-                        isYouTubePlaylist || engine.isYouTubeTrack(track);
-                    return ListTile(
-                      leading: Text('${index + 1}'),
-                      title: Text(track.title),
-                      subtitle: Text(
-                        isYtTrack &&
-                                engine.youtubePlaybackMode ==
-                                    YouTubePlaybackMode.handoffToYouTubeMusic
-                            ? '${track.artist ?? "Unknown"} · 本机 YouTube Music'
-                            : '${track.artist ?? "Unknown"} · ${track.audioQualityLabel}',
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (isYtTrack)
-                            IconButton(
-                              tooltip: '在 YouTube Music 中打开',
-                              icon: const Icon(Icons.open_in_new_rounded, size: 20),
-                              onPressed: () async {
-                                final res = await engine.openYouTubeTrackInApp(
-                                  track,
-                                  playlistExternalId: playlist.externalId,
-                                );
-                                if (context.mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(content: Text(res.userNotice)),
-                                  );
-                                }
-                              },
-                            ),
-                          IconButton(
-                            tooltip: '从歌单移除',
-                            icon: const Icon(Icons.remove_circle_outline_rounded),
-                            onPressed: () =>
-                                engine.removeTrackFromPlaylist(playlist.id, index),
-                          ),
-                        ],
-                      ),
-                      onTap: () => engine.playTrack(
-                        track,
-                        queue: tracks,
-                        playlistExternalId: playlist.externalId,
-                      ),
-                    );
-                  },
-                ),
-        ),
-      ],
+          ),
+        );
+      },
     );
-  }
-
-  Future<void> _showAddTrackDialog(
-    BuildContext context,
-    OpenMusicEngineClient engine,
-    MusicPlaylist playlist,
-  ) async {
-    final allTracks = engine.tracks;
-    if (allTracks.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('曲库为空，请先扫描音源')),
-      );
-      return;
-    }
-
-    final chosen = await showDialog<MusicTrack>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: Text('向 “${playlist.name}” 添加曲目'),
-        children: allTracks
-            .take(50)
-            .map(
-              (t) => SimpleDialogOption(
-                onPressed: () => Navigator.pop(ctx, t),
-                child: Text('${t.title} — ${t.artist ?? "Unknown"}'),
-              ),
-            )
-            .toList(),
-      ),
-    );
-    if (chosen != null) {
-      await engine.addTrackToPlaylist(playlist.id, chosen.id);
-    }
   }
 }

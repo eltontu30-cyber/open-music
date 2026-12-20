@@ -1,8 +1,8 @@
 //! S3-compatible object storage `FileSystemSource` with pure-Rust AWS SigV4 (HMAC-SHA256).
 
 use crate::common::{
-    aws_uri_encode, basename, build_http_client, normalize_logical_path, parse_range_response,
-    parse_rfc3339_timestamp,
+    aws_uri_encode, basename, build_direct_http_client, build_http_client, is_local_or_private_url,
+    normalize_logical_path, parse_range_response, parse_rfc3339_timestamp,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -99,13 +99,19 @@ impl S3Source {
             .trim_matches('/')
             .to_string();
 
+        let client = if is_local_or_private_url(&endpoint_url) {
+            build_direct_http_client()?
+        } else {
+            build_http_client()?
+        };
+
         Ok(Self {
             id,
             config,
             endpoint_url,
             base_prefix,
             tokens,
-            client: build_http_client()?,
+            client,
         })
     }
 

@@ -34,3 +34,53 @@ final selectedPlaylistIdProvider =
     NotifierProvider<SelectedPlaylistNotifier, String?>(
   SelectedPlaylistNotifier.new,
 );
+
+/// Filter pill choices on the YouTube Music-inspired Home screen.
+enum HomeFilter {
+  all('全部'),
+  hiRes('Hi-Res 无损'),
+  local('本地'),
+  webdav('WebDAV'),
+  cloud('云盘'),
+  youtube('YouTube');
+
+  const HomeFilter(this.label);
+  final String label;
+}
+
+class HomeFilterNotifier extends Notifier<HomeFilter> {
+  @override
+  HomeFilter build() => HomeFilter.all;
+
+  void select(HomeFilter filter) {
+    state = filter;
+  }
+}
+
+final homeFilterProvider =
+    NotifierProvider<HomeFilterNotifier, HomeFilter>(HomeFilterNotifier.new);
+
+/// Unified Library horizontal category pills (Songs / Playlists / Albums / Singers).
+enum LibraryCategory {
+  tracks('歌曲'),
+  playlists('歌单'),
+  albums('专辑'),
+  singers('歌手');
+
+  const LibraryCategory(this.label);
+  final String label;
+}
+
+class LibraryCategoryNotifier extends Notifier<LibraryCategory> {
+  @override
+  LibraryCategory build() => LibraryCategory.tracks;
+
+  void select(LibraryCategory category) {
+    state = category;
+  }
+}
+
+final libraryCategoryProvider =
+    NotifierProvider<LibraryCategoryNotifier, LibraryCategory>(
+  LibraryCategoryNotifier.new,
+);

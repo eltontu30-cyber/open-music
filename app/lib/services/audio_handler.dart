@@ -6,21 +6,74 @@ import 'package:flutter/foundation.dart';
 
 import '../models/music_models.dart' as models;
 import 'engine_client.dart';
-import 'oauth_bridge.dart';
 
 /// OS media session & mobile background audio bridge (`audio_service`).
 ///
-/// Forwards OS transport controls (`play`, `pause`, `stop`, `seek`,
-/// `skipToNext`, `skipToPrevious`) to [OpenMusicEngineClient] and mirrors
-/// [PlaybackSnapshot] updates to `playbackState` and `mediaItem`.
+/// Forwards OS / Lock Screen / AirPods / Bluetooth headphone transport controls
+/// (`play`, `pause`, `stop`, `seek`, `fastForward`, `rewind`, `skipToNext`,
+/// `skipToPrevious`) to [OpenMusicEngineClient] and mirrors [PlaybackSnapshot]
+/// updates to `playbackState` and `mediaItem`.
 class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
   OpenMusicAudioHandler(this.engine) {
     engine.addListener(_syncFromEngine);
+    _registerSystemLifecycleCallbacks();
     _syncFromEngine();
   }
 
   final OpenMusicEngineClient engine;
   bool _disposed = false;
+  bool _pausedByInterruption = false;
+
+  void _registerSystemLifecycleCallbacks() {
+    engine.systemAudio.registerLifecycleCallbacks(
+      onInterruptionBegan: _handleInterruptionBegan,
+      onInterruptionEnded: _handleInterruptionEnded,
+      onRouteUnavailable: _handleRouteUnavailable,
+      onMediaServicesReset: _handleMediaServicesReset,
+    );
+  }
+
+  void _handleInterruptionBegan() {
+    if (_disposed) return;
+    if (engine.playback.state == models.PlaybackState.playing ||
+        engine.playback.state == models.PlaybackState.buffering) {
+      _pausedByInterruption = true;
+      unawaited(engine.pause());
+    }
+  }
+
+  void _handleInterruptionEnded(bool shouldResume) {
+    if (_disposed) return;
+    final resume = shouldResume && _pausedByInterruption;
+    _pausedByInterruption = false;
+    if (resume) {
+      unawaited(_resumeAfterInterruption());
+    }
+  }
+
+  Future<void> _resumeAfterInterruption() async {
+    await engine.systemAudio.configureAudioSession();
+    if (!_disposed && engine.playback.state == models.PlaybackState.paused) {
+      await engine.resume();
+    }
+  }
+
+  void _handleRouteUnavailable() {
+    if (_disposed) return;
+    _pausedByInterruption = false;
+    if (engine.playback.state == models.PlaybackState.playing ||
+        engine.playback.state == models.PlaybackState.buffering) {
+      unawaited(engine.pause());
+    }
+  }
+
+  void _handleMediaServicesReset() {
+    if (_disposed) return;
+    unawaited(() async {
+      await engine.systemAudio.configureAudioSession();
+      await engine.refreshSystemAudioState();
+    }());
+  }
 
   void _syncFromEngine() {
     if (_disposed) return;
@@ -63,17 +116,25 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
           MediaControl.stop,
         ],
         systemActions: const {
+          MediaAction.play,
+          MediaAction.pause,
+          MediaAction.playPause,
+          MediaAction.stop,
           MediaAction.seek,
           MediaAction.seekForward,
           MediaAction.seekBackward,
+          MediaAction.fastForward,
+          MediaAction.rewind,
           MediaAction.skipToNext,
           MediaAction.skipToPrevious,
+          MediaAction.setSpeed,
         },
         androidCompactActionIndices: const [0, 1, 2],
         processingState: _mapProcessingState(snap.state),
         playing: isPlaying,
         updatePosition: Duration(milliseconds: snap.positionMs),
         bufferedPosition: _estimateBufferedPosition(snap),
+        speed: snap.playbackSpeed,
       ),
     );
   }
@@ -103,20 +164,36 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
 
   @override
   Future<void> play() async {
-    if (engine.playback.state != models.PlaybackState.playing) {
+    _pausedByInterruption = false;
+    await engine.systemAudio.configureAudioSession();
+    final snap = engine.playback;
+    if (snap.state == models.PlaybackState.playing) return;
+
+    if (snap.state == models.PlaybackState.paused) {
       await engine.resume();
+      return;
+    }
+    if (snap.currentTrack != null) {
+      await engine.playTrack(snap.currentTrack!);
+      return;
+    }
+    if (engine.tracks.isNotEmpty) {
+      await engine.playTrack(engine.tracks.first, queue: engine.tracks);
     }
   }
 
   @override
   Future<void> pause() async {
-    if (engine.playback.state == models.PlaybackState.playing) {
+    _pausedByInterruption = false;
+    if (engine.playback.state == models.PlaybackState.playing ||
+        engine.playback.state == models.PlaybackState.buffering) {
       await engine.pause();
     }
   }
 
   @override
   Future<void> stop() async {
+    _pausedByInterruption = false;
     await engine.stop();
     await super.stop();
   }
@@ -127,13 +204,36 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   @override
+  Future<void> fastForward() async {
+    final snap = engine.playback;
+    final maxMs = snap.durationMs > 0 ? snap.durationMs : snap.positionMs + 15000;
+    final target = (snap.positionMs + 15000).clamp(0, maxMs);
+    await engine.seekMs(target);
+  }
+
+  @override
+  Future<void> rewind() async {
+    final target = (engine.playback.positionMs - 15000).clamp(0, 1 << 30);
+    await engine.seekMs(target);
+  }
+
+  @override
   Future<void> skipToNext() async {
+    _pausedByInterruption = false;
+    await engine.systemAudio.configureAudioSession();
     await engine.nextTrack();
   }
 
   @override
   Future<void> skipToPrevious() async {
+    _pausedByInterruption = false;
+    await engine.systemAudio.configureAudioSession();
     await engine.previousTrack();
+  }
+
+  @override
+  Future<void> setSpeed(double speed) async {
+    await engine.setPlaybackSpeed(speed);
   }
 
   Future<void> disposeHandler() async {
@@ -148,21 +248,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
 Future<OpenMusicAudioHandler> initOpenMusicAudioHandler(
   OpenMusicEngineClient engine,
 ) async {
-  if (!kIsWeb && Platform.isIOS) {
-    await IosNativeBridge.configureAudioSession();
-    IosNativeBridge.registerAudioLifecycleCallbacks(
-      onInterruptionBegan: () {
-        if (engine.playback.state == models.PlaybackState.playing) {
-          unawaited(engine.pause());
-        }
-      },
-      onRouteUnavailable: () {
-        if (engine.playback.state == models.PlaybackState.playing) {
-          unawaited(engine.pause());
-        }
-      },
-    );
-  }
+  await engine.systemAudio.configureAudioSession();
 
   final supportedPlatform = !kIsWeb &&
       (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);

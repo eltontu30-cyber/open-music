@@ -141,12 +141,15 @@ dependencies = [
  "cpal",
  "parking_lot",
  "ringbuf",
+ "rubato",
+ "serde",
  "source-local",
  "stream-cache",
  "symphonia",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -471,8 +474,6 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.15.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "873dab07c8f743075e57f524c583985fbaf745602acbe916a01539364369a779"
 dependencies = [
  "alsa",
  "core-foundation-sys",
@@ -677,6 +678,7 @@ version = "0.1.0"
 dependencies = [
  "audio-engine",
  "axum",
+ "blake3",
  "chrono",
  "core-model",
  "flutter_rust_bridge",
@@ -1405,12 +1407,17 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "metadata-scanner"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "blake3",
+ "bytes",
  "chrono",
  "core-model",
  "lofty",
+ "parking_lot",
  "source-local",
  "storage-db",
  "stream-cache",
+ "symphonia",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1504,6 +1511,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -1902,6 +1918,16 @@ dependencies = [
  "crossbeam-utils",
  "portable-atomic",
  "portable-atomic-util",
+]
+
+[[package]]
+name = "rubato"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5258099699851cfd0082aeb645feb9c084d9a5e1f1b8d5372086b989fc5e56a1"
+dependencies = [
+ "num-integer",
+ "num-traits",
 ]
 
 [[package]]

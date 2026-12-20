@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:open_music/models/music_models.dart';
 import 'package:open_music/services/engine_client.dart';
 import 'package:path/path.dart' as p;
 
@@ -84,6 +85,47 @@ void main() {
 
       await client.setQueue(client.tracks, startIndex: 0);
       expect(client.playback.queue.tracks.length, 1);
+
+      // Phase 3A native FFI DSP, queue & context persistence smoke checks
+      await client.setReplayGainConfig(
+        const ReplayGainConfig(
+          mode: ReplayGainMode.track,
+          preampDb: 1.0,
+          fallbackPreampDb: -4.0,
+          preventClipping: true,
+        ),
+      );
+      expect(client.playback.dsp.replayGain.mode, ReplayGainMode.track);
+
+      await client.selectEqPreset('bass_boost');
+      expect(client.playback.dsp.equalizer.enabled, isTrue);
+      expect(client.playback.dsp.activePresetId, 'bass_boost');
+
+      await client.setEqualizerConfig(
+        client.playback.dsp.equalizer.copyWith(balance: -0.25),
+      );
+      expect(client.playback.dsp.equalizer.balance, closeTo(-0.25, 1e-5));
+
+      await client.setPlaybackSpeed(1.25);
+      expect(client.playback.playbackSpeed, closeTo(1.25, 1e-5));
+
+      final smokeTrack = client.tracks.first;
+      await client.playNext(smokeTrack);
+      expect(client.playback.queue.tracks.length, 2);
+      await client.enqueueTrack(smokeTrack);
+      expect(client.playback.queue.tracks.length, 3);
+      await client.setPlaybackContext(
+        const PlaybackContext(
+          type: 'playlist',
+          id: 'pl-smoke',
+          label: 'Smoke Playlist',
+        ),
+      );
+      expect(client.playback.context?.label, 'Smoke Playlist');
+      await client.persistSessionNow();
+      await client.clearQueue();
+      expect(client.playback.queue.tracks, isEmpty);
+      expect(client.playback.context, isNull);
 
       await client.deleteSource(client.sources.first.id);
       expect(client.tracks, isEmpty);

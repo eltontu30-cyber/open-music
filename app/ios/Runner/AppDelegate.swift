@@ -1,6 +1,8 @@
 import AVFoundation
+import AVKit
 import AuthenticationServices
 import Flutter
+import MediaPlayer
 import Security
 import UIKit
 
@@ -14,6 +16,9 @@ import UIKit
   private var nativeChannel: FlutterMethodChannel?
   private var activeAuthSession: ASWebAuthenticationSession?
   private var audioObserversRegistered = false
+  private var outputVolumeObserver: NSKeyValueObservation?
+  private var hiddenVolumeView: MPVolumeView?
+  private var hiddenRoutePickerView: AVRoutePickerView?
 
   override func application(
     _ application: UIApplication,
@@ -106,7 +111,37 @@ import UIKit
 
     case "configureAudioSession":
       configurePlaybackAudioSession()
+      startObservingOutputVolume()
       result(nil)
+
+    case "getSystemVolume":
+      result(Double(AVAudioSession.sharedInstance().outputVolume))
+
+    case "setSystemVolume":
+      guard
+        let args = call.arguments as? [String: Any],
+        let volume = (args["volume"] as? NSNumber)?.doubleValue
+      else {
+        result(
+          FlutterError(
+            code: "INVALID_ARGS",
+            message: "setSystemVolume requires numeric volume",
+            details: nil
+          )
+        )
+        return
+      }
+      setSystemVolume(Float(volume))
+      result(nil)
+
+    case "getAudioRoute":
+      result(currentAudioRoutePayload())
+
+    case "showAudioRoutePicker":
+      DispatchQueue.main.async { [weak self] in
+        let shown = self?.presentAudioRoutePicker() ?? false
+        result(shown)
+      }
 
     default:
       result(FlutterMethodNotImplemented)
@@ -190,28 +225,37 @@ import UIKit
     }
   }
 
-  func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+  private func activeKeyWindow() -> UIWindow? {
     let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
     let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-
-    if let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) {
-      return keyWindow
-    }
-    if let firstWindow = activeScene?.windows.first {
-      return firstWindow
-    }
-    return ASPresentationAnchor()
+    return activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
   }
 
-  // MARK: - AVAudioSession (Background & Lock-Screen Lossless Playback)
+  func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+    return activeKeyWindow() ?? ASPresentationAnchor()
+  }
+
+  // MARK: - AVAudioSession, AirPods & System Volume Sync
 
   private func configurePlaybackAudioSession() {
     let session = AVAudioSession.sharedInstance()
     do {
-      try session.setCategory(.playback, mode: .default, options: [])
+      // .longFormAudio enables AirPods Automatic Switching, AirPlay 2 handoff,
+      // and Bluetooth A2DP high-quality stereo playback (never HFP telephony mono).
+      try session.setCategory(
+        .playback,
+        mode: .default,
+        policy: .longFormAudio,
+        options: []
+      )
       try session.setActive(true)
     } catch {
-      NSLog("[OpenMusic] Failed to configure AVAudioSession: %@", error.localizedDescription)
+      do {
+        try session.setCategory(.playback, mode: .default, options: [])
+        try session.setActive(true)
+      } catch {
+        NSLog("[OpenMusic] Failed to configure AVAudioSession: %@", error.localizedDescription)
+      }
     }
   }
 
@@ -219,18 +263,170 @@ import UIKit
     guard !audioObserversRegistered else { return }
     audioObserversRegistered = true
 
+    let session = AVAudioSession.sharedInstance()
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(handleAudioSessionInterruption(_:)),
       name: AVAudioSession.interruptionNotification,
-      object: AVAudioSession.sharedInstance()
+      object: session
     )
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(handleAudioSessionRouteChange(_:)),
       name: AVAudioSession.routeChangeNotification,
-      object: AVAudioSession.sharedInstance()
+      object: session
     )
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleMediaServicesWereReset(_:)),
+      name: AVAudioSession.mediaServicesWereResetNotification,
+      object: session
+    )
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleApplicationDidBecomeActive(_:)),
+      name: UIApplication.didBecomeActiveNotification,
+      object: nil
+    )
+
+    startObservingOutputVolume()
+  }
+
+  private func startObservingOutputVolume() {
+    outputVolumeObserver?.invalidate()
+    let session = AVAudioSession.sharedInstance()
+    outputVolumeObserver = session.observe(\.outputVolume, options: [.initial, .new]) {
+      [weak self] session, change in
+      let vol = change.newValue ?? session.outputVolume
+      self?.emitSystemVolume(vol)
+    }
+  }
+
+  private func emitSystemVolume(_ volume: Float) {
+    let clamped = Double(max(0.0, min(1.0, volume)))
+    DispatchQueue.main.async { [weak self] in
+      self?.nativeChannel?.invokeMethod("onSystemVolumeChanged", arguments: clamped)
+    }
+  }
+
+  private func emitAudioRouteChanged() {
+    let route = currentAudioRoutePayload()
+    let volume = Double(max(0.0, min(1.0, AVAudioSession.sharedInstance().outputVolume)))
+    DispatchQueue.main.async { [weak self] in
+      self?.nativeChannel?.invokeMethod(
+        "onAudioRouteChanged",
+        arguments: [
+          "route": route,
+          "volume": volume,
+        ]
+      )
+    }
+  }
+
+  private func ensureHiddenVolumeView() -> MPVolumeView {
+    if let existing = hiddenVolumeView {
+      if existing.superview == nil, let window = activeKeyWindow() {
+        window.addSubview(existing)
+      }
+      return existing
+    }
+    let volumeView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 120, height: 40))
+    // Keep hidden so native iOS volume HUD continues showing on AirPods stem swipes & side buttons.
+    volumeView.isHidden = true
+    volumeView.isUserInteractionEnabled = false
+    if let window = activeKeyWindow() {
+      window.addSubview(volumeView)
+    }
+    hiddenVolumeView = volumeView
+    return volumeView
+  }
+
+  private func setSystemVolume(_ volume: Float) {
+    let clamped = max(0.0, min(1.0, volume))
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      let volumeView = self.ensureHiddenVolumeView()
+      guard let slider = volumeView.subviews.first(where: { $0 is UISlider }) as? UISlider else {
+        return
+      }
+      slider.setValue(clamped, animated: false)
+      slider.sendActions(for: .valueChanged)
+      slider.sendActions(for: .touchUpInside)
+    }
+  }
+
+  private func presentAudioRoutePicker() -> Bool {
+    guard let window = activeKeyWindow() else { return false }
+    let picker: AVRoutePickerView
+    if let existing = hiddenRoutePickerView {
+      picker = existing
+      if picker.superview == nil {
+        window.addSubview(picker)
+      }
+    } else {
+      picker = AVRoutePickerView(frame: CGRect(x: -2000, y: -2000, width: 44, height: 44))
+      picker.isHidden = true
+      picker.prioritizesVideoDevices = false
+      window.addSubview(picker)
+      hiddenRoutePickerView = picker
+    }
+    guard let button = picker.subviews.first(where: { $0 is UIButton }) as? UIButton else {
+      return false
+    }
+    button.sendActions(for: .touchUpInside)
+    return true
+  }
+
+  private func currentAudioRoutePayload() -> [String: Any] {
+    let session = AVAudioSession.sharedInstance()
+    guard let output = session.currentRoute.outputs.first else {
+      return [
+        "name": "iPhone",
+        "type": "speaker",
+        "isExternal": false,
+        "isBluetooth": false,
+        "isAirPods": false,
+      ]
+    }
+
+    let portName = output.portName
+    let lowerName = portName.lowercased()
+    let isAirPods = lowerName.contains("airpods")
+    let mappedType: String
+    var isExternal = false
+    var isBluetooth = false
+
+    switch output.portType {
+    case .bluetoothA2DP, .bluetoothLE, .bluetoothHFP:
+      isExternal = true
+      isBluetooth = true
+      mappedType = isAirPods ? "airpods" : "bluetooth"
+    case .headphones:
+      isExternal = true
+      mappedType = "headphones"
+    case .airPlay:
+      isExternal = true
+      mappedType = "airplay"
+    case .usbAudio:
+      isExternal = true
+      mappedType = "usb_audio"
+    case .carAudio:
+      isExternal = true
+      mappedType = "car_audio"
+    case .builtInSpeaker, .builtInReceiver:
+      mappedType = "speaker"
+    default:
+      isExternal = output.portType != .builtInSpeaker && output.portType != .builtInReceiver
+      mappedType = isAirPods ? "airpods" : "unknown"
+    }
+
+    return [
+      "name": portName,
+      "type": mappedType,
+      "isExternal": isExternal,
+      "isBluetooth": isBluetooth,
+      "isAirPods": isAirPods,
+    ]
   }
 
   @objc private func handleAudioSessionInterruption(_ notification: Notification) {
@@ -244,15 +440,28 @@ import UIKit
 
     switch type {
     case .began:
+      if let reasonRaw = userInfo[AVAudioSessionInterruptionReasonKey] as? UInt,
+        AVAudioSession.InterruptionReason(rawValue: reasonRaw) == .appWasSuspended
+      {
+        return
+      }
       DispatchQueue.main.async { [weak self] in
         self?.nativeChannel?.invokeMethod("onAudioInterruptionBegan", arguments: nil)
       }
     case .ended:
+      var shouldResume = false
       if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
         let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-        if options.contains(.shouldResume) {
-          configurePlaybackAudioSession()
-        }
+        shouldResume = options.contains(.shouldResume)
+      }
+      if shouldResume {
+        configurePlaybackAudioSession()
+      }
+      DispatchQueue.main.async { [weak self] in
+        self?.nativeChannel?.invokeMethod(
+          "onAudioInterruptionEnded",
+          arguments: ["shouldResume": shouldResume]
+        )
       }
     @unknown default:
       break
@@ -273,6 +482,23 @@ import UIKit
         self?.nativeChannel?.invokeMethod("onAudioRouteUnavailable", arguments: nil)
       }
     }
+
+    // iOS tracks system volume independently per output device (Speaker vs AirPods vs Headphones).
+    emitAudioRouteChanged()
+  }
+
+  @objc private func handleMediaServicesWereReset(_ notification: Notification) {
+    configurePlaybackAudioSession()
+    startObservingOutputVolume()
+    DispatchQueue.main.async { [weak self] in
+      self?.nativeChannel?.invokeMethod("onAudioMediaServicesReset", arguments: nil)
+    }
+    emitAudioRouteChanged()
+  }
+
+  @objc private func handleApplicationDidBecomeActive(_ notification: Notification) {
+    _ = ensureHiddenVolumeView()
+    emitAudioRouteChanged()
   }
 
   // MARK: - iOS Keychain (Encrypted Token Vault)

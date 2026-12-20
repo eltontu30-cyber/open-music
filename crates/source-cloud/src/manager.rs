@@ -1,5 +1,6 @@
 //! In-memory `TokenProvider` with secure-storage hydration hooks and PKCE session manager.
 
+use crate::common::is_local_or_private_url_str;
 use crate::oauth::{
     build_authorize_url, exchange_authorization_code, generate_oauth_state, generate_pkce,
     refresh_oauth_token, OAuthConfig, OAuthTokens,
@@ -33,6 +34,7 @@ pub struct InMemoryTokenProvider {
     on_token_refreshed: RwLock<Option<TokenRefreshCallback>>,
     refresh_lock: tokio::sync::Mutex<()>,
     client: reqwest::Client,
+    direct_client: reqwest::Client,
 }
 
 impl Default for InMemoryTokenProvider {
@@ -43,11 +45,16 @@ impl Default for InMemoryTokenProvider {
 
 impl InMemoryTokenProvider {
     pub fn new() -> Self {
+        let direct_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_default();
         Self {
             entries: RwLock::new(HashMap::new()),
             on_token_refreshed: RwLock::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
             client: reqwest::Client::new(),
+            direct_client,
         }
     }
 
@@ -170,7 +177,12 @@ impl TokenProvider for InMemoryTokenProvider {
             ))
         })?;
 
-        let new_tokens = refresh_oauth_token(&self.client, &cfg, &refresh_token).await?;
+        let http_client = if is_local_or_private_url_str(&cfg.token_endpoint) {
+            &self.direct_client
+        } else {
+            &self.client
+        };
+        let new_tokens = refresh_oauth_token(http_client, &cfg, &refresh_token).await?;
         let new_access = new_tokens.access_token.clone();
         let updated_entry = TokenEntry::OAuth(TokenBundle {
             tokens: new_tokens,
@@ -220,14 +232,20 @@ pub struct CloudAuthManager {
     sessions: RwLock<HashMap<String, PendingPkceSession>>,
     tokens: Arc<InMemoryTokenProvider>,
     client: reqwest::Client,
+    direct_client: reqwest::Client,
 }
 
 impl CloudAuthManager {
     pub fn new(tokens: Arc<InMemoryTokenProvider>) -> Self {
+        let direct_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_default();
         Self {
             sessions: RwLock::new(HashMap::new()),
             tokens,
             client: reqwest::Client::new(),
+            direct_client,
         }
     }
 
@@ -306,8 +324,13 @@ impl CloudAuthManager {
             return Err(SourceError::Auth("OAuth state mismatch".into()));
         }
 
+        let http_client = if is_local_or_private_url_str(&pending.oauth_config.token_endpoint) {
+            &self.direct_client
+        } else {
+            &self.client
+        };
         let tokens = exchange_authorization_code(
-            &self.client,
+            http_client,
             &pending.oauth_config,
             code,
             &pending.code_verifier,

@@ -76,7 +76,8 @@ pub enum CacheError {
 // ============================================================================
 
 struct ChunkState {
-    present: Vec<bool>,
+    /// Maps logical `chunk_idx` to its physical slot index in the compact cache file.
+    slots: Vec<Option<u64>>,
     in_flight: HashMap<usize, Arc<tokio::sync::Notify>>,
     prefetch_cancel: CancellationToken,
     cached_bytes: u64,
@@ -122,6 +123,7 @@ pub struct ChunkedStreamCache {
     cache_path: PathBuf,
     file: Mutex<File>,
     state: Mutex<ChunkState>,
+    next_slot: AtomicU64,
     cached_bytes_atomic: AtomicU64,
 }
 
@@ -142,9 +144,8 @@ impl ChunkedStreamCache {
             .create(true)
             .read(true)
             .write(true)
-            .truncate(false)
+            .truncate(true)
             .open(&cache_path)?;
-        file.set_len(total_size)?;
 
         let num_chunks = if total_size == 0 {
             0
@@ -161,11 +162,12 @@ impl ChunkedStreamCache {
             cache_path,
             file: Mutex::new(file),
             state: Mutex::new(ChunkState {
-                present: vec![false; num_chunks],
+                slots: vec![None; num_chunks],
                 in_flight: HashMap::new(),
                 prefetch_cancel: CancellationToken::new(),
                 cached_bytes: 0,
             }),
+            next_slot: AtomicU64::new(0),
             cached_bytes_atomic: AtomicU64::new(0),
         }))
     }
@@ -184,7 +186,7 @@ impl ChunkedStreamCache {
 
     pub fn is_complete(&self) -> bool {
         let st = self.state.lock();
-        st.present.iter().all(|&b| b)
+        st.slots.iter().all(Option::is_some)
     }
 
     /// Cancel any in-flight sequential prefetches (called on Seek).
@@ -199,10 +201,10 @@ impl ChunkedStreamCache {
         loop {
             let notify_opt = {
                 let mut st = self.state.lock();
-                if chunk_idx >= st.present.len() {
+                if chunk_idx >= st.slots.len() {
                     return Ok(());
                 }
-                if st.present[chunk_idx] {
+                if st.slots[chunk_idx].is_some() {
                     return Ok(());
                 }
                 if let Some(existing) = st.in_flight.get(&chunk_idx) {
@@ -233,15 +235,17 @@ impl ChunkedStreamCache {
             .await?;
 
             let written_len = data.len() as u64;
+            let slot = self.next_slot.fetch_add(1, Ordering::SeqCst);
+            let phys_offset = slot * (self.chunk_size as u64);
             {
                 let mut f = self.file.lock();
-                f.seek(SeekFrom::Start(offset))?;
+                f.seek(SeekFrom::Start(phys_offset))?;
                 f.write_all(&data)?;
             }
             {
                 let mut st = self.state.lock();
-                if !st.present[chunk_idx] {
-                    st.present[chunk_idx] = true;
+                if st.slots[chunk_idx].is_none() {
+                    st.slots[chunk_idx] = Some(slot);
                     st.cached_bytes += written_len;
                     self.cached_bytes_atomic
                         .store(st.cached_bytes, Ordering::Relaxed);
@@ -262,7 +266,7 @@ impl ChunkedStreamCache {
         }
         let (cancel, total_chunks) = {
             let st = self.state.lock();
-            (st.prefetch_cancel.clone(), st.present.len())
+            (st.prefetch_cancel.clone(), st.slots.len())
         };
         let end_chunk = (start_chunk + self.prefetch_count).min(total_chunks);
         if start_chunk >= end_chunk {
@@ -274,7 +278,7 @@ impl ChunkedStreamCache {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let already = { this.state.lock().present[idx] };
+                let already = { this.state.lock().slots[idx].is_some() };
                 if already {
                     continue;
                 }
@@ -297,16 +301,40 @@ impl ChunkedStreamCache {
             return Ok(0);
         }
         let to_read = (buf.len() as u64).min(self.total_size - offset) as usize;
-        let first_chunk = (offset / (self.chunk_size as u64)) as usize;
-        let last_chunk = ((offset + to_read as u64 - 1) / (self.chunk_size as u64)) as usize;
+        let chunk_size_u64 = self.chunk_size as u64;
+        let first_chunk = (offset / chunk_size_u64) as usize;
+        let last_chunk = ((offset + to_read as u64 - 1) / chunk_size_u64) as usize;
 
         for idx in first_chunk..=last_chunk {
             self.ensure_chunk(idx).await?;
         }
 
+        let mut plan: Vec<(u64, usize)> = Vec::with_capacity(last_chunk - first_chunk + 1);
+        {
+            let st = self.state.lock();
+            let mut cur_offset = offset;
+            let mut remaining = to_read;
+            while remaining > 0 {
+                let chunk_idx = (cur_offset / chunk_size_u64) as usize;
+                let in_chunk = (cur_offset % chunk_size_u64) as usize;
+                let take = (self.chunk_size - in_chunk).min(remaining);
+                let slot = st.slots[chunk_idx].ok_or_else(|| {
+                    io::Error::other(format!("chunk {chunk_idx} missing after ensure_chunk"))
+                })?;
+                let phys_off = slot * chunk_size_u64 + (in_chunk as u64);
+                plan.push((phys_off, take));
+                cur_offset += take as u64;
+                remaining -= take;
+            }
+        }
+
         let mut f = self.file.lock();
-        f.seek(SeekFrom::Start(offset))?;
-        f.read_exact(&mut buf[..to_read])?;
+        let mut copied = 0usize;
+        for (phys_off, take) in plan {
+            f.seek(SeekFrom::Start(phys_off))?;
+            f.read_exact(&mut buf[copied..copied + take])?;
+            copied += take;
+        }
         Ok(to_read)
     }
 }
@@ -317,11 +345,21 @@ pub struct CachedStreamReader {
     cache: Arc<ChunkedStreamCache>,
     rt: Handle,
     pos: u64,
+    cancel: CancellationToken,
 }
 
 impl CachedStreamReader {
     pub fn new(cache: Arc<ChunkedStreamCache>, rt: Handle) -> Self {
-        Self { cache, rt, pos: 0 }
+        Self {
+            cache,
+            rt,
+            pos: 0,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
     }
 
     pub fn cache(&self) -> &Arc<ChunkedStreamCache> {
@@ -335,13 +373,30 @@ impl CachedStreamReader {
 
 impl Read for CachedStreamReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self
-            .rt
-            .block_on(self.cache.read_at(self.pos, buf))
-            .map_err(io::Error::other)?;
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "stream reader cancelled",
+            ));
+        }
+        let cancel = self.cancel.clone();
+        let cache = &self.cache;
+        let pos = self.pos;
+        let n = self.rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stream reader cancelled",
+                )),
+                res = cache.read_at(pos, buf) => res.map_err(io::Error::other),
+            }
+        })?;
         self.pos += n as u64;
-        let next_chunk = (self.pos / (self.cache.chunk_size as u64)) as usize + 1;
-        self.cache.trigger_prefetch(next_chunk, &self.rt);
+        if !self.cancel.is_cancelled() {
+            let next_chunk = (self.pos / (self.cache.chunk_size as u64)) as usize + 1;
+            self.cache.trigger_prefetch(next_chunk, &self.rt);
+        }
         Ok(n)
     }
 }
@@ -399,13 +454,17 @@ impl SparseRangeReader {
             remote_key,
             total_size,
             page_size: DEFAULT_SPARSE_PAGE_SIZE,
-            max_pages: 16,
+            max_pages: 32,
             rt,
             pos: 0,
             pages: HashMap::new(),
             lru: VecDeque::new(),
             bytes_fetched: 0,
         }
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        self.total_size
     }
 
     pub fn bytes_fetched(&self) -> u64 {
@@ -800,14 +859,14 @@ mod tests {
         assert_eq!(n, 16 * 1024);
         assert_eq!(buf, payload[..16 * 1024]);
         assert_eq!(source.calls.load(Ordering::SeqCst), 4);
-        assert!(cache.state.lock().present[0]);
+        assert!(cache.state.lock().slots[0].is_some());
 
         // Second read must hit cache with zero additional source calls.
         let mut buf2 = vec![0u8; 16 * 1024];
         cache.read_at(0, &mut buf2).await.unwrap();
         assert_eq!(source.calls.load(Ordering::SeqCst), 4);
 
-        // Exhausting retries must fail and leave chunk present = false.
+        // Exhausting retries must fail and leave chunk slot = None.
         let exhaust_source = Arc::new(FaultySource {
             id: SourceId::new(),
             data: payload.clone(),
@@ -829,7 +888,7 @@ mod tests {
             exhaust_source.calls.load(Ordering::SeqCst),
             MAX_RANGE_RETRIES + 1
         );
-        assert!(!exhaust_cache.state.lock().present[0]);
+        assert!(exhaust_cache.state.lock().slots[0].is_none());
     }
 
     #[tokio::test]
@@ -878,5 +937,101 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls, 1);
+    }
+
+    struct VirtualLargeSource {
+        id: SourceId,
+        total_size: u64,
+    }
+
+    #[async_trait]
+    impl FileSystemSource for VirtualLargeSource {
+        fn source_id(&self) -> &SourceId {
+            &self.id
+        }
+        fn kind(&self) -> SourceKind {
+            SourceKind::GoogleDrive
+        }
+        async fn test_connection(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        async fn list_dir(&self, _path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+            Ok(vec![])
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+            Ok(RemoteEntry {
+                path: path.to_string(),
+                name: "movie.mp4".to_string(),
+                is_dir: false,
+                size: Some(self.total_size),
+                etag: None,
+                mtime: None,
+                content_type: Some("video/mp4".to_string()),
+            })
+        }
+        async fn read_range(
+            &self,
+            _path: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Bytes, SourceError> {
+            let end = offset.saturating_add(len).min(self.total_size);
+            if offset >= end {
+                return Ok(Bytes::new());
+            }
+            let out: Vec<u8> = (offset..end).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+            Ok(Bytes::from(out))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compact_slot_cache_avoids_large_file_preallocation() {
+        let dir = tempdir().unwrap();
+        let total_size: u64 = 100 * 1024 * 1024; // 100 MiB virtual MP4 with moov at EOF
+        let chunk_size = 64 * 1024;
+        let cache_path = dir.path().join("big_movie.cache");
+
+        let source = Arc::new(VirtualLargeSource {
+            id: SourceId::new(),
+            total_size,
+        });
+        let cache = ChunkedStreamCache::open(
+            source,
+            "/movie.mp4".into(),
+            total_size,
+            &cache_path,
+            chunk_size,
+            0,
+        )
+        .unwrap();
+
+        let rt = Handle::current();
+        let cache_for_read = cache.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut reader = CachedStreamReader::new(cache_for_read, rt);
+
+            let mut head = vec![0u8; 4096];
+            reader.read_exact(&mut head).unwrap();
+            let expected_head: Vec<u8> = (0..4096u64).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+            assert_eq!(head, expected_head);
+
+            // Jump to EOF (e.g. MP4 moov atom) and read across last 4096 bytes
+            reader.seek(SeekFrom::End(-4096)).unwrap();
+            let mut tail = vec![0u8; 4096];
+            reader.read_exact(&mut tail).unwrap();
+            let tail_start = total_size - 4096;
+            let expected_tail: Vec<u8> = (tail_start..total_size)
+                .map(|i| ((i * 31 + 7) % 251) as u8)
+                .collect();
+            assert_eq!(tail, expected_tail);
+        })
+        .await
+        .unwrap();
+
+        let disk_len = std::fs::metadata(&cache_path).unwrap().len();
+        assert!(
+            disk_len <= (2 * chunk_size) as u64,
+            "compact slot cache must only allocate fetched chunks on disk, got {disk_len} bytes"
+        );
     }
 }

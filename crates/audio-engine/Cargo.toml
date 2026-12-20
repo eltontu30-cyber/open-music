@@ -10,10 +10,13 @@ core-model.workspace = true
 cpal.workspace = true
 parking_lot.workspace = true
 ringbuf.workspace = true
+rubato.workspace = true
+serde.workspace = true
 stream-cache.workspace = true
 symphonia.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

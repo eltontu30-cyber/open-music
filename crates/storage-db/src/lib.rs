@@ -19,6 +19,29 @@ pub enum StorageError {
 
 pub type TrackFingerprint = (TrackId, Option<u64>, Option<String>, Option<i64>);
 
+#[derive(Debug, Clone)]
+pub struct TrackScanState {
+    pub id: TrackId,
+    pub file_size: Option<u64>,
+    pub etag: Option<String>,
+    pub mtime: Option<i64>,
+    pub artwork_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredPlaybackSession {
+    pub current_track_id: Option<TrackId>,
+    pub current_index: Option<usize>,
+    pub position_ms: u64,
+    pub shuffle: bool,
+    pub repeat_mode: String,
+    pub speed: f32,
+    pub context_type: Option<String>,
+    pub context_id: Option<String>,
+    pub context_label: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
 pub struct LibraryDb {
     conn: Mutex<Connection>,
     artwork_dir: PathBuf,
@@ -163,8 +186,83 @@ impl LibraryDb {
                 INSERT INTO tracks_fts(track_id, title, artist, album, genre)
                 VALUES (new.id, new.title, COALESCE(new.artist, ''), COALESCE(new.album, ''), COALESCE(new.genre, ''));
             END;
+
+            -- Phase 3 global settings store
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            -- Phase 3 playback session, context memory & queue persistence
+            CREATE TABLE IF NOT EXISTS playback_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                current_track_id TEXT,
+                current_index INTEGER,
+                position_ms INTEGER NOT NULL DEFAULT 0,
+                shuffle INTEGER NOT NULL DEFAULT 0,
+                repeat_mode TEXT NOT NULL DEFAULT 'off',
+                speed REAL NOT NULL DEFAULT 1.0,
+                context_type TEXT,
+                context_id TEXT,
+                context_label TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playback_queue_items (
+                position INTEGER PRIMARY KEY,
+                track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE
+            );
+
+            -- Phase 3 play history & lyrics tables (schema pre-landed for 3B/3C)
+            CREATE TABLE IF NOT EXISTS play_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                played_at TEXT NOT NULL,
+                duration_listened_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_play_history_played_at ON play_history(played_at DESC);
+
+            CREATE TABLE IF NOT EXISTS track_lyrics (
+                track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                is_synced INTEGER NOT NULL DEFAULT 0,
+                content TEXT NOT NULL,
+                source TEXT NOT NULL,
+                offset_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
             "#,
         )?;
+
+        // Idempotent column migrations for Phase 2 databases
+        for (col, def) in [
+            ("rg_track_gain_db", "REAL"),
+            ("rg_track_peak", "REAL"),
+            ("rg_album_gain_db", "REAL"),
+            ("rg_album_peak", "REAL"),
+            ("is_favorite", "INTEGER NOT NULL DEFAULT 0"),
+            ("play_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_played_at", "TEXT"),
+        ] {
+            ensure_column_exists(&conn, "tracks", col, def)?;
+        }
+
+        for (col, def) in [
+            ("is_pinned", "INTEGER NOT NULL DEFAULT 0"),
+            ("pinned_at", "TEXT"),
+        ] {
+            ensure_column_exists(&conn, "cache_entries", col, def)?;
+        }
+
+        for (col, def) in [
+            ("speed", "REAL NOT NULL DEFAULT 1.0"),
+            ("context_type", "TEXT"),
+            ("context_id", "TEXT"),
+            ("context_label", "TEXT"),
+        ] {
+            ensure_column_exists(&conn, "playback_session", col, def)?;
+        }
+
         Ok(())
     }
 
@@ -284,20 +382,78 @@ impl LibraryDb {
         source_id: &SourceId,
         remote_key: &str,
     ) -> Result<Option<TrackFingerprint>, StorageError> {
+        let state = self.find_track_scan_state(source_id, remote_key)?;
+        Ok(state.map(|s| (s.id, s.file_size, s.etag, s.mtime)))
+    }
+
+    pub fn find_track_scan_state(
+        &self,
+        source_id: &SourceId,
+        remote_key: &str,
+    ) -> Result<Option<TrackScanState>, StorageError> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT id, file_size, etag, mtime FROM tracks WHERE source_id = ?1 AND remote_key = ?2",
+            "SELECT id, file_size, etag, mtime, artwork_hash FROM tracks WHERE source_id = ?1 AND remote_key = ?2",
             params![source_id.0, remote_key],
             |row| {
                 let id: String = row.get(0)?;
                 let size: Option<i64> = row.get(1)?;
                 let etag: Option<String> = row.get(2)?;
                 let mtime: Option<i64> = row.get(3)?;
-                Ok((TrackId(id), size.map(|v| v as u64), etag, mtime))
+                let artwork_hash: Option<String> = row.get(4)?;
+                Ok(TrackScanState {
+                    id: TrackId(id),
+                    file_size: size.map(|v| v as u64),
+                    etag,
+                    mtime,
+                    artwork_hash,
+                })
             },
         )
         .optional()
         .map_err(StorageError::from)
+    }
+
+    pub fn update_track_artwork(
+        &self,
+        track_id: &TrackId,
+        artwork_hash: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE tracks SET artwork_hash = ?1, updated_at = ?2 WHERE id = ?3",
+            params![artwork_hash, Utc::now().to_rfc3339(), track_id.0],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_track_replay_gain(
+        &self,
+        track_id: &TrackId,
+        rg_track_gain_db: Option<f32>,
+        rg_track_peak: Option<f32>,
+        rg_album_gain_db: Option<f32>,
+        rg_album_peak: Option<f32>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE tracks SET
+                rg_track_gain_db = COALESCE(?1, rg_track_gain_db),
+                rg_track_peak = COALESCE(?2, rg_track_peak),
+                rg_album_gain_db = COALESCE(?3, rg_album_gain_db),
+                rg_album_peak = COALESCE(?4, rg_album_peak),
+                updated_at = ?5
+             WHERE id = ?6",
+            params![
+                rg_track_gain_db.map(|v| v as f64),
+                rg_track_peak.map(|v| v as f64),
+                rg_album_gain_db.map(|v| v as f64),
+                rg_album_peak.map(|v| v as f64),
+                Utc::now().to_rfc3339(),
+                track_id.0,
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_track(&self, track: &Track) -> Result<(), StorageError> {
@@ -329,7 +485,9 @@ impl LibraryDb {
             "SELECT id, source_id, remote_key, title, artist, album, album_artist,
                     track_no, disc_no, year, genre, duration_ms, codec,
                     sample_rate, bit_depth, channels, bitrate_kbps,
-                    file_size, etag, mtime, artwork_hash, created_at, updated_at
+                    file_size, etag, mtime, artwork_hash,
+                    rg_track_gain_db, rg_track_peak, rg_album_gain_db, rg_album_peak,
+                    created_at, updated_at
              FROM tracks WHERE id = ?1",
             params![id.0],
             row_to_track,
@@ -344,7 +502,9 @@ impl LibraryDb {
             "SELECT id, source_id, remote_key, title, artist, album, album_artist,
                     track_no, disc_no, year, genre, duration_ms, codec,
                     sample_rate, bit_depth, channels, bitrate_kbps,
-                    file_size, etag, mtime, artwork_hash, created_at, updated_at
+                    file_size, etag, mtime, artwork_hash,
+                    rg_track_gain_db, rg_track_peak, rg_album_gain_db, rg_album_peak,
+                    created_at, updated_at
              FROM tracks
              ORDER BY COALESCE(album_artist, artist, ''), COALESCE(album, ''), COALESCE(disc_no, 0), COALESCE(track_no, 0), title
              LIMIT ?1 OFFSET ?2",
@@ -377,7 +537,9 @@ impl LibraryDb {
             "SELECT t.id, t.source_id, t.remote_key, t.title, t.artist, t.album, t.album_artist,
                     t.track_no, t.disc_no, t.year, t.genre, t.duration_ms, t.codec,
                     t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps,
-                    t.file_size, t.etag, t.mtime, t.artwork_hash, t.created_at, t.updated_at
+                    t.file_size, t.etag, t.mtime, t.artwork_hash,
+                    t.rg_track_gain_db, t.rg_track_peak, t.rg_album_gain_db, t.rg_album_peak,
+                    t.created_at, t.updated_at
              FROM tracks_fts f
              JOIN tracks t ON t.id = f.track_id
              WHERE tracks_fts MATCH ?1
@@ -574,7 +736,9 @@ impl LibraryDb {
             "SELECT t.id, t.source_id, t.remote_key, t.title, t.artist, t.album, t.album_artist,
                     t.track_no, t.disc_no, t.year, t.genre, t.duration_ms, t.codec,
                     t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps,
-                    t.file_size, t.etag, t.mtime, t.artwork_hash, t.created_at, t.updated_at
+                    t.file_size, t.etag, t.mtime, t.artwork_hash,
+                    t.rg_track_gain_db, t.rg_track_peak, t.rg_album_gain_db, t.rg_album_peak,
+                    t.created_at, t.updated_at
              FROM playlist_tracks pt
              JOIN tracks t ON t.id = pt.track_id
              WHERE pt.playlist_id = ?1
@@ -587,6 +751,175 @@ impl LibraryDb {
         }
         Ok(out)
     }
+
+    // ========================================================================
+    // App Settings & Playback Session / Queue Persistence (Phase 3A)
+    // ========================================================================
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT value_json FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn set_setting(&self, key: &str, value_json: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO app_settings (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value_json = excluded.value_json,
+                 updated_at = excluded.updated_at",
+            params![key, value_json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn save_playback_session(
+        &self,
+        session: &StoredPlaybackSession,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO playback_session (
+                 id, current_track_id, current_index, position_ms, shuffle,
+                 repeat_mode, speed, context_type, context_id, context_label, updated_at
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                 current_track_id = excluded.current_track_id,
+                 current_index = excluded.current_index,
+                 position_ms = excluded.position_ms,
+                 shuffle = excluded.shuffle,
+                 repeat_mode = excluded.repeat_mode,
+                 speed = excluded.speed,
+                 context_type = excluded.context_type,
+                 context_id = excluded.context_id,
+                 context_label = excluded.context_label,
+                 updated_at = excluded.updated_at",
+            params![
+                session.current_track_id.as_ref().map(|id| &id.0),
+                session.current_index.map(|i| i as i64),
+                session.position_ms as i64,
+                if session.shuffle { 1i64 } else { 0i64 },
+                session.repeat_mode,
+                session.speed as f64,
+                session.context_type,
+                session.context_id,
+                session.context_label,
+                session.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_playback_session(&self) -> Result<Option<StoredPlaybackSession>, StorageError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT current_track_id, current_index, position_ms, shuffle,
+                    repeat_mode, speed, context_type, context_id, context_label, updated_at
+             FROM playback_session WHERE id = 1",
+            [],
+            |row| {
+                let tid: Option<String> = row.get(0)?;
+                let idx: Option<i64> = row.get(1)?;
+                let pos_ms: i64 = row.get(2)?;
+                let shuffle_int: i64 = row.get(3)?;
+                let repeat_mode: String = row.get(4)?;
+                let speed: f64 = row.get(5)?;
+                let context_type: Option<String> = row.get(6)?;
+                let context_id: Option<String> = row.get(7)?;
+                let context_label: Option<String> = row.get(8)?;
+                let updated_str: String = row.get(9)?;
+                Ok(StoredPlaybackSession {
+                    current_track_id: tid.map(TrackId),
+                    current_index: idx.filter(|&i| i >= 0).map(|i| i as usize),
+                    position_ms: pos_ms.max(0) as u64,
+                    shuffle: shuffle_int != 0,
+                    repeat_mode,
+                    speed: (speed as f32).clamp(0.5, 2.0),
+                    context_type,
+                    context_id,
+                    context_label,
+                    updated_at: parse_dt(&updated_str),
+                })
+            },
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn save_playback_queue(&self, track_ids: &[TrackId]) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM playback_queue_items", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO playback_queue_items (position, track_id)
+                 SELECT ?1, id FROM tracks WHERE id = ?2",
+            )?;
+            let mut pos = 0i64;
+            for tid in track_ids {
+                let inserted = stmt.execute(params![pos, tid.0])?;
+                if inserted > 0 {
+                    pos += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_playback_queue(&self) -> Result<Vec<Track>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.source_id, t.remote_key, t.title, t.artist, t.album, t.album_artist,
+                    t.track_no, t.disc_no, t.year, t.genre, t.duration_ms, t.codec,
+                    t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps,
+                    t.file_size, t.etag, t.mtime, t.artwork_hash,
+                    t.rg_track_gain_db, t.rg_track_peak, t.rg_album_gain_db, t.rg_album_peak,
+                    t.created_at, t.updated_at
+             FROM playback_queue_items pqi
+             JOIN tracks t ON t.id = pqi.track_id
+             ORDER BY pqi.position ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_track)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+fn ensure_column_exists(
+    conn: &Connection,
+    table: &str,
+    col_name: &str,
+    col_def: &str,
+) -> Result<(), StorageError> {
+    let pragma_sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma_sql)?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name.eq_ignore_ascii_case(col_name));
+    drop(stmt);
+    if !exists {
+        let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_def}");
+        conn.execute(&alter_sql, [])?;
+    }
+    Ok(())
 }
 
 const UPSERT_TRACK_SQL: &str = r#"
@@ -594,12 +927,16 @@ INSERT INTO tracks (
     id, source_id, remote_key, title, artist, album, album_artist,
     track_no, disc_no, year, genre, duration_ms, codec,
     sample_rate, bit_depth, channels, bitrate_kbps,
-    file_size, etag, mtime, artwork_hash, created_at, updated_at
+    file_size, etag, mtime, artwork_hash,
+    rg_track_gain_db, rg_track_peak, rg_album_gain_db, rg_album_peak,
+    created_at, updated_at
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
     ?8, ?9, ?10, ?11, ?12, ?13,
     ?14, ?15, ?16, ?17,
-    ?18, ?19, ?20, ?21, ?22, ?23
+    ?18, ?19, ?20, ?21,
+    ?22, ?23, ?24, ?25,
+    ?26, ?27
 )
 ON CONFLICT(source_id, remote_key) DO UPDATE SET
     title = excluded.title,
@@ -620,6 +957,10 @@ ON CONFLICT(source_id, remote_key) DO UPDATE SET
     etag = excluded.etag,
     mtime = excluded.mtime,
     artwork_hash = excluded.artwork_hash,
+    rg_track_gain_db = COALESCE(excluded.rg_track_gain_db, tracks.rg_track_gain_db),
+    rg_track_peak = COALESCE(excluded.rg_track_peak, tracks.rg_track_peak),
+    rg_album_gain_db = COALESCE(excluded.rg_album_gain_db, tracks.rg_album_gain_db),
+    rg_album_peak = COALESCE(excluded.rg_album_peak, tracks.rg_album_peak),
     updated_at = excluded.updated_at
 "#;
 
@@ -649,6 +990,10 @@ fn execute_track_upsert(
         track.etag,
         track.mtime,
         track.artwork_hash,
+        track.rg_track_gain_db.map(|v| v as f64),
+        track.rg_track_peak.map(|v| v as f64),
+        track.rg_album_gain_db.map(|v| v as f64),
+        track.rg_album_peak.map(|v| v as f64),
         track.created_at.to_rfc3339(),
         track.updated_at.to_rfc3339(),
     ])
@@ -665,8 +1010,12 @@ fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
     let bit_depth: Option<u32> = row.get(14)?;
     let channels: Option<u32> = row.get(15)?;
     let file_size: Option<i64> = row.get(17)?;
-    let created_str: String = row.get(21)?;
-    let updated_str: String = row.get(22)?;
+    let rg_track_gain: Option<f64> = row.get(21)?;
+    let rg_track_peak: Option<f64> = row.get(22)?;
+    let rg_album_gain: Option<f64> = row.get(23)?;
+    let rg_album_peak: Option<f64> = row.get(24)?;
+    let created_str: String = row.get(25)?;
+    let updated_str: String = row.get(26)?;
     Ok(Track {
         id: TrackId(row.get(0)?),
         source_id: SourceId(row.get(1)?),
@@ -689,6 +1038,10 @@ fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         etag: row.get(18)?,
         mtime: row.get(19)?,
         artwork_hash: row.get(20)?,
+        rg_track_gain_db: rg_track_gain.map(|v| v as f32),
+        rg_track_peak: rg_track_peak.map(|v| v as f32),
+        rg_album_gain_db: rg_album_gain.map(|v| v as f32),
+        rg_album_peak: rg_album_peak.map(|v| v as f32),
         created_at: parse_dt(&created_str),
         updated_at: parse_dt(&updated_str),
     })
@@ -742,6 +1095,10 @@ mod tests {
             etag: Some("\"etag-1\"".into()),
             mtime: Some(1_700_000_000),
             artwork_hash: Some(art_hash1),
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -776,6 +1133,10 @@ mod tests {
             etag: None,
             mtime: None,
             artwork_hash: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -909,5 +1270,259 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "Batch Beta Remastered");
         assert_eq!(hits[0].id, t2.id);
+    }
+
+    fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn table_exists(conn: &Connection, table: &str) -> bool {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        found.is_some()
+    }
+
+    #[test]
+    fn test_phase2_legacy_db_idempotent_migration() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_phase2.db");
+        let art_dir = dir.path().join("artwork");
+
+        // Create a Phase 2 schema database with existing data (no Phase 3 columns/tables)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE sources (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    config_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    last_synced_at TEXT
+                );
+                CREATE TABLE tracks (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                    remote_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    artist TEXT,
+                    album TEXT,
+                    album_artist TEXT,
+                    track_no INTEGER,
+                    disc_no INTEGER,
+                    year INTEGER,
+                    genre TEXT,
+                    duration_ms INTEGER,
+                    codec TEXT,
+                    sample_rate INTEGER,
+                    bit_depth INTEGER,
+                    channels INTEGER,
+                    bitrate_kbps INTEGER,
+                    file_size INTEGER,
+                    etag TEXT,
+                    mtime INTEGER,
+                    artwork_hash TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(source_id, remote_key)
+                );
+                CREATE TABLE playlists (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT,
+                    source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+                    external_id TEXT,
+                    artwork_hash TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE playlist_tracks (
+                    playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+                    track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (playlist_id, position)
+                );
+                CREATE TABLE cache_entries (
+                    track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                    local_path TEXT NOT NULL,
+                    total_bytes INTEGER,
+                    cached_bytes INTEGER NOT NULL DEFAULT 0,
+                    is_complete INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_at TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                    track_id UNINDEXED, title, artist, album, genre
+                );
+                INSERT INTO sources VALUES ('s1', 'local', 'Old Local', '{"root_path":"/m"}', '2025-01-01T00:00:00Z', NULL);
+                INSERT INTO tracks VALUES (
+                    't1', 's1', '/old.flac', 'Old Song', 'Old Artist', 'Old Album', NULL,
+                    1, 1, 2020, 'Jazz', 200000, 'FLAC', 96000, 24, 2, 2400, 1024, NULL, NULL, NULL,
+                    '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z'
+                );
+                INSERT INTO tracks_fts VALUES ('t1', 'Old Song', 'Old Artist', 'Old Album', 'Jazz');
+                INSERT INTO playlists VALUES ('p1', 'Old Playlist', NULL, NULL, NULL, NULL, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+                INSERT INTO playlist_tracks VALUES ('p1', 't1', 0, '2025-01-01T00:00:00Z');
+                INSERT INTO cache_entries VALUES ('t1', '/tmp/t1.cache', 1024, 1024, 1, '2025-01-01T00:00:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        // First open triggers lossless incremental upgrade
+        {
+            let db = LibraryDb::open(&db_path, &art_dir).unwrap();
+            let sources = db.list_sources().unwrap();
+            assert_eq!(sources.len(), 1);
+            assert_eq!(sources[0].name, "Old Local");
+
+            let track = db.get_track(&TrackId("t1".into())).unwrap().unwrap();
+            assert_eq!(track.title, "Old Song");
+            assert_eq!(track.rg_track_gain_db, None);
+            assert_eq!(track.rg_album_peak, None);
+
+            let pls = db.list_playlist_tracks(&PlaylistId("p1".into())).unwrap();
+            assert_eq!(pls.len(), 1);
+
+            let conn = db.conn.lock();
+            let track_cols = table_columns(&conn, "tracks");
+            for col in [
+                "rg_track_gain_db",
+                "rg_track_peak",
+                "rg_album_gain_db",
+                "rg_album_peak",
+                "is_favorite",
+                "play_count",
+                "last_played_at",
+            ] {
+                assert!(
+                    track_cols.iter().any(|c| c == col),
+                    "missing tracks.{col} after migration"
+                );
+            }
+            let cache_cols = table_columns(&conn, "cache_entries");
+            assert!(cache_cols.iter().any(|c| c == "is_pinned"));
+            assert!(cache_cols.iter().any(|c| c == "pinned_at"));
+
+            for tbl in [
+                "app_settings",
+                "playback_session",
+                "playback_queue_items",
+                "play_history",
+                "track_lyrics",
+            ] {
+                assert!(table_exists(&conn, tbl), "missing table {tbl}");
+            }
+        }
+
+        // Re-opening must be strictly idempotent
+        let db2 = LibraryDb::open(&db_path, &art_dir).unwrap();
+        assert_eq!(db2.list_tracks(10, 0).unwrap().len(), 1);
+        assert_eq!(db2.list_playlists().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_app_settings_and_playback_session_context_roundtrip() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        // app_settings CRUD
+        assert!(db.get_setting("dsp.speed").unwrap().is_none());
+        db.set_setting("dsp.speed", "1.25").unwrap();
+        assert_eq!(
+            db.get_setting("dsp.speed").unwrap().as_deref(),
+            Some("1.25")
+        );
+        db.set_setting("dsp.speed", "1.5").unwrap();
+        assert_eq!(db.get_setting("dsp.speed").unwrap().as_deref(), Some("1.5"));
+        db.delete_setting("dsp.speed").unwrap();
+        assert!(db.get_setting("dsp.speed").unwrap().is_none());
+
+        // Seed tracks
+        let src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::Local,
+            name: "Session Src".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        db.upsert_source(&src).unwrap();
+        let mut t1 = make_test_track(&src.id, "/01.flac", "One");
+        t1.rg_track_gain_db = Some(-3.5);
+        t1.rg_track_peak = Some(0.92);
+        let t2 = make_test_track(&src.id, "/02.flac", "Two");
+        let t3 = make_test_track(&src.id, "/03.flac", "Three");
+        db.upsert_tracks_batch(&[t1.clone(), t2.clone(), t3.clone()])
+            .unwrap();
+
+        // COALESCE preserves existing ReplayGain if re-upsert passes None
+        let mut t1_no_rg = t1.clone();
+        t1_no_rg.rg_track_gain_db = None;
+        t1_no_rg.rg_track_peak = None;
+        db.upsert_track(&t1_no_rg).unwrap();
+        let fetched_t1 = db.get_track(&t1.id).unwrap().unwrap();
+        assert_eq!(fetched_t1.rg_track_gain_db, Some(-3.5));
+        assert_eq!(fetched_t1.rg_track_peak, Some(0.92));
+
+        // Save queue (including a nonexistent track ID which should be skipped cleanly)
+        db.save_playback_queue(&[
+            t2.id.clone(),
+            TrackId("missing".into()),
+            t1.id.clone(),
+            t3.id.clone(),
+        ])
+        .unwrap();
+        let loaded_q = db.load_playback_queue().unwrap();
+        assert_eq!(
+            loaded_q
+                .iter()
+                .map(|t| t.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Two", "One", "Three"]
+        );
+
+        // Save and reload playback_session with context
+        let session = StoredPlaybackSession {
+            current_track_id: Some(t1.id.clone()),
+            current_index: Some(1),
+            position_ms: 87_500,
+            shuffle: true,
+            repeat_mode: "all".into(),
+            speed: 1.5,
+            context_type: Some("playlist".into()),
+            context_id: Some("pl-42".into()),
+            context_label: Some("Late Night Hi-Res".into()),
+            updated_at: Utc::now(),
+        };
+        db.save_playback_session(&session).unwrap();
+        let loaded = db.load_playback_session().unwrap().unwrap();
+        assert_eq!(loaded.current_track_id, Some(t1.id.clone()));
+        assert_eq!(loaded.current_index, Some(1));
+        assert_eq!(loaded.position_ms, 87_500);
+        assert!(loaded.shuffle);
+        assert_eq!(loaded.repeat_mode, "all");
+        assert!((loaded.speed - 1.5).abs() < 1e-6);
+        assert_eq!(loaded.context_type.as_deref(), Some("playlist"));
+        assert_eq!(loaded.context_id.as_deref(), Some("pl-42"));
+        assert_eq!(loaded.context_label.as_deref(), Some("Late Night Hi-Res"));
+
+        // Deleting source cascades playback_queue_items
+        db.delete_source(&src.id).unwrap();
+        assert!(db.load_playback_queue().unwrap().is_empty());
     }
 }

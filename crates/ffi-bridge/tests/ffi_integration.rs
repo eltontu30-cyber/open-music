@@ -50,8 +50,11 @@ fn write_demo_wav(path: &Path, freq_hz: f32) {
     std::fs::write(path, out).unwrap();
 }
 
+static API_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
+    let _api_guard = API_TEST_LOCK.lock().await;
     let data_dir = tempdir().unwrap();
     let music_dir = tempdir().unwrap();
     write_demo_wav(&music_dir.path().join("01_alpha.wav"), 440.0);
@@ -559,4 +562,155 @@ async fn test_open_music_app_queue_and_artwork_and_extension_hint() {
     app.add_track_to_playlist(&pl.id, &ids[0]).unwrap();
     assert_eq!(app.list_playlist_tracks(&pl.id).unwrap().len(), 1);
     app.delete_playlist(&PlaylistId(pl.id.0)).unwrap();
+}
+
+#[tokio::test]
+async fn test_phase3a_queue_ops_context_restore_and_dsp_persistence() {
+    let _api_guard = API_TEST_LOCK.lock().await;
+    let data_dir = tempdir().unwrap();
+    let music_dir = tempdir().unwrap();
+    write_demo_wav(&music_dir.path().join("01_one.wav"), 440.0);
+    write_demo_wav(&music_dir.path().join("02_two.wav"), 554.37);
+    write_demo_wav(&music_dir.path().join("03_three.wav"), 659.25);
+
+    api::init_app(data_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let src = api::add_local_source(
+        "Phase3A Local".into(),
+        music_dir.path().to_string_lossy().into_owned(),
+    )
+    .await
+    .unwrap();
+    let app = OpenMusicApp::open(data_dir.path()).unwrap();
+    app.scan_source(&SourceId(src.id.clone()), None)
+        .await
+        .unwrap();
+
+    let tracks = api::list_tracks(10, 0).await.unwrap();
+    assert_eq!(tracks.len(), 3);
+    let id1 = tracks[0].id.clone();
+    let id2 = tracks[1].id.clone();
+    let id3 = tracks[2].id.clone();
+
+    // Queue ops: set_queue([t1]), play_next(t3) -> [t1, t3], enqueue_tracks([t2]) -> [t1, t3, t2]
+    let q0 = api::set_queue(vec![id1.clone()], Some(0)).await.unwrap();
+    assert_eq!(q0.tracks.len(), 1);
+    let q1 = api::play_next(id3.clone()).await.unwrap();
+    assert_eq!(
+        q1.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec![id1.as_str(), id3.as_str()]
+    );
+    let q2 = api::enqueue_tracks(vec![id2.clone()]).await.unwrap();
+    assert_eq!(
+        q2.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        vec![id1.as_str(), id3.as_str(), id2.as_str()]
+    );
+
+    // Set context & persist position
+    let ctx_q =
+        api::set_playback_context("playlist".into(), "pl-99".into(), "Audiophile Demo".into())
+            .await
+            .unwrap();
+    assert_eq!(
+        ctx_q.context.as_ref().map(|c| c.context_label.as_str()),
+        Some("Audiophile Demo")
+    );
+    api::set_playback_mode(true, api::RepeatModeDto::All)
+        .await
+        .unwrap();
+    api::set_playback_speed(1.5).await.unwrap();
+    api::persist_playback_session(Some(42_000)).await.unwrap();
+
+    // Configure DSP & custom EQ preset
+    api::set_replay_gain_config(api::ReplayGainModeDto::Track, 1.5, -3.5, true)
+        .await
+        .unwrap();
+    api::set_audio_dsp_options(false, 0, true).await.unwrap();
+    let presets = api::save_custom_eq_preset(
+        "my_warm".into(),
+        "温暖人声".into(),
+        -1.5,
+        vec![2.0, 1.5, 1.0, 0.5, 0.0, 1.5, 2.0, 0.5, -0.5, -1.0],
+    )
+    .await
+    .unwrap();
+    assert!(presets.iter().any(|p| p.id == "my_warm" && !p.is_builtin));
+    let selected = api::select_eq_preset("my_warm".into()).await.unwrap();
+    assert_eq!(selected.active_preset_id.as_deref(), Some("my_warm"));
+    assert!(selected.equalizer.enabled);
+
+    // Set balance while keeping preset bands
+    api::set_equalizer_config(
+        true,
+        selected.equalizer.preamp_db,
+        selected.equalizer.bands_db.clone(),
+        -0.35,
+    )
+    .await
+    .unwrap();
+
+    // Simulate cold restart by re-initializing app against the same data_dir
+    api::init_app(data_dir.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    let restored = api::restore_playback_session()
+        .await
+        .unwrap()
+        .expect("session should be restored after restart");
+    assert_eq!(
+        restored
+            .queue
+            .tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![id1.as_str(), id3.as_str(), id2.as_str()]
+    );
+    assert_eq!(restored.queue.current_index, Some(0));
+    assert_eq!(restored.position_ms, 42_000);
+    assert!((restored.speed - 1.5).abs() < 1e-4);
+    assert!(restored.queue.shuffle);
+    assert_eq!(restored.queue.repeat_mode, api::RepeatModeDto::All);
+    assert_eq!(
+        restored.context.as_ref().map(|c| c.context_type.as_str()),
+        Some("playlist")
+    );
+    assert_eq!(
+        restored.context.as_ref().map(|c| c.context_id.as_str()),
+        Some("pl-99")
+    );
+
+    let dsp = api::get_audio_dsp_snapshot().await.unwrap();
+    assert_eq!(dsp.replay_gain.mode, api::ReplayGainModeDto::Track);
+    assert!((dsp.replay_gain.preamp_db - 1.5).abs() < 1e-4);
+    assert!((dsp.replay_gain.fallback_preamp_db - (-3.5)).abs() < 1e-4);
+    assert!(dsp.replay_gain.prevent_clipping);
+    assert!(dsp.equalizer.enabled);
+    assert!((dsp.equalizer.balance - (-0.35)).abs() < 1e-4);
+    assert_eq!(dsp.active_preset_id.as_deref(), Some("my_warm"));
+    assert!((dsp.speed - 1.5).abs() < 1e-4);
+
+    // Delete custom preset
+    let after_del = api::delete_custom_eq_preset("my_warm".into())
+        .await
+        .unwrap();
+    assert!(!after_del.iter().any(|p| p.id == "my_warm"));
+
+    // remove_queue_item shifts indices, clear_queue empties and clears context
+    let q_removed = api::remove_queue_item(1).await.unwrap();
+    assert_eq!(q_removed.tracks.len(), 2);
+    assert_eq!(
+        q_removed
+            .tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![id1.as_str(), id2.as_str()]
+    );
+    let q_cleared = api::clear_queue().await.unwrap();
+    assert!(q_cleared.tracks.is_empty());
+    assert!(q_cleared.current_index.is_none());
+    assert!(q_cleared.context.is_none());
 }

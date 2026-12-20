@@ -11,7 +11,15 @@ import '../models/music_models.dart';
 import '../src/rust/api.dart' as rust_api;
 import '../src/rust/frb_generated.dart';
 import 'oauth_bridge.dart';
+import 'system_audio_bridge.dart';
 import 'youtube_handoff.dart';
+
+export 'system_audio_bridge.dart'
+    show
+        AndroidAudioNativeBridge,
+        NativeSystemAudioController,
+        NoopSystemAudioController,
+        SystemAudioController;
 
 export 'youtube_handoff.dart'
     show
@@ -124,6 +132,10 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
   bool get isYouTubeEnabled;
   bool get isInitialized;
   YouTubePlaybackMode get youtubePlaybackMode;
+  SystemAudioController get systemAudio;
+  bool get supportsAudioRoutePicker => systemAudio.supportsRoutePicker;
+  Future<bool> showAudioRoutePicker() => systemAudio.showAudioRoutePicker();
+  Future<void> refreshSystemAudioState();
   String? artworkPathForHash(String? hash);
   bool isYouTubeTrack(MusicTrack? track);
   Future<void> setYouTubePlaybackMode(YouTubePlaybackMode mode);
@@ -181,12 +193,32 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
     MusicTrack track, {
     List<MusicTrack>? queue,
     String? playlistExternalId,
+    PlaybackContext? playbackContext,
   });
   Future<void> setQueue(List<MusicTrack> queueTracks, {int? startIndex});
+  Future<void> playNext(MusicTrack track);
+  Future<void> enqueueTrack(MusicTrack track);
+  Future<void> enqueueTracks(List<MusicTrack> tracks);
   Future<void> removeFromQueue(int index);
+  Future<void> clearQueue();
   Future<void> reorderQueue(int oldIndex, int newIndex);
   Future<void> jumpToQueueIndex(int index);
   Future<void> setPlaybackMode({bool? shuffle, QueueRepeatMode? repeatMode});
+  Future<void> setPlaybackContext(PlaybackContext context);
+  Future<void> persistSessionNow();
+
+  Future<void> setReplayGainConfig(ReplayGainConfig config);
+  Future<void> setEqualizerConfig(EqualizerConfig config);
+  Future<void> selectEqPreset(String presetId);
+  Future<void> saveCustomEqPreset({
+    required String id,
+    required String name,
+    required double preampDb,
+    required List<double> bandsDb,
+  });
+  Future<void> deleteCustomEqPreset(String id);
+  Future<void> setPlaybackSpeed(double speed);
+  Future<void> setHighQualityResampler(bool enabled);
 
   Future<void> togglePlayPause();
   Future<void> pause();
@@ -207,8 +239,10 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     this._dataDir, {
     SecureTokenStore? tokenStore,
     YouTubeMusicLauncher? youtubeLauncher,
+    SystemAudioController? systemAudio,
   })  : _tokenStore = tokenStore ?? defaultTokenStore(),
-        _youtubeLauncher = youtubeLauncher ?? YouTubeMusicLauncher();
+        _youtubeLauncher = youtubeLauncher ?? YouTubeMusicLauncher(),
+        _systemAudio = systemAudio ?? const NativeSystemAudioController();
 
   static bool _rustLibInitialized = false;
 
@@ -222,6 +256,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   final String _dataDir;
   final SecureTokenStore _tokenStore;
   final YouTubeMusicLauncher _youtubeLauncher;
+  final SystemAudioController _systemAudio;
   final List<MusicSource> _sources = [];
   final List<MusicTrack> _tracks = [];
   final List<MusicPlaylist> _playlists = [];
@@ -234,6 +269,10 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   bool _initialized = false;
   YouTubePlaybackMode _youtubePlaybackMode =
       YouTubePlaybackMode.handoffToYouTubeMusic;
+  double _desktopVolumePref = 1.0;
+  String? _pendingColdStartResumeTrackId;
+  int _pendingColdStartResumeMs = 0;
+  Timer? _prefsSaveTimer;
   StreamSubscription<rust_api.PlaybackEventDto>? _playbackSub;
 
   static ExternalLibrary? defaultExternalLibrary() {
@@ -258,6 +297,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     ExternalLibrary? externalLibrary,
     SecureTokenStore? tokenStore,
     YouTubeMusicLauncher? youtubeLauncher,
+    SystemAudioController? systemAudio,
   }) async {
     if (!_rustLibInitialized) {
       final lib = externalLibrary ?? defaultExternalLibrary();
@@ -271,16 +311,159 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       resolvedDir,
       tokenStore: tokenStore,
       youtubeLauncher: youtubeLauncher,
+      systemAudio: systemAudio,
     );
     await rust_api.initApp(dataDir: resolvedDir);
     await client._loadUiPrefs();
+    await client._initAudioVolumeAndRoute();
     client._isYouTubeEnabled = rust_api.isYoutubeEnabled();
     await client._hydrateTokensFromStorage();
     await client._subscribePlaybackStream();
     await client.refreshAll();
+    await client._hydrateDspAndSession();
     client._initialized = true;
     client.notifyListeners();
     return client;
+  }
+
+  Future<void> _hydrateDspAndSession() async {
+    try {
+      final dspSnap = await rust_api.getAudioDspSnapshot();
+      _applyDspSnapshot(dspSnap);
+    } catch (_) {
+      // Keep default DSP snapshot if backend is uninitialized or unavailable.
+    }
+    try {
+      final restored = await rust_api.restorePlaybackSession();
+      if (restored != null) {
+        final restoredQueue = _mapQueue(restored.queue);
+        final restoredCtx = _mapContext(restored.context) ??
+            _mapContext(restored.queue.context);
+        final restoredTrack = restored.currentTrack != null
+            ? _mapTrack(restored.currentTrack!)
+            : null;
+        final posMs = restored.positionMs.toInt();
+        _playback = _playback.copyWith(
+          queue: restoredQueue,
+          context: restoredCtx,
+          clearContext: restoredCtx == null,
+          playbackSpeed: restored.speed.clamp(0.5, 2.0),
+          currentTrack: restoredTrack,
+          clearCurrentTrack: restoredTrack == null,
+          state: restoredTrack != null
+              ? PlaybackState.paused
+              : PlaybackState.idle,
+          positionMs: posMs,
+          durationMs: restoredTrack?.durationMs ?? _playback.durationMs,
+        );
+        if (restoredTrack != null) {
+          _pendingColdStartResumeTrackId = restoredTrack.id;
+          _pendingColdStartResumeMs = posMs;
+        }
+      }
+    } catch (_) {
+      // Ignore cold-start restore errors and leave clean idle state.
+    }
+  }
+
+  void _applyDspSnapshot(rust_api.AudioDspSnapshotDto snap) {
+    final mappedPresets = snap.presets
+        .map(
+          (p) => EqPreset(
+            id: p.id,
+            name: p.name,
+            preampDb: p.preampDb,
+            bandsDb: p.bandsDb.toList(),
+            isBuiltin: p.isBuiltin,
+          ),
+        )
+        .toList();
+    _playback = _playback.copyWith(
+      playbackSpeed: snap.speed.clamp(0.5, 2.0),
+      dsp: AudioDspState(
+        replayGain: ReplayGainConfig(
+          mode: _mapReplayGainMode(snap.replayGain.mode),
+          preampDb: snap.replayGain.preampDb,
+          fallbackPreampDb: snap.replayGain.fallbackPreampDb,
+          preventClipping: snap.replayGain.preventClipping,
+        ),
+        equalizer: EqualizerConfig(
+          enabled: snap.equalizer.enabled,
+          preampDb: snap.equalizer.preampDb,
+          bandsDb: snap.equalizer.bandsDb.toList(),
+          balance: snap.equalizer.balance,
+        ),
+        highQualityResampler: snap.options.highQualityResampler,
+        activePresetId: snap.activePresetId,
+        presets: mappedPresets.isEmpty ? EqPreset.builtins : mappedPresets,
+      ),
+    );
+  }
+
+  void _clearColdStartResume() {
+    _pendingColdStartResumeTrackId = null;
+    _pendingColdStartResumeMs = 0;
+  }
+
+  void _handleSystemVolumeChanged(double volume) {
+    final clamped = volume.clamp(0.0, 1.0);
+    if ((_playback.volume - clamped).abs() < 0.001 &&
+        _playback.usesSystemVolume) {
+      return;
+    }
+    _playback = _playback.copyWith(
+      volume: clamped,
+      usesSystemVolume: true,
+    );
+    notifyListeners();
+  }
+
+  void _handleAudioRouteChanged(AudioRouteInfo route, double? volume) {
+    _playback = _playback.copyWith(
+      audioRoute: route,
+      volume: volume?.clamp(0.0, 1.0) ?? _playback.volume,
+      usesSystemVolume: _systemAudio.usesSystemVolume,
+    );
+    notifyListeners();
+  }
+
+  Future<void> _initAudioVolumeAndRoute() async {
+    if (_systemAudio.usesSystemVolume) {
+      await _systemAudio.configureAudioSession();
+      _systemAudio.addVolumeListener(_handleSystemVolumeChanged);
+      _systemAudio.addRouteListener(_handleAudioRouteChanged);
+      // Plan A (Mobile): Keep Rust PCM output at 1.0 unity gain so hardware/AirPods
+      // DAC volume is the sole attenuator (lossless path, no double attenuation).
+      await rust_api.sendAudioCommand(
+        cmd: const rust_api.AudioCommandDto.setVolume(volume: 1.0),
+      );
+      await refreshSystemAudioState();
+    } else {
+      final initialVol = _desktopVolumePref.clamp(0.0, 1.0);
+      _playback = _playback.copyWith(
+        volume: initialVol,
+        usesSystemVolume: false,
+      );
+      await rust_api.sendAudioCommand(
+        cmd: rust_api.AudioCommandDto.setVolume(volume: initialVol),
+      );
+    }
+  }
+
+  @override
+  Future<void> refreshSystemAudioState() async {
+    if (!_systemAudio.usesSystemVolume) return;
+    final sysVol = await _systemAudio.getSystemVolume();
+    final route = await _systemAudio.getAudioRoute();
+    await rust_api.sendAudioCommand(
+      cmd: const rust_api.AudioCommandDto.setVolume(volume: 1.0),
+    );
+    _playback = _playback.copyWith(
+      usesSystemVolume: true,
+      volume: sysVol ?? _playback.volume,
+      audioRoute: route ?? _playback.audioRoute,
+    );
+    notifyListeners();
   }
 
   Future<void> _subscribePlaybackStream() async {
@@ -353,7 +536,12 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
         // emits TrackChanged + QueueUpdated without Flutter triggering nextTrack().
       },
       queueUpdated: (queue) {
-        _playback = _playback.copyWith(queue: _mapQueue(queue));
+        final ctx = _mapContext(queue.context);
+        _playback = _playback.copyWith(
+          queue: _mapQueue(queue),
+          context: ctx,
+          clearContext: ctx == null,
+        );
         notifyListeners();
       },
       error: (message) {
@@ -419,6 +607,10 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
         _youtubePlaybackMode = YouTubePlaybackMode.fromId(
           decoded['youtube_playback_mode'] as String?,
         );
+        final rawVol = decoded['desktop_volume'];
+        if (rawVol is num) {
+          _desktopVolumePref = rawVol.toDouble().clamp(0.0, 1.0);
+        }
       }
     } catch (_) {
       // Keep safe default when preference file is absent or unreadable.
@@ -430,11 +622,21 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       final file = _uiPrefsFile;
       await file.parent.create(recursive: true);
       await file.writeAsString(
-        jsonEncode({'youtube_playback_mode': _youtubePlaybackMode.id}),
+        jsonEncode({
+          'youtube_playback_mode': _youtubePlaybackMode.id,
+          'desktop_volume': _desktopVolumePref,
+        }),
       );
     } catch (_) {
       // Ignore non-fatal preference persistence failures.
     }
+  }
+
+  void _scheduleSaveUiPrefs() {
+    _prefsSaveTimer?.cancel();
+    _prefsSaveTimer = Timer(const Duration(milliseconds: 250), () {
+      unawaited(_saveUiPrefs());
+    });
   }
 
   static String formatPlaybackError(String raw, {required bool isYouTube}) {
@@ -521,6 +723,9 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   YouTubePlaybackMode get youtubePlaybackMode => _youtubePlaybackMode;
+
+  @override
+  SystemAudioController get systemAudio => _systemAudio;
 
   @override
   Future<void> setYouTubePlaybackMode(YouTubePlaybackMode mode) async {
@@ -676,7 +881,12 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     _playlists
       ..clear()
       ..addAll(pls.map(_mapPlaylist));
-    _playback = _playback.copyWith(queue: _mapQueue(queue));
+    final ctx = _mapContext(queue.context);
+    _playback = _playback.copyWith(
+      queue: _mapQueue(queue),
+      context: ctx,
+      clearContext: ctx == null,
+    );
     notifyListeners();
   }
 
@@ -852,7 +1062,12 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     MusicTrack track, {
     List<MusicTrack>? queue,
     String? playlistExternalId,
+    PlaybackContext? playbackContext,
   }) async {
+    _clearColdStartResume();
+    if (playbackContext != null) {
+      await setPlaybackContext(playbackContext);
+    }
     if (queue != null && queue.isNotEmpty) {
       final idx = queue.indexWhere((t) => t.id == track.id);
       await setQueue(
@@ -891,26 +1106,237 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       trackIds: queueTracks.map((t) => t.id).toList(),
       startIndex: startIndex,
     );
-    _playback = _playback.copyWith(queue: _mapQueue(snap));
+    final ctx = _mapContext(snap.context);
+    _playback = _playback.copyWith(
+      queue: _mapQueue(snap),
+      context: ctx,
+      clearContext: ctx == null,
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> playNext(MusicTrack track) async {
+    final snap = await rust_api.playNext(trackId: track.id);
+    final ctx = _mapContext(snap.context);
+    _playback = _playback.copyWith(
+      queue: _mapQueue(snap),
+      context: ctx,
+      clearContext: ctx == null,
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> enqueueTrack(MusicTrack track) => enqueueTracks([track]);
+
+  @override
+  Future<void> enqueueTracks(List<MusicTrack> tracks) async {
+    if (tracks.isEmpty) return;
+    final snap = await rust_api.enqueueTracks(
+      trackIds: tracks.map((t) => t.id).toList(),
+    );
+    final ctx = _mapContext(snap.context);
+    _playback = _playback.copyWith(
+      queue: _mapQueue(snap),
+      context: ctx,
+      clearContext: ctx == null,
+    );
     notifyListeners();
   }
 
   @override
   Future<void> removeFromQueue(int index) async {
-    final current = List<MusicTrack>.from(_playback.queue.tracks);
+    final current = _playback.queue.tracks;
     if (index < 0 || index >= current.length) return;
-    current.removeAt(index);
-    var curIdx = _playback.queue.currentIndex;
-    if (current.isEmpty) {
-      curIdx = null;
-    } else if (curIdx != null) {
-      if (index < curIdx) {
-        curIdx -= 1;
-      } else if (curIdx >= current.length) {
-        curIdx = current.length - 1;
-      }
+    final oldCurIdx = _playback.queue.currentIndex;
+    final removedWasCurrent = oldCurIdx != null && index == oldCurIdx;
+    final wasActivePlayback = _playback.state == PlaybackState.playing ||
+        _playback.state == PlaybackState.buffering;
+
+    final snap = await rust_api.removeQueueItem(index: index);
+    final nextQueue = _mapQueue(snap);
+    final nextCtx = _mapContext(snap.context);
+
+    if (nextQueue.tracks.isEmpty) {
+      _clearColdStartResume();
+      _playback = _playback.copyWith(
+        state: PlaybackState.idle,
+        clearCurrentTrack: true,
+        clearContext: true,
+        positionMs: 0,
+        durationMs: 0,
+        bufferedBytes: 0,
+        clearError: true,
+        clearHandoffNotice: true,
+        queue: nextQueue,
+      );
+      notifyListeners();
+      return;
     }
-    await setQueue(current, startIndex: curIdx);
+
+    if (removedWasCurrent) {
+      final replacementIdx =
+          (nextQueue.currentIndex ?? 0).clamp(0, nextQueue.tracks.length - 1);
+      final replacement = nextQueue.tracks[replacementIdx];
+      if (!wasActivePlayback) {
+        _pendingColdStartResumeTrackId = replacement.id;
+        _pendingColdStartResumeMs = 0;
+        _playback = _playback.copyWith(
+          state: PlaybackState.paused,
+          currentTrack: replacement,
+          positionMs: 0,
+          durationMs: replacement.durationMs ?? 0,
+          bufferedBytes: 0,
+          clearError: true,
+          clearHandoffNotice: true,
+          queue: nextQueue,
+          context: nextCtx,
+          clearContext: nextCtx == null,
+        );
+      } else {
+        _clearColdStartResume();
+        _playback = _playback.copyWith(
+          queue: nextQueue,
+          context: nextCtx,
+          clearContext: nextCtx == null,
+        );
+      }
+      notifyListeners();
+      return;
+    }
+
+    _playback = _playback.copyWith(
+      queue: nextQueue,
+      context: nextCtx,
+      clearContext: nextCtx == null,
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> clearQueue() async {
+    _clearColdStartResume();
+    final snap = await rust_api.clearQueue();
+    _playback = _playback.copyWith(
+      state: PlaybackState.idle,
+      clearCurrentTrack: true,
+      clearContext: true,
+      positionMs: 0,
+      durationMs: 0,
+      bufferedBytes: 0,
+      clearError: true,
+      clearHandoffNotice: true,
+      queue: _mapQueue(snap),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setPlaybackContext(PlaybackContext context) async {
+    final snap = await rust_api.setPlaybackContext(
+      contextType: context.type,
+      contextId: context.id,
+      contextLabel: context.label,
+    );
+    final ctx = _mapContext(snap.context);
+    _playback = _playback.copyWith(
+      queue: _mapQueue(snap),
+      context: ctx,
+      clearContext: ctx == null,
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> persistSessionNow() async {
+    try {
+      await rust_api.persistPlaybackSession(
+        positionMs: BigInt.from(_playback.positionMs),
+      );
+    } catch (_) {
+      // Ignore non-fatal persistence errors during lifecycle transitions.
+    }
+  }
+
+  @override
+  Future<void> setReplayGainConfig(ReplayGainConfig config) async {
+    await rust_api.setReplayGainConfig(
+      mode: _toReplayGainModeDto(config.mode),
+      preampDb: config.preampDb,
+      fallbackPreampDb: config.fallbackPreampDb,
+      preventClipping: config.preventClipping,
+    );
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(replayGain: config),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setEqualizerConfig(EqualizerConfig config) async {
+    await rust_api.setEqualizerConfig(
+      enabled: config.enabled,
+      preampDb: config.preampDb,
+      bandsDb: config.bandsDb,
+      balance: config.balance,
+    );
+    final snap = await rust_api.getAudioDspSnapshot();
+    _applyDspSnapshot(snap);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> selectEqPreset(String presetId) async {
+    final snap = await rust_api.selectEqPreset(presetId: presetId);
+    _applyDspSnapshot(snap);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> saveCustomEqPreset({
+    required String id,
+    required String name,
+    required double preampDb,
+    required List<double> bandsDb,
+  }) async {
+    await rust_api.saveCustomEqPreset(
+      id: id,
+      name: name,
+      preampDb: preampDb,
+      bandsDb: bandsDb,
+    );
+    final snap = await rust_api.getAudioDspSnapshot();
+    _applyDspSnapshot(snap);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> deleteCustomEqPreset(String id) async {
+    await rust_api.deleteCustomEqPreset(id: id);
+    final snap = await rust_api.getAudioDspSnapshot();
+    _applyDspSnapshot(snap);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {
+    final clamped = await rust_api.setPlaybackSpeed(speed: speed);
+    _playback = _playback.copyWith(playbackSpeed: clamped.clamp(0.5, 2.0));
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setHighQualityResampler(bool enabled) async {
+    await rust_api.setAudioDspOptions(
+      gapless: false,
+      crossfadeMs: 0,
+      highQualityResampler: enabled,
+    );
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(highQualityResampler: enabled),
+    );
+    notifyListeners();
   }
 
   @override
@@ -934,6 +1360,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> jumpToQueueIndex(int index) async {
+    _clearColdStartResume();
     final qTracks = _playback.queue.tracks;
     if (index < 0 || index >= qTracks.length) return;
     await setQueue(qTracks, startIndex: index);
@@ -973,16 +1400,26 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   @override
   Future<void> togglePlayPause() async {
     final current = _playback.currentTrack;
-    if (current == null) return;
+    if (current == null) {
+      if (_playback.queue.tracks.isNotEmpty) {
+        final idx = (_playback.queue.currentIndex ?? 0)
+            .clamp(0, _playback.queue.tracks.length - 1);
+        await jumpToQueueIndex(idx);
+      }
+      return;
+    }
     if (isYouTubeTrack(current) &&
         _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
       await openYouTubeTrackInApp(current);
       return;
     }
-    if (_playback.state == PlaybackState.playing) {
+    if (_playback.state == PlaybackState.playing ||
+        _playback.state == PlaybackState.buffering) {
       await pause();
-    } else {
+    } else if (_playback.state == PlaybackState.paused) {
       await resume();
+    } else {
+      await playTrack(current);
     }
   }
 
@@ -993,16 +1430,42 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> resume() async {
+    final current = _playback.currentTrack;
+    if (current != null && _pendingColdStartResumeTrackId == current.id) {
+      final resumeMs = _pendingColdStartResumeMs;
+      _clearColdStartResume();
+      _playback = _playback.copyWith(clearHandoffNotice: true);
+      try {
+        await rust_api.playTrackFromPosition(
+          trackId: current.id,
+          startPositionMs: BigInt.from(resumeMs),
+        );
+      } catch (e) {
+        _playback = _playback.copyWith(
+          state: PlaybackState.error,
+          currentTrack: current,
+          lastError: formatPlaybackError(
+            e.toString(),
+            isYouTube: isYouTubeTrack(current),
+          ),
+          clearHandoffNotice: true,
+        );
+        notifyListeners();
+      }
+      return;
+    }
     await rust_api.sendAudioCommand(cmd: const rust_api.AudioCommandDto.resume());
   }
 
   @override
   Future<void> stop() async {
+    _clearColdStartResume();
     await rust_api.sendAudioCommand(cmd: const rust_api.AudioCommandDto.stop());
   }
 
   @override
   Future<void> nextTrack() async {
+    _clearColdStartResume();
     final q = _playback.queue;
     if (_youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic &&
         !q.shuffle &&
@@ -1033,6 +1496,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> previousTrack() async {
+    _clearColdStartResume();
     final q = _playback.queue;
     if (_youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic &&
         !q.shuffle &&
@@ -1063,6 +1527,11 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> seekMs(int positionMs) async {
+    if (_pendingColdStartResumeTrackId != null) {
+      _pendingColdStartResumeMs = positionMs;
+      _playback = _playback.copyWith(positionMs: positionMs);
+      notifyListeners();
+    }
     await rust_api.sendAudioCommand(
       cmd: rust_api.AudioCommandDto.seekMs(positionMs: BigInt.from(positionMs)),
     );
@@ -1073,13 +1542,24 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     final clamped = volume.clamp(0.0, 1.0);
     _playback = _playback.copyWith(volume: clamped);
     notifyListeners();
-    await rust_api.sendAudioCommand(
-      cmd: rust_api.AudioCommandDto.setVolume(volume: clamped),
-    );
+    if (_systemAudio.usesSystemVolume) {
+      await _systemAudio.setSystemVolume(clamped);
+    } else {
+      _desktopVolumePref = clamped;
+      await rust_api.sendAudioCommand(
+        cmd: rust_api.AudioCommandDto.setVolume(volume: clamped),
+      );
+      _scheduleSaveUiPrefs();
+    }
   }
 
   @override
   void dispose() {
+    _prefsSaveTimer?.cancel();
+    if (_systemAudio.usesSystemVolume) {
+      _systemAudio.removeVolumeListener(_handleSystemVolumeChanged);
+      _systemAudio.removeRouteListener(_handleAudioRouteChanged);
+    }
     unawaited(_playbackSub?.cancel());
     super.dispose();
   }
@@ -1116,6 +1596,10 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       channels: dto.channels,
       bitrateKbps: dto.bitrateKbps,
       artworkHash: dto.artworkHash,
+      rgTrackGainDb: dto.rgTrackGainDb,
+      rgTrackPeak: dto.rgTrackPeak,
+      rgAlbumGainDb: dto.rgAlbumGainDb,
+      rgAlbumPeak: dto.rgAlbumPeak,
     );
   }
 
@@ -1207,6 +1691,41 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     }
   }
 
+  static PlaybackContext? _mapContext(rust_api.PlaybackContextDto? dto) {
+    if (dto == null ||
+        dto.contextType.trim().isEmpty ||
+        dto.contextId.trim().isEmpty) {
+      return null;
+    }
+    return PlaybackContext(
+      type: dto.contextType,
+      id: dto.contextId,
+      label: dto.contextLabel,
+    );
+  }
+
+  static ReplayGainMode _mapReplayGainMode(rust_api.ReplayGainModeDto mode) {
+    switch (mode) {
+      case rust_api.ReplayGainModeDto.off:
+        return ReplayGainMode.off;
+      case rust_api.ReplayGainModeDto.track:
+        return ReplayGainMode.track;
+      case rust_api.ReplayGainModeDto.album:
+        return ReplayGainMode.album;
+    }
+  }
+
+  static rust_api.ReplayGainModeDto _toReplayGainModeDto(ReplayGainMode mode) {
+    switch (mode) {
+      case ReplayGainMode.off:
+        return rust_api.ReplayGainModeDto.off;
+      case ReplayGainMode.track:
+        return rust_api.ReplayGainModeDto.track;
+      case ReplayGainMode.album:
+        return rust_api.ReplayGainModeDto.album;
+    }
+  }
+
   static rust_api.RepeatModeDto _toRepeatModeDto(QueueRepeatMode r) {
     switch (r) {
       case QueueRepeatMode.off:
@@ -1229,16 +1748,64 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
     YouTubeMusicLauncher? youtubeLauncher,
     YouTubePlaybackMode initialYouTubeMode =
         YouTubePlaybackMode.handoffToYouTubeMusic,
+    SystemAudioController? systemAudio,
   })  : _youtubeLauncher = youtubeLauncher ??
             YouTubeMusicLauncher(
               launchDelegate: (uri, mode) async => true,
               isIOSOverride: () => false,
             ),
-        _youtubePlaybackMode = initialYouTubeMode;
+        _youtubePlaybackMode = initialYouTubeMode,
+        _systemAudio = systemAudio ?? const NoopSystemAudioController() {
+    if (_systemAudio.usesSystemVolume) {
+      _playback = _playback.copyWith(usesSystemVolume: true);
+      _systemAudio.addVolumeListener(_onSystemVolumeChanged);
+      _systemAudio.addRouteListener(_onAudioRouteChanged);
+      unawaited(refreshSystemAudioState());
+    }
+  }
 
   final bool youtubeEnabled;
   final YouTubeMusicLauncher _youtubeLauncher;
+  final SystemAudioController _systemAudio;
   YouTubePlaybackMode _youtubePlaybackMode;
+  double _softwareEngineVolume = 1.0;
+
+  /// Mirrors the Rust PCM software gain (`1.0` on mobile Plan A; tracks slider on desktop).
+  double get softwareEngineVolume => _softwareEngineVolume;
+
+  void _onSystemVolumeChanged(double volume) {
+    _playback = _playback.copyWith(
+      volume: volume.clamp(0.0, 1.0),
+      usesSystemVolume: true,
+    );
+    notifyListeners();
+  }
+
+  void _onAudioRouteChanged(AudioRouteInfo route, double? volume) {
+    _playback = _playback.copyWith(
+      audioRoute: route,
+      volume: volume?.clamp(0.0, 1.0) ?? _playback.volume,
+      usesSystemVolume: _systemAudio.usesSystemVolume,
+    );
+    notifyListeners();
+  }
+
+  @override
+  SystemAudioController get systemAudio => _systemAudio;
+
+  @override
+  Future<void> refreshSystemAudioState() async {
+    if (!_systemAudio.usesSystemVolume) return;
+    _softwareEngineVolume = 1.0;
+    final sysVol = await _systemAudio.getSystemVolume();
+    final route = await _systemAudio.getAudioRoute();
+    _playback = _playback.copyWith(
+      usesSystemVolume: true,
+      volume: sysVol ?? _playback.volume,
+      audioRoute: route ?? _playback.audioRoute,
+    );
+    notifyListeners();
+  }
 
   final List<MusicSource> _sources = [
     const MusicSource(
@@ -1315,6 +1882,8 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
 
   final Map<String, List<MusicTrack>> _playlistTracks = {};
   final Map<String, CloudOAuthStart> _pendingOAuth = {};
+  final List<EqPreset> _presets = List<EqPreset>.from(EqPreset.builtins);
+  int persistSessionCalls = 0;
   PlaybackSnapshot _playback = const PlaybackSnapshot();
   ScanProgressModel? _activeScan;
 
@@ -1585,6 +2154,34 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   Future<void> deleteSource(String sourceId) async {
     _sources.removeWhere((s) => s.id == sourceId);
     _tracks.removeWhere((t) => t.sourceId == sourceId);
+    for (final list in _playlistTracks.values) {
+      list.removeWhere((t) => t.sourceId == sourceId);
+    }
+
+    final activeTrack = _playback.currentTrack;
+    final activeDeleted =
+        activeTrack != null && activeTrack.sourceId == sourceId;
+    final remainingQueue = _playback.queue.tracks
+        .where((t) => t.sourceId != sourceId)
+        .toList();
+    int? nextIdx;
+    if (!activeDeleted && activeTrack != null && remainingQueue.isNotEmpty) {
+      final found = remainingQueue.indexWhere((t) => t.id == activeTrack.id);
+      nextIdx = found >= 0 ? found : null;
+    }
+    _playback = _playback.copyWith(
+      state: activeDeleted ? PlaybackState.idle : _playback.state,
+      clearCurrentTrack: activeDeleted,
+      positionMs: activeDeleted ? 0 : _playback.positionMs,
+      durationMs: activeDeleted ? 0 : _playback.durationMs,
+      bufferedBytes: activeDeleted ? 0 : _playback.bufferedBytes,
+      clearHandoffNotice: activeDeleted,
+      queue: _playback.queue.copyWith(
+        tracks: remainingQueue,
+        currentIndex: nextIdx,
+        clearCurrentIndex: nextIdx == null,
+      ),
+    );
     notifyListeners();
   }
 
@@ -1708,6 +2305,7 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
     MusicTrack track, {
     List<MusicTrack>? queue,
     String? playlistExternalId,
+    PlaybackContext? playbackContext,
   }) async {
     QueueSnapshot nextQueue = _playback.queue;
     if (queue != null && queue.isNotEmpty) {
@@ -1726,9 +2324,11 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
       }
     }
 
+    final nextContext = playbackContext ?? _playback.context;
+
     if (isYouTubeTrack(track) &&
         _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
-      _playback = _playback.copyWith(queue: nextQueue);
+      _playback = _playback.copyWith(queue: nextQueue, context: nextContext);
       await openYouTubeTrackInApp(
         track,
         playlistExternalId: playlistExternalId,
@@ -1744,6 +2344,7 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
       bufferedBytes: 1024 * 512,
       totalBytes: 1024 * 1024,
       queue: nextQueue,
+      context: nextContext,
       clearError: true,
       clearHandoffNotice: true,
     );
@@ -1766,14 +2367,236 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   }
 
   @override
+  Future<void> playNext(MusicTrack track) async {
+    final list = List<MusicTrack>.from(_playback.queue.tracks);
+    final cur = _playback.queue.currentIndex;
+    final insertIdx = cur != null ? (cur + 1).clamp(0, list.length) : 0;
+    list.insert(insertIdx, track);
+    final nextCur = (cur == null && list.length == 1) ? 0 : cur;
+    await setQueue(list, startIndex: nextCur);
+  }
+
+  @override
+  Future<void> enqueueTrack(MusicTrack track) => enqueueTracks([track]);
+
+  @override
+  Future<void> enqueueTracks(List<MusicTrack> tracks) async {
+    if (tracks.isEmpty) return;
+    final list = List<MusicTrack>.from(_playback.queue.tracks);
+    final wasEmpty = list.isEmpty;
+    list.addAll(tracks);
+    final nextCur = wasEmpty ? 0 : _playback.queue.currentIndex;
+    await setQueue(list, startIndex: nextCur);
+  }
+
+  @override
+  Future<void> clearQueue() async {
+    _playback = _playback.copyWith(
+      state: PlaybackState.idle,
+      clearCurrentTrack: true,
+      clearContext: true,
+      positionMs: 0,
+      durationMs: 0,
+      bufferedBytes: 0,
+      clearError: true,
+      clearHandoffNotice: true,
+      queue: _playback.queue.copyWith(
+        tracks: const [],
+        clearCurrentIndex: true,
+      ),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setPlaybackContext(PlaybackContext context) async {
+    _playback = _playback.copyWith(context: context);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> persistSessionNow() async {
+    persistSessionCalls += 1;
+  }
+
+  @override
+  Future<void> setReplayGainConfig(ReplayGainConfig config) async {
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(replayGain: config),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setEqualizerConfig(EqualizerConfig config) async {
+    final normalizedBands = List<double>.generate(
+      EqualizerConfig.frequenciesHz.length,
+      (i) => (i < config.bandsDb.length ? config.bandsDb[i] : 0.0)
+          .clamp(-12.0, 12.0),
+    );
+    final nextEq = config.copyWith(
+      preampDb: config.preampDb.clamp(-12.0, 12.0),
+      bandsDb: normalizedBands,
+      balance: config.balance.clamp(-1.0, 1.0),
+    );
+    String? matchedPresetId;
+    for (final p in _presets) {
+      if ((p.preampDb - nextEq.preampDb).abs() < 1e-3 &&
+          p.bandsDb.length == nextEq.bandsDb.length &&
+          List<int>.generate(p.bandsDb.length, (i) => i).every(
+            (i) => (p.bandsDb[i] - nextEq.bandsDb[i]).abs() < 1e-3,
+          )) {
+        matchedPresetId = p.id;
+        break;
+      }
+    }
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(
+        equalizer: nextEq,
+        activePresetId: matchedPresetId,
+        clearActivePreset: matchedPresetId == null,
+        presets: List<EqPreset>.unmodifiable(_presets),
+      ),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> selectEqPreset(String presetId) async {
+    final preset = _presets.firstWhere(
+      (p) => p.id == presetId,
+      orElse: () => EqPreset.builtins.first,
+    );
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(
+        equalizer: _playback.dsp.equalizer.copyWith(
+          enabled: true,
+          preampDb: preset.preampDb,
+          bandsDb: List<double>.from(preset.bandsDb),
+        ),
+        activePresetId: preset.id,
+        presets: List<EqPreset>.unmodifiable(_presets),
+      ),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> saveCustomEqPreset({
+    required String id,
+    required String name,
+    required double preampDb,
+    required List<double> bandsDb,
+  }) async {
+    final cleanId = id.trim();
+    final cleanName = name.trim();
+    if (cleanId.isEmpty || cleanName.isEmpty) return;
+    final preset = EqPreset(
+      id: cleanId,
+      name: cleanName,
+      preampDb: preampDb.clamp(-12.0, 12.0),
+      bandsDb: List<double>.generate(
+        EqualizerConfig.frequenciesHz.length,
+        (i) => (i < bandsDb.length ? bandsDb[i] : 0.0).clamp(-12.0, 12.0),
+      ),
+      isBuiltin: false,
+    );
+    final existingIdx = _presets.indexWhere((p) => p.id == cleanId);
+    if (existingIdx >= 0) {
+      if (!_presets[existingIdx].isBuiltin) {
+        _presets[existingIdx] = preset;
+      }
+    } else {
+      _presets.add(preset);
+    }
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(
+        presets: List<EqPreset>.unmodifiable(_presets),
+      ),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> deleteCustomEqPreset(String id) async {
+    _presets.removeWhere((p) => !p.isBuiltin && p.id == id);
+    final clearActive = _playback.dsp.activePresetId == id;
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(
+        clearActivePreset: clearActive,
+        presets: List<EqPreset>.unmodifiable(_presets),
+      ),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {
+    final clamped = speed.isFinite ? speed.clamp(0.5, 2.0) : 1.0;
+    _playback = _playback.copyWith(playbackSpeed: clamped);
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setHighQualityResampler(bool enabled) async {
+    _playback = _playback.copyWith(
+      dsp: _playback.dsp.copyWith(highQualityResampler: enabled),
+    );
+    notifyListeners();
+  }
+
+  @override
   Future<void> removeFromQueue(int index) async {
     final list = List<MusicTrack>.from(_playback.queue.tracks);
     if (index < 0 || index >= list.length) return;
+    final oldCur = _playback.queue.currentIndex;
+    final removedWasCurrent = oldCur != null && index == oldCur;
+    final wasActivePlayback = _playback.state == PlaybackState.playing ||
+        _playback.state == PlaybackState.buffering;
+
     list.removeAt(index);
-    var cur = _playback.queue.currentIndex;
+
     if (list.isEmpty) {
-      cur = null;
-    } else if (cur != null) {
+      await setQueue(const [], startIndex: null);
+      if (_playback.currentTrack != null ||
+          _playback.state != PlaybackState.idle) {
+        _playback = _playback.copyWith(
+          state: PlaybackState.idle,
+          clearCurrentTrack: true,
+          positionMs: 0,
+          durationMs: 0,
+          bufferedBytes: 0,
+          clearError: true,
+          clearHandoffNotice: true,
+        );
+        notifyListeners();
+      }
+      return;
+    }
+
+    if (removedWasCurrent) {
+      final nextIdx = index < list.length ? index : list.length - 1;
+      await setQueue(list, startIndex: nextIdx);
+      if (wasActivePlayback) {
+        await jumpToQueueIndex(nextIdx);
+      } else {
+        final replacement = list[nextIdx];
+        _playback = _playback.copyWith(
+          state: PlaybackState.paused,
+          currentTrack: replacement,
+          positionMs: 0,
+          durationMs: replacement.durationMs ?? 0,
+          bufferedBytes: 0,
+          clearError: true,
+          clearHandoffNotice: true,
+        );
+        notifyListeners();
+      }
+      return;
+    }
+
+    var cur = oldCur;
+    if (cur != null) {
       if (index < cur) {
         cur -= 1;
       } else if (cur >= list.length) {
@@ -1823,20 +2646,27 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   @override
   Future<void> togglePlayPause() async {
     final current = _playback.currentTrack;
-    if (current == null) return;
+    if (current == null) {
+      if (_playback.queue.tracks.isNotEmpty) {
+        final idx = (_playback.queue.currentIndex ?? 0)
+            .clamp(0, _playback.queue.tracks.length - 1);
+        await jumpToQueueIndex(idx);
+      }
+      return;
+    }
     if (isYouTubeTrack(current) &&
         _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {
       await openYouTubeTrackInApp(current);
       return;
     }
-    final next = _playback.state == PlaybackState.playing
-        ? PlaybackState.paused
-        : PlaybackState.playing;
-    _playback = _playback.copyWith(
-      state: next,
-      clearHandoffNotice: next == PlaybackState.playing,
-    );
-    notifyListeners();
+    if (_playback.state == PlaybackState.playing ||
+        _playback.state == PlaybackState.buffering) {
+      await pause();
+    } else if (_playback.state == PlaybackState.paused) {
+      await resume();
+    } else {
+      await playTrack(current);
+    }
   }
 
   @override
@@ -1890,7 +2720,23 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
 
   @override
   Future<void> setVolume(double volume) async {
-    _playback = _playback.copyWith(volume: volume.clamp(0.0, 1.0));
+    final clamped = volume.clamp(0.0, 1.0);
+    _playback = _playback.copyWith(volume: clamped);
     notifyListeners();
+    if (_systemAudio.usesSystemVolume) {
+      _softwareEngineVolume = 1.0;
+      await _systemAudio.setSystemVolume(clamped);
+    } else {
+      _softwareEngineVolume = clamped;
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_systemAudio.usesSystemVolume) {
+      _systemAudio.removeVolumeListener(_onSystemVolumeChanged);
+      _systemAudio.removeRouteListener(_onAudioRouteChanged);
+    }
+    super.dispose();
   }
 }

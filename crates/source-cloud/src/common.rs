@@ -4,13 +4,76 @@ use bytes::Bytes;
 use chrono::DateTime;
 use core_model::{SourceError, SourceId, TokenProvider};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use url::{Host, Url};
+
+fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+}
+
+/// Returns `true` when `url` targets loopback (`localhost`, `127.0.0.0/8`, `::1`)
+/// or private RFC1918 / link-local / mDNS LAN addresses (`10/8`, `172.16/12`, `192.168/16`, `*.local`).
+pub fn is_local_or_private_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => is_private_or_loopback_v4(ip),
+        Some(Host::Ipv6(ip)) => {
+            if ip.is_loopback() || ip.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_private_or_loopback_v4(v4);
+            }
+            let seg0 = ip.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+                return true;
+            }
+            match lower.parse::<IpAddr>() {
+                Ok(IpAddr::V4(v4)) => is_private_or_loopback_v4(v4),
+                Ok(IpAddr::V6(v6)) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+                Err(_) => false,
+            }
+        }
+        None => false,
+    }
+}
+
+pub fn is_local_or_private_url_str(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .map(|u| is_local_or_private_url(&u))
+        .unwrap_or(false)
+}
 
 pub fn build_http_client() -> Result<Client, SourceError> {
     Client::builder()
         .user_agent("OpenMusic/0.1")
         .build()
         .map_err(|e| SourceError::Network(format!("failed to build HTTP client: {e}")))
+}
+
+pub fn build_direct_http_client() -> Result<Client, SourceError> {
+    Client::builder()
+        .user_agent("OpenMusic/0.1")
+        .no_proxy()
+        .build()
+        .map_err(|e| SourceError::Network(format!("failed to build direct HTTP client: {e}")))
+}
+
+pub fn build_http_client_for_url(raw_url: &str) -> Result<Client, SourceError> {
+    if is_local_or_private_url_str(raw_url) {
+        build_direct_http_client()
+    } else {
+        build_http_client()
+    }
 }
 
 /// Normalize a logical filesystem path to always begin with `/` and have no trailing `/` (except `/`).

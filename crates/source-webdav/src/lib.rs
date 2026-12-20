@@ -8,7 +8,45 @@ use quick_xml::Reader;
 use reqwest::header::{HeaderValue, RANGE};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use url::Url;
+use std::net::{IpAddr, Ipv4Addr};
+use url::{Host, Url};
+
+fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+}
+
+fn is_local_or_private_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => is_private_or_loopback_v4(ip),
+        Some(Host::Ipv6(ip)) => {
+            if ip.is_loopback() || ip.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_private_or_loopback_v4(v4);
+            }
+            let seg0 = ip.segments()[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+                return true;
+            }
+            match lower.parse::<IpAddr>() {
+                Ok(IpAddr::V4(v4)) => is_private_or_loopback_v4(v4),
+                Ok(IpAddr::V6(v6)) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+                Err(_) => false,
+            }
+        }
+        None => false,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebDavConfig {
@@ -35,8 +73,11 @@ impl WebDavSource {
         let base_url = Url::parse(&normalized)
             .map_err(|e| SourceError::InvalidConfig(format!("invalid WebDAV URL: {e}")))?;
 
-        let client = Client::builder()
-            .user_agent("OpenMusic/0.1")
+        let mut builder = Client::builder().user_agent("OpenMusic/0.1");
+        if is_local_or_private_url(&base_url) {
+            builder = builder.no_proxy();
+        }
+        let client = builder
             .build()
             .map_err(|e| SourceError::Network(e.to_string()))?;
 

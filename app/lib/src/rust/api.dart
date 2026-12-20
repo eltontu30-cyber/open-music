@@ -10,7 +10,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `app_slot`, `extract_endpoint`, `require_app`, `source_to_dto`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 Future<void> initApp({required String dataDir}) =>
     RustLib.instance.api.crateApiInitApp(dataDir: dataDir);
@@ -159,8 +159,102 @@ Stream<PlaybackEventDto> subscribePlayback() =>
 Future<void> playTrack({required String trackId}) =>
     RustLib.instance.api.crateApiPlayTrack(trackId: trackId);
 
+Future<void> playTrackFromPosition({
+  required String trackId,
+  required BigInt startPositionMs,
+}) => RustLib.instance.api.crateApiPlayTrackFromPosition(
+  trackId: trackId,
+  startPositionMs: startPositionMs,
+);
+
 Future<void> sendAudioCommand({required AudioCommandDto cmd}) =>
     RustLib.instance.api.crateApiSendAudioCommand(cmd: cmd);
+
+Future<void> setReplayGainConfig({
+  required ReplayGainModeDto mode,
+  required double preampDb,
+  required double fallbackPreampDb,
+  required bool preventClipping,
+}) => RustLib.instance.api.crateApiSetReplayGainConfig(
+  mode: mode,
+  preampDb: preampDb,
+  fallbackPreampDb: fallbackPreampDb,
+  preventClipping: preventClipping,
+);
+
+Future<void> setEqualizerConfig({
+  required bool enabled,
+  required double preampDb,
+  required List<double> bandsDb,
+  required double balance,
+}) => RustLib.instance.api.crateApiSetEqualizerConfig(
+  enabled: enabled,
+  preampDb: preampDb,
+  bandsDb: bandsDb,
+  balance: balance,
+);
+
+Future<double> setPlaybackSpeed({required double speed}) =>
+    RustLib.instance.api.crateApiSetPlaybackSpeed(speed: speed);
+
+Future<void> setAudioDspOptions({
+  required bool gapless,
+  required int crossfadeMs,
+  required bool highQualityResampler,
+}) => RustLib.instance.api.crateApiSetAudioDspOptions(
+  gapless: gapless,
+  crossfadeMs: crossfadeMs,
+  highQualityResampler: highQualityResampler,
+);
+
+Future<AudioDspSnapshotDto> getAudioDspSnapshot() =>
+    RustLib.instance.api.crateApiGetAudioDspSnapshot();
+
+Future<List<EqPresetDto>> saveCustomEqPreset({
+  required String id,
+  required String name,
+  required double preampDb,
+  required List<double> bandsDb,
+}) => RustLib.instance.api.crateApiSaveCustomEqPreset(
+  id: id,
+  name: name,
+  preampDb: preampDb,
+  bandsDb: bandsDb,
+);
+
+Future<List<EqPresetDto>> deleteCustomEqPreset({required String id}) =>
+    RustLib.instance.api.crateApiDeleteCustomEqPreset(id: id);
+
+Future<AudioDspSnapshotDto> selectEqPreset({required String presetId}) =>
+    RustLib.instance.api.crateApiSelectEqPreset(presetId: presetId);
+
+Future<QueueSnapshotDto> playNext({required String trackId}) =>
+    RustLib.instance.api.crateApiPlayNext(trackId: trackId);
+
+Future<QueueSnapshotDto> enqueueTracks({required List<String> trackIds}) =>
+    RustLib.instance.api.crateApiEnqueueTracks(trackIds: trackIds);
+
+Future<QueueSnapshotDto> removeQueueItem({required int index}) =>
+    RustLib.instance.api.crateApiRemoveQueueItem(index: index);
+
+Future<QueueSnapshotDto> clearQueue() =>
+    RustLib.instance.api.crateApiClearQueue();
+
+Future<QueueSnapshotDto> setPlaybackContext({
+  required String contextType,
+  required String contextId,
+  required String contextLabel,
+}) => RustLib.instance.api.crateApiSetPlaybackContext(
+  contextType: contextType,
+  contextId: contextId,
+  contextLabel: contextLabel,
+);
+
+Future<RestoredPlaybackSessionDto?> restorePlaybackSession() =>
+    RustLib.instance.api.crateApiRestorePlaybackSession();
+
+Future<void> persistPlaybackSession({BigInt? positionMs}) =>
+    RustLib.instance.api.crateApiPersistPlaybackSession(positionMs: positionMs);
 
 Future<QueueSnapshotDto> setQueue({
   required List<String> trackIds,
@@ -199,6 +293,136 @@ sealed class AudioCommandDto with _$AudioCommandDto {
       AudioCommandDto_SetVolume;
 }
 
+class AudioDspOptionsDto {
+  final bool gapless;
+  final int crossfadeMs;
+  final bool highQualityResampler;
+
+  const AudioDspOptionsDto({
+    required this.gapless,
+    required this.crossfadeMs,
+    required this.highQualityResampler,
+  });
+
+  @override
+  int get hashCode =>
+      gapless.hashCode ^ crossfadeMs.hashCode ^ highQualityResampler.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AudioDspOptionsDto &&
+          runtimeType == other.runtimeType &&
+          gapless == other.gapless &&
+          crossfadeMs == other.crossfadeMs &&
+          highQualityResampler == other.highQualityResampler;
+}
+
+class AudioDspSnapshotDto {
+  final ReplayGainConfigDto replayGain;
+  final EqualizerConfigDto equalizer;
+  final double speed;
+  final AudioDspOptionsDto options;
+  final String? activePresetId;
+  final List<EqPresetDto> presets;
+
+  const AudioDspSnapshotDto({
+    required this.replayGain,
+    required this.equalizer,
+    required this.speed,
+    required this.options,
+    this.activePresetId,
+    required this.presets,
+  });
+
+  @override
+  int get hashCode =>
+      replayGain.hashCode ^
+      equalizer.hashCode ^
+      speed.hashCode ^
+      options.hashCode ^
+      activePresetId.hashCode ^
+      presets.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AudioDspSnapshotDto &&
+          runtimeType == other.runtimeType &&
+          replayGain == other.replayGain &&
+          equalizer == other.equalizer &&
+          speed == other.speed &&
+          options == other.options &&
+          activePresetId == other.activePresetId &&
+          presets == other.presets;
+}
+
+class EqPresetDto {
+  final String id;
+  final String name;
+  final double preampDb;
+  final Float32List bandsDb;
+  final bool isBuiltin;
+
+  const EqPresetDto({
+    required this.id,
+    required this.name,
+    required this.preampDb,
+    required this.bandsDb,
+    required this.isBuiltin,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      preampDb.hashCode ^
+      bandsDb.hashCode ^
+      isBuiltin.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EqPresetDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          preampDb == other.preampDb &&
+          bandsDb == other.bandsDb &&
+          isBuiltin == other.isBuiltin;
+}
+
+class EqualizerConfigDto {
+  final bool enabled;
+  final double preampDb;
+  final Float32List bandsDb;
+  final double balance;
+
+  const EqualizerConfigDto({
+    required this.enabled,
+    required this.preampDb,
+    required this.bandsDb,
+    required this.balance,
+  });
+
+  @override
+  int get hashCode =>
+      enabled.hashCode ^
+      preampDb.hashCode ^
+      bandsDb.hashCode ^
+      balance.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EqualizerConfigDto &&
+          runtimeType == other.runtimeType &&
+          enabled == other.enabled &&
+          preampDb == other.preampDb &&
+          bandsDb == other.bandsDb &&
+          balance == other.balance;
+}
+
 class PkceStartResultDto {
   final String sessionId;
   final String authorizeUrl;
@@ -222,6 +446,31 @@ class PkceStartResultDto {
           sessionId == other.sessionId &&
           authorizeUrl == other.authorizeUrl &&
           state == other.state;
+}
+
+class PlaybackContextDto {
+  final String contextType;
+  final String contextId;
+  final String contextLabel;
+
+  const PlaybackContextDto({
+    required this.contextType,
+    required this.contextId,
+    required this.contextLabel,
+  });
+
+  @override
+  int get hashCode =>
+      contextType.hashCode ^ contextId.hashCode ^ contextLabel.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PlaybackContextDto &&
+          runtimeType == other.runtimeType &&
+          contextType == other.contextType &&
+          contextId == other.contextId &&
+          contextLabel == other.contextLabel;
 }
 
 @freezed
@@ -302,12 +551,14 @@ class QueueSnapshotDto {
   final int? currentIndex;
   final bool shuffle;
   final RepeatModeDto repeatMode;
+  final PlaybackContextDto? context;
 
   const QueueSnapshotDto({
     required this.tracks,
     this.currentIndex,
     required this.shuffle,
     required this.repeatMode,
+    this.context,
   });
 
   @override
@@ -315,7 +566,8 @@ class QueueSnapshotDto {
       tracks.hashCode ^
       currentIndex.hashCode ^
       shuffle.hashCode ^
-      repeatMode.hashCode;
+      repeatMode.hashCode ^
+      context.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -325,10 +577,79 @@ class QueueSnapshotDto {
           tracks == other.tracks &&
           currentIndex == other.currentIndex &&
           shuffle == other.shuffle &&
-          repeatMode == other.repeatMode;
+          repeatMode == other.repeatMode &&
+          context == other.context;
 }
 
 enum RepeatModeDto { off, all, one }
+
+class ReplayGainConfigDto {
+  final ReplayGainModeDto mode;
+  final double preampDb;
+  final double fallbackPreampDb;
+  final bool preventClipping;
+
+  const ReplayGainConfigDto({
+    required this.mode,
+    required this.preampDb,
+    required this.fallbackPreampDb,
+    required this.preventClipping,
+  });
+
+  @override
+  int get hashCode =>
+      mode.hashCode ^
+      preampDb.hashCode ^
+      fallbackPreampDb.hashCode ^
+      preventClipping.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ReplayGainConfigDto &&
+          runtimeType == other.runtimeType &&
+          mode == other.mode &&
+          preampDb == other.preampDb &&
+          fallbackPreampDb == other.fallbackPreampDb &&
+          preventClipping == other.preventClipping;
+}
+
+enum ReplayGainModeDto { off, track, album }
+
+class RestoredPlaybackSessionDto {
+  final QueueSnapshotDto queue;
+  final TrackDto? currentTrack;
+  final BigInt positionMs;
+  final double speed;
+  final PlaybackContextDto? context;
+
+  const RestoredPlaybackSessionDto({
+    required this.queue,
+    this.currentTrack,
+    required this.positionMs,
+    required this.speed,
+    this.context,
+  });
+
+  @override
+  int get hashCode =>
+      queue.hashCode ^
+      currentTrack.hashCode ^
+      positionMs.hashCode ^
+      speed.hashCode ^
+      context.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RestoredPlaybackSessionDto &&
+          runtimeType == other.runtimeType &&
+          queue == other.queue &&
+          currentTrack == other.currentTrack &&
+          positionMs == other.positionMs &&
+          speed == other.speed &&
+          context == other.context;
+}
 
 class ScanProgressDto {
   final String sourceId;
@@ -466,6 +787,10 @@ class TrackDto {
   final int? channels;
   final int? bitrateKbps;
   final String? artworkHash;
+  final double? rgTrackGainDb;
+  final double? rgTrackPeak;
+  final double? rgAlbumGainDb;
+  final double? rgAlbumPeak;
 
   const TrackDto({
     required this.id,
@@ -486,6 +811,10 @@ class TrackDto {
     this.channels,
     this.bitrateKbps,
     this.artworkHash,
+    this.rgTrackGainDb,
+    this.rgTrackPeak,
+    this.rgAlbumGainDb,
+    this.rgAlbumPeak,
   });
 
   @override
@@ -507,7 +836,11 @@ class TrackDto {
       bitDepth.hashCode ^
       channels.hashCode ^
       bitrateKbps.hashCode ^
-      artworkHash.hashCode;
+      artworkHash.hashCode ^
+      rgTrackGainDb.hashCode ^
+      rgTrackPeak.hashCode ^
+      rgAlbumGainDb.hashCode ^
+      rgAlbumPeak.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -531,7 +864,11 @@ class TrackDto {
           bitDepth == other.bitDepth &&
           channels == other.channels &&
           bitrateKbps == other.bitrateKbps &&
-          artworkHash == other.artworkHash;
+          artworkHash == other.artworkHash &&
+          rgTrackGainDb == other.rgTrackGainDb &&
+          rgTrackPeak == other.rgTrackPeak &&
+          rgAlbumGainDb == other.rgAlbumGainDb &&
+          rgAlbumPeak == other.rgAlbumPeak;
 }
 
 class TrackPlaybackMetaDto {

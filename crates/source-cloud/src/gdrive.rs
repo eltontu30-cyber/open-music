@@ -1,7 +1,7 @@
 //! Google Drive API v3 `FileSystemSource` adapter.
 
 use crate::common::{
-    build_http_client, join_logical_path, normalize_logical_path, parse_range_response,
+    build_http_client_for_url, join_logical_path, normalize_logical_path, parse_range_response,
     parse_rfc3339_timestamp, send_with_bearer_refresh,
 };
 use async_trait::async_trait;
@@ -119,13 +119,14 @@ impl GoogleDriveSource {
         let mut cache = HashMap::new();
         cache.insert("/".to_string(), root_folder_id.clone());
 
+        let client = build_http_client_for_url(&api_base)?;
         Ok(Self {
             id,
             config,
             api_base,
             root_folder_id,
             tokens,
-            client: build_http_client()?,
+            client,
             path_cache: RwLock::new(cache),
         })
     }

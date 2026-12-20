@@ -1,15 +1,21 @@
 import 'dart:async';
 
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/music_models.dart';
 import '../providers/app_providers.dart';
 import '../services/engine_client.dart';
+import '../theme/app_theme.dart';
+import '../widgets/ag_components.dart';
 import '../widgets/artwork_box.dart';
+import '../widgets/queue_drawer.dart';
+import 'playlists_view.dart';
 
-enum _LibraryTab { tracks, albums, artists }
-
+/// Unified YouTube Music-style Library page with Antigravity Obsidian styling.
+///
+/// Horizontal category pills switch cleanly between 歌曲 / 歌单 / 专辑 / 歌手.
 class LibraryView extends ConsumerStatefulWidget {
   const LibraryView({super.key});
 
@@ -18,7 +24,6 @@ class LibraryView extends ConsumerStatefulWidget {
 }
 
 class _LibraryViewState extends ConsumerState<LibraryView> {
-  _LibraryTab _tab = _LibraryTab.tracks;
   late final TextEditingController _searchCtrl;
   Timer? _searchDebounce;
   int _searchSeq = 0;
@@ -63,9 +68,8 @@ class _LibraryViewState extends ConsumerState<LibraryView> {
 
   Future<void> _executeAsyncSearch(String query, int seq) async {
     try {
-      final results = await ref
-          .read(engineClientProvider)
-          .searchTracksAsync(query);
+      final results =
+          await ref.read(engineClientProvider).searchTracksAsync(query);
       if (!mounted || seq != _searchSeq) return;
       setState(() {
         _activeAsyncQuery = query;
@@ -84,6 +88,8 @@ class _LibraryViewState extends ConsumerState<LibraryView> {
   Widget build(BuildContext context) {
     final engine = ref.watch(engineClientProvider);
     final query = ref.watch(librarySearchQueryProvider);
+    final category = ref.watch(libraryCategoryProvider);
+    final isWide = MediaQuery.of(context).size.width >= 720;
 
     return ListenableBuilder(
       listenable: engine,
@@ -91,228 +97,274 @@ class _LibraryViewState extends ConsumerState<LibraryView> {
         final tracks = query.trim().isEmpty
             ? engine.tracks
             : (_activeAsyncQuery == query && _asyncSearchResults != null
-                  ? _asyncSearchResults!
-                  : engine.searchTracks(query));
+                ? _asyncSearchResults!
+                : engine.searchTracks(query));
         final currentId = engine.playback.currentTrack?.id;
-        final isWide = MediaQuery.of(context).size.width >= 720;
+        final isPlaying = engine.playback.state == PlaybackState.playing;
 
-        return Padding(
-          padding: EdgeInsets.all(isWide ? 20 : 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Header
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                isWide ? 24 : 16,
+                isWide ? 18 : 10,
+                isWide ? 20 : 10,
+                8,
+              ),
+              child: Row(
                 children: [
-                  Expanded(
-                    child: Wrap(
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 10,
-                      runSpacing: 4,
-                      children: [
-                        Text(
-                          'Open Music',
-                          style: Theme.of(context).textTheme.headlineSmall
-                              ?.copyWith(fontWeight: FontWeight.w700),
-                        ),
-                        const Chip(label: Text('Rust Lossless Core')),
-                      ],
+                  const Text(
+                    '曲库',
+                    style: TextStyle(
+                      fontSize: 23,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.45,
+                      color: AppColors.textPrimary,
                     ),
                   ),
+                  const Spacer(),
                   IconButton(
                     tooltip: '打开播放队列',
-                    icon: const Icon(Icons.queue_music_rounded),
-                    onPressed: () => Scaffold.maybeOf(context)?.openEndDrawer(),
+                    icon: const Icon(
+                      Icons.queue_music_rounded,
+                      color: AppColors.textPrimary,
+                    ),
+                    onPressed: () {
+                      if (isWide) {
+                        Scaffold.maybeOf(context)?.openEndDrawer();
+                      } else {
+                        showQueueBottomSheet(context, engine);
+                      }
+                    },
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
-              TextField(
+            ),
+
+            // Compact Obsidian Pill Search Bar (SQLite FTS5)
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: isWide ? 24 : 16),
+              child: TextField(
                 controller: _searchCtrl,
+                onChanged: _onSearchChanged,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  color: AppColors.textPrimary,
+                ),
                 decoration: InputDecoration(
-                  prefixIcon: const Icon(Icons.search),
+                  prefixIcon: const Icon(
+                    Icons.search_rounded,
+                    size: 19,
+                    color: AppColors.textTertiary,
+                  ),
                   suffixIcon: query.isEmpty
                       ? null
                       : IconButton(
                           tooltip: '清除搜索',
-                          icon: const Icon(Icons.clear),
+                          icon: const Icon(Icons.close_rounded, size: 18),
                           onPressed: () {
                             _searchCtrl.clear();
                             _onSearchChanged('');
                           },
                         ),
-                  hintText: '搜索曲名、艺术家、专辑 (SQLite FTS5)...',
-                  border: const OutlineInputBorder(),
-                  isDense: true,
+                  hintText: '搜索歌曲、歌手、专辑 (FTS5)...',
+                  fillColor: AppColors.surface,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
                 ),
-                onChanged: _onSearchChanged,
               ),
-              const SizedBox(height: 12),
-              SegmentedButton<_LibraryTab>(
-                segments: const [
-                  ButtonSegment(
-                    value: _LibraryTab.tracks,
-                    icon: Icon(Icons.audiotrack_rounded),
-                    label: Text('曲目'),
-                  ),
-                  ButtonSegment(
-                    value: _LibraryTab.albums,
-                    icon: Icon(Icons.album_rounded),
-                    label: Text('专辑'),
-                  ),
-                  ButtonSegment(
-                    value: _LibraryTab.artists,
-                    icon: Icon(Icons.person_rounded),
-                    label: Text('艺人'),
-                  ),
-                ],
-                selected: {_tab},
-                onSelectionChanged: (sel) {
-                  if (sel.isNotEmpty) {
-                    setState(() => _tab = sel.first);
-                  }
+            ),
+            const SizedBox(height: 10),
+
+            // Horizontal YouTube Music Category Pills: 歌曲 / 歌单 / 专辑 / 歌手
+            SizedBox(
+              height: 40,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                padding: EdgeInsets.symmetric(
+                  horizontal: isWide ? 24 : 16,
+                  vertical: 2,
+                ),
+                itemCount: LibraryCategory.values.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (_, index) {
+                  final cat = LibraryCategory.values[index];
+                  return AgFilterPill(
+                    label: cat.label,
+                    selected: category == cat,
+                    onTap: () => ref
+                        .read(libraryCategoryProvider.notifier)
+                        .select(cat),
+                  );
                 },
               ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: switch (_tab) {
-                  _LibraryTab.tracks => _TracksList(
+            ),
+            const SizedBox(height: 8),
+
+            Expanded(
+              child: switch (category) {
+                LibraryCategory.tracks => _SongsList(
                     engine: engine,
                     tracks: tracks,
                     currentId: currentId,
+                    isPlaying: isPlaying,
+                    isWide: isWide,
                   ),
-                  _LibraryTab.albums => _AlbumsGrid(
+                LibraryCategory.playlists => PlaylistsTabSection(
+                    searchQuery: query,
+                  ),
+                LibraryCategory.albums => _AlbumsGrid(
                     engine: engine,
                     tracks: tracks,
                     isWide: isWide,
                   ),
-                  _LibraryTab.artists => _ArtistsList(
+                LibraryCategory.singers => _SingersList(
                     engine: engine,
                     tracks: tracks,
+                    isWide: isWide,
                   ),
-                },
-              ),
-            ],
-          ),
+              },
+            ),
+          ],
         );
       },
     );
   }
 }
 
-class _TracksList extends StatelessWidget {
-  const _TracksList({
+class _SongsList extends StatelessWidget {
+  const _SongsList({
     required this.engine,
     required this.tracks,
     required this.currentId,
+    required this.isPlaying,
+    required this.isWide,
   });
 
   final OpenMusicEngineClient engine;
   final List<MusicTrack> tracks;
   final String? currentId;
+  final bool isPlaying;
+  final bool isWide;
 
   @override
   Widget build(BuildContext context) {
     if (tracks.isEmpty) {
-      return const Center(
-        child: Text('暂无匹配的曲目 — 请在音源页扫描本地文件夹、NAS 或云盘'),
+      return AgEmptyState(
+        icon: Icons.music_note_rounded,
+        title: '暂无匹配的歌曲',
+        message: '请在音源页连接本地文件夹、NAS WebDAV 或云盘，或清空搜索条件。',
+        actionLabel: '前往音源管理',
+        onAction: () => context.go('/sources'),
       );
     }
 
-    return ListView.separated(
-      itemCount: tracks.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (context, index) {
-        final track = tracks[index];
-        final isCurrent = track.id == currentId;
-        final artPath = engine.artworkPathForHash(track.artworkHash);
-
-        return ListTile(
-          selected: isCurrent,
-          leading: ArtworkBox(
-            artworkPath: artPath,
-            size: 44,
-            icon: isCurrent ? Icons.equalizer : Icons.music_note_rounded,
+    return Column(
+      children: [
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            isWide ? 24 : 16,
+            2,
+            isWide ? 24 : 16,
+            8,
           ),
-          title: Text(
-            track.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          subtitle: Text(
-            '${track.artist ?? "Unknown Artist"} · ${track.album ?? "Single"}',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
+          child: Row(
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Theme.of(
-                    context,
-                  ).colorScheme.primaryContainer.withValues(alpha: 0.35),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  track.audioQualityLabel,
-                  style: Theme.of(context).textTheme.labelSmall,
+              Text(
+                '共 ${tracks.length} 首歌曲',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.textSecondary,
+                  fontFeatures: AppTheme.tabularFigures,
                 ),
               ),
-              if (engine.isYouTubeTrack(track))
-                IconButton(
-                  tooltip: '在 YouTube Music 中打开',
-                  icon: const Icon(Icons.open_in_new_rounded, size: 20),
-                  onPressed: () => engine.openYouTubeTrackInApp(track),
+              const Spacer(),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 30),
                 ),
-              IconButton(
-                tooltip: '添加到歌单',
-                icon: const Icon(Icons.playlist_add_rounded),
-                onPressed: () => _showAddToPlaylistDialog(context, engine, track),
+                onPressed: () => engine.playTrack(
+                  tracks.first,
+                  queue: tracks,
+                  playbackContext: const PlaybackContext(
+                    type: 'library',
+                    id: 'all',
+                    label: '全部曲库',
+                  ),
+                ),
+                icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                label: const Text(
+                  '播放全部',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  minimumSize: const Size(0, 30),
+                ),
+                onPressed: () async {
+                  await engine.setPlaybackMode(shuffle: true);
+                  await engine.playTrack(
+                    tracks.first,
+                    queue: tracks,
+                    playbackContext: const PlaybackContext(
+                      type: 'library',
+                      id: 'all',
+                      label: '全部曲库',
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.shuffle_rounded, size: 15),
+                label: const Text(
+                  '随机',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                ),
               ),
             ],
           ),
-          onTap: () => engine.playTrack(track, queue: tracks),
-        );
-      },
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.only(bottom: 24),
+            itemCount: tracks.length,
+            separatorBuilder: (_, _) =>
+                const Divider(height: 1, indent: 74),
+            itemBuilder: (context, index) {
+              final track = tracks[index];
+              return AgTrackTile(
+                track: track,
+                engine: engine,
+                isCurrent: track.id == currentId,
+                isPlaying: isPlaying,
+                onTap: () => engine.playTrack(
+                  track,
+                  queue: tracks,
+                  playbackContext: const PlaybackContext(
+                    type: 'library',
+                    id: 'all',
+                    label: '全部曲库',
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
-  }
-
-  Future<void> _showAddToPlaylistDialog(
-    BuildContext context,
-    OpenMusicEngineClient engine,
-    MusicTrack track,
-  ) async {
-    final playlists = engine.playlists;
-    if (playlists.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先在“歌单”页面创建一个歌单')),
-      );
-      return;
-    }
-
-    final selected = await showDialog<MusicPlaylist>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: Text('将 “${track.title}” 添加到歌单'),
-        children: playlists
-            .map(
-              (pl) => SimpleDialogOption(
-                onPressed: () => Navigator.pop(ctx, pl),
-                child: Text(pl.name),
-              ),
-            )
-            .toList(),
-      ),
-    );
-    if (selected != null) {
-      await engine.addTrackToPlaylist(selected.id, track.id);
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已添加到歌单 “${selected.name}”')),
-        );
-      }
-    }
   }
 }
 
@@ -332,21 +384,34 @@ class _AlbumsGrid extends StatelessWidget {
     final grouped = <String, List<MusicTrack>>{};
     for (final t in tracks) {
       final album = (t.album != null && t.album!.trim().isNotEmpty)
-          ? t.album!
+          ? t.album!.trim()
           : 'Single';
       grouped.putIfAbsent(album, () => []).add(t);
     }
     final entries = grouped.entries.toList();
     if (entries.isEmpty) {
-      return const Center(child: Text('暂无专辑'));
+      return const AgEmptyState(
+        icon: Icons.album_rounded,
+        title: '暂无专辑',
+        message: '扫描音源后将自动按专辑整理你的无损曲库。',
+      );
     }
 
+    final width = MediaQuery.of(context).size.width;
+    final cols = width >= 1100 ? 5 : (isWide ? 4 : 2);
+
     return GridView.builder(
+      padding: EdgeInsets.fromLTRB(
+        isWide ? 24 : 16,
+        6,
+        isWide ? 24 : 16,
+        28,
+      ),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: isWide ? 3 : 2,
-        crossAxisSpacing: 12,
-        mainAxisSpacing: 12,
-        childAspectRatio: 1.35,
+        crossAxisCount: cols,
+        crossAxisSpacing: 14,
+        mainAxisSpacing: 14,
+        childAspectRatio: 0.72,
       ),
       itemCount: entries.length,
       itemBuilder: (context, index) {
@@ -354,44 +419,75 @@ class _AlbumsGrid extends StatelessWidget {
         final albumTracks = entries[index].value;
         final first = albumTracks.first;
         final artPath = engine.artworkPathForHash(first.artworkHash);
+        final isYt = engine.isYouTubeTrack(first);
 
-        return Card(
+        return Material(
+          color: AppColors.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppRadii.lg),
+            side: const BorderSide(color: AppColors.borderSubtle),
+          ),
           clipBehavior: Clip.antiAlias,
           child: InkWell(
-            onTap: () => engine.playTrack(first, queue: albumTracks),
+            onTap: () => context.push(
+              '/album/${Uri.encodeComponent(albumName)}',
+            ),
             child: Padding(
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.all(10),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      ArtworkBox(
-                        artworkPath: artPath,
-                        size: 48,
-                        icon: Icons.album_rounded,
-                      ),
-                      const Spacer(),
-                      IconButton(
-                        tooltip: '播放整张专辑',
-                        icon: const Icon(Icons.play_arrow_rounded),
-                        onPressed: () =>
-                            engine.playTrack(first, queue: albumTracks),
-                      ),
-                    ],
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder: (_, box) {
+                        final artSize = box.maxWidth < box.maxHeight
+                            ? box.maxWidth
+                            : box.maxHeight;
+                        return Center(
+                          child: ArtworkBox(
+                            artworkPath: artPath,
+                            seed: albumName,
+                            size: artSize,
+                            borderRadius: AppRadii.md,
+                            icon: Icons.album_rounded,
+                            isYouTube: isYt,
+                          ),
+                        );
+                      },
+                    ),
                   ),
-                  const Spacer(),
+                  const SizedBox(height: 10),
                   Text(
                     albumName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.textPrimary,
+                    ),
                   ),
+                  const SizedBox(height: 2),
                   Text(
-                    '${first.artist ?? "Unknown Artist"} · ${albumTracks.length} 首',
+                    '${first.artist ?? "未知歌手"} · ${albumTracks.length} 首',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: AppColors.textSecondary,
+                      fontFeatures: AppTheme.tabularFigures,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    first.compactQualityLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: AppColors.accent,
+                      fontFeatures: AppTheme.tabularFigures,
+                    ),
                   ),
                 ],
               ),
@@ -403,55 +499,154 @@ class _AlbumsGrid extends StatelessWidget {
   }
 }
 
-class _ArtistsList extends StatelessWidget {
-  const _ArtistsList({required this.engine, required this.tracks});
+/// Singers list (renamed from 艺人 -> 歌手) with circular avatars pushing into [SingerDetailPage].
+class _SingersList extends StatelessWidget {
+  const _SingersList({
+    required this.engine,
+    required this.tracks,
+    required this.isWide,
+  });
 
   final OpenMusicEngineClient engine;
   final List<MusicTrack> tracks;
+  final bool isWide;
 
   @override
   Widget build(BuildContext context) {
     final grouped = <String, List<MusicTrack>>{};
     for (final t in tracks) {
-      final artist = (t.artist != null && t.artist!.trim().isNotEmpty)
-          ? t.artist!
-          : 'Unknown Artist';
-      grouped.putIfAbsent(artist, () => []).add(t);
+      final singer = (t.artist != null && t.artist!.trim().isNotEmpty)
+          ? t.artist!.trim()
+          : '未知歌手';
+      grouped.putIfAbsent(singer, () => []).add(t);
     }
     final entries = grouped.entries.toList();
     if (entries.isEmpty) {
-      return const Center(child: Text('暂无艺人'));
+      return const AgEmptyState(
+        icon: Icons.person_rounded,
+        title: '暂无歌手',
+        message: '扫描音源后将自动按歌手聚合歌曲与专辑。',
+      );
     }
 
-    return ListView.separated(
-      itemCount: entries.length,
-      separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (context, index) {
-        final artist = entries[index].key;
-        final artistTracks = entries[index].value;
-        return ExpansionTile(
-          leading: const CircleAvatar(child: Icon(Icons.person_rounded)),
-          title: Text(artist),
-          subtitle: Text('${artistTracks.length} 首曲目'),
-          trailing: IconButton(
-            tooltip: '播放该艺人全部曲目',
-            icon: const Icon(Icons.play_arrow_rounded),
-            onPressed: () =>
-                engine.playTrack(artistTracks.first, queue: artistTracks),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            isWide ? 24 : 16,
+            2,
+            isWide ? 24 : 16,
+            8,
           ),
-          children: artistTracks
-              .map(
-                (t) => ListTile(
-                  dense: true,
-                  title: Text(t.title),
-                  subtitle: Text(t.album ?? 'Single'),
-                  trailing: Text(t.audioQualityLabel),
-                  onTap: () => engine.playTrack(t, queue: artistTracks),
+          child: Text(
+            '共 ${entries.length} 位歌手',
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppColors.textSecondary,
+              fontFeatures: AppTheme.tabularFigures,
+            ),
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.only(bottom: 24),
+            itemCount: entries.length,
+            separatorBuilder: (_, _) =>
+                const Divider(height: 1, indent: 78),
+            itemBuilder: (context, index) {
+              final singer = entries[index].key;
+              final singerTracks = entries[index].value;
+              final albumCount = singerTracks
+                  .map((t) => (t.album ?? 'Single').trim())
+                  .toSet()
+                  .length;
+              return InkWell(
+                onTap: () => context.push(
+                  '/singer/${Uri.encodeComponent(singer)}',
                 ),
-              )
-              .toList(),
-        );
-      },
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: isWide ? 24 : 16,
+                    vertical: 11,
+                  ),
+                  child: Row(
+                    children: [
+                      ArtworkBox(
+                        artworkPath: engine.artworkPathForHash(
+                          singerTracks.first.artworkHash,
+                        ),
+                        seed: singer,
+                        size: 50,
+                        isCircle: true,
+                        icon: Icons.person_rounded,
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              singer,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                color: AppColors.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${singerTracks.length} 首歌曲 · $albumCount 张专辑',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.textSecondary,
+                                fontFeatures: AppTheme.tabularFigures,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Tooltip(
+                        message: '播放该歌手全部曲目',
+                        child: Material(
+                          color: AppColors.surfaceElevated,
+                          shape: const CircleBorder(
+                            side: BorderSide(color: AppColors.borderSubtle),
+                          ),
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () => engine.playTrack(
+                              singerTracks.first,
+                              queue: singerTracks,
+                              playbackContext: PlaybackContext(
+                                type: 'artist',
+                                id: singer,
+                                label: singer,
+                              ),
+                            ),
+                            child: const SizedBox(
+                              width: 34,
+                              height: 34,
+                              child: Icon(
+                                Icons.play_arrow_rounded,
+                                size: 19,
+                                color: AppColors.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }

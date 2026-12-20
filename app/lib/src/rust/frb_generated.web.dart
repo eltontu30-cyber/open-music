@@ -43,10 +43,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AudioCommandDto dco_decode_audio_command_dto(dynamic raw);
 
   @protected
+  AudioDspOptionsDto dco_decode_audio_dsp_options_dto(dynamic raw);
+
+  @protected
+  AudioDspSnapshotDto dco_decode_audio_dsp_snapshot_dto(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
   AudioCommandDto dco_decode_box_autoadd_audio_command_dto(dynamic raw);
+
+  @protected
+  double dco_decode_box_autoadd_f_32(dynamic raw);
 
   @protected
   int dco_decode_box_autoadd_i_32(dynamic raw);
@@ -55,7 +64,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
+  PlaybackContextDto dco_decode_box_autoadd_playback_context_dto(dynamic raw);
+
+  @protected
   QueueSnapshotDto dco_decode_box_autoadd_queue_snapshot_dto(dynamic raw);
+
+  @protected
+  RestoredPlaybackSessionDto
+  dco_decode_box_autoadd_restored_playback_session_dto(dynamic raw);
 
   @protected
   TrackDto dco_decode_box_autoadd_track_dto(dynamic raw);
@@ -75,6 +91,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int dco_decode_box_autoadd_u_8(dynamic raw);
 
   @protected
+  EqPresetDto dco_decode_eq_preset_dto(dynamic raw);
+
+  @protected
+  EqualizerConfigDto dco_decode_equalizer_config_dto(dynamic raw);
+
+  @protected
   double dco_decode_f_32(dynamic raw);
 
   @protected
@@ -87,7 +109,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
+  List<EqPresetDto> dco_decode_list_eq_preset_dto(dynamic raw);
+
+  @protected
   List<PlaylistDto> dco_decode_list_playlist_dto(dynamic raw);
+
+  @protected
+  List<double> dco_decode_list_prim_f_32_loose(dynamic raw);
+
+  @protected
+  Float32List dco_decode_list_prim_f_32_strict(dynamic raw);
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
@@ -107,10 +138,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? dco_decode_opt_String(dynamic raw);
 
   @protected
+  double? dco_decode_opt_box_autoadd_f_32(dynamic raw);
+
+  @protected
   int? dco_decode_opt_box_autoadd_i_32(dynamic raw);
 
   @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  PlaybackContextDto? dco_decode_opt_box_autoadd_playback_context_dto(
+    dynamic raw,
+  );
+
+  @protected
+  RestoredPlaybackSessionDto?
+  dco_decode_opt_box_autoadd_restored_playback_session_dto(dynamic raw);
 
   @protected
   TrackDto? dco_decode_opt_box_autoadd_track_dto(dynamic raw);
@@ -133,6 +176,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PkceStartResultDto dco_decode_pkce_start_result_dto(dynamic raw);
 
   @protected
+  PlaybackContextDto dco_decode_playback_context_dto(dynamic raw);
+
+  @protected
   PlaybackEventDto dco_decode_playback_event_dto(dynamic raw);
 
   @protected
@@ -146,6 +192,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RepeatModeDto dco_decode_repeat_mode_dto(dynamic raw);
+
+  @protected
+  ReplayGainConfigDto dco_decode_replay_gain_config_dto(dynamic raw);
+
+  @protected
+  ReplayGainModeDto dco_decode_replay_gain_mode_dto(dynamic raw);
+
+  @protected
+  RestoredPlaybackSessionDto dco_decode_restored_playback_session_dto(
+    dynamic raw,
+  );
 
   @protected
   ScanProgressDto dco_decode_scan_progress_dto(dynamic raw);
@@ -197,6 +254,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AudioCommandDto sse_decode_audio_command_dto(SseDeserializer deserializer);
 
   @protected
+  AudioDspOptionsDto sse_decode_audio_dsp_options_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  AudioDspSnapshotDto sse_decode_audio_dsp_snapshot_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
@@ -205,13 +272,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  double sse_decode_box_autoadd_f_32(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_box_autoadd_i_32(SseDeserializer deserializer);
 
   @protected
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  PlaybackContextDto sse_decode_box_autoadd_playback_context_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   QueueSnapshotDto sse_decode_box_autoadd_queue_snapshot_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RestoredPlaybackSessionDto
+  sse_decode_box_autoadd_restored_playback_session_dto(
     SseDeserializer deserializer,
   );
 
@@ -233,6 +314,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_box_autoadd_u_8(SseDeserializer deserializer);
 
   @protected
+  EqPresetDto sse_decode_eq_preset_dto(SseDeserializer deserializer);
+
+  @protected
+  EqualizerConfigDto sse_decode_equalizer_config_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   double sse_decode_f_32(SseDeserializer deserializer);
 
   @protected
@@ -245,7 +334,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
+  List<EqPresetDto> sse_decode_list_eq_preset_dto(SseDeserializer deserializer);
+
+  @protected
   List<PlaylistDto> sse_decode_list_playlist_dto(SseDeserializer deserializer);
+
+  @protected
+  List<double> sse_decode_list_prim_f_32_loose(SseDeserializer deserializer);
+
+  @protected
+  Float32List sse_decode_list_prim_f_32_strict(SseDeserializer deserializer);
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
@@ -265,10 +363,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String? sse_decode_opt_String(SseDeserializer deserializer);
 
   @protected
+  double? sse_decode_opt_box_autoadd_f_32(SseDeserializer deserializer);
+
+  @protected
   int? sse_decode_opt_box_autoadd_i_32(SseDeserializer deserializer);
 
   @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  PlaybackContextDto? sse_decode_opt_box_autoadd_playback_context_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RestoredPlaybackSessionDto?
+  sse_decode_opt_box_autoadd_restored_playback_session_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   TrackDto? sse_decode_opt_box_autoadd_track_dto(SseDeserializer deserializer);
@@ -293,6 +405,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PlaybackContextDto sse_decode_playback_context_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PlaybackEventDto sse_decode_playback_event_dto(SseDeserializer deserializer);
 
   @protected
@@ -306,6 +423,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RepeatModeDto sse_decode_repeat_mode_dto(SseDeserializer deserializer);
+
+  @protected
+  ReplayGainConfigDto sse_decode_replay_gain_config_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ReplayGainModeDto sse_decode_replay_gain_mode_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RestoredPlaybackSessionDto sse_decode_restored_playback_session_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ScanProgressDto sse_decode_scan_progress_dto(SseDeserializer deserializer);
@@ -369,6 +501,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_audio_dsp_options_dto(
+    AudioDspOptionsDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_audio_dsp_snapshot_dto(
+    AudioDspSnapshotDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
@@ -376,6 +520,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     AudioCommandDto self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_box_autoadd_f_32(double self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer);
@@ -387,8 +534,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_playback_context_dto(
+    PlaybackContextDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_queue_snapshot_dto(
     QueueSnapshotDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_restored_playback_session_dto(
+    RestoredPlaybackSessionDto self,
     SseSerializer serializer,
   );
 
@@ -414,6 +573,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_u_8(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_eq_preset_dto(EqPresetDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_equalizer_config_dto(
+    EqualizerConfigDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_f_32(double self, SseSerializer serializer);
 
   @protected
@@ -426,8 +594,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_eq_preset_dto(
+    List<EqPresetDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_playlist_dto(
     List<PlaylistDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_prim_f_32_loose(
+    List<double> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_prim_f_32_strict(
+    Float32List self,
     SseSerializer serializer,
   );
 
@@ -456,11 +642,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_String(String? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_f_32(double? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_i_32(int? self, SseSerializer serializer);
 
   @protected
   void sse_encode_opt_box_autoadd_i_64(
     PlatformInt64? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_playback_context_dto(
+    PlaybackContextDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_restored_playback_session_dto(
+    RestoredPlaybackSessionDto? self,
     SseSerializer serializer,
   );
 
@@ -492,6 +693,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_playback_context_dto(
+    PlaybackContextDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_playback_event_dto(
     PlaybackEventDto self,
     SseSerializer serializer,
@@ -514,6 +721,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_repeat_mode_dto(RepeatModeDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_replay_gain_config_dto(
+    ReplayGainConfigDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_replay_gain_mode_dto(
+    ReplayGainModeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_restored_playback_session_dto(
+    RestoredPlaybackSessionDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_scan_progress_dto(

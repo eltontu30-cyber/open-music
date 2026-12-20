@@ -158,6 +158,14 @@ pub struct Track {
     pub etag: Option<String>,
     pub mtime: Option<i64>,
     pub artwork_hash: Option<String>,
+    #[serde(default)]
+    pub rg_track_gain_db: Option<f32>,
+    #[serde(default)]
+    pub rg_track_peak: Option<f32>,
+    #[serde(default)]
+    pub rg_album_gain_db: Option<f32>,
+    #[serde(default)]
+    pub rg_album_peak: Option<f32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -212,6 +220,10 @@ pub struct ResolvedStream {
     pub mime_type: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub supports_range: bool,
+    #[serde(default)]
+    pub loudness_db: Option<f32>,
+    #[serde(default)]
+    pub rg_track_gain_db: Option<f32>,
 }
 
 // ============================================================================
@@ -288,6 +300,14 @@ pub struct TrackPlaybackMeta {
     pub duration_ms: Option<u64>,
     /// File extension hint (e.g., "flac", "m4a", "wav", "mp3", "opus") for Symphonia probing.
     pub extension_hint: Option<String>,
+    #[serde(default)]
+    pub rg_track_gain_db: Option<f32>,
+    #[serde(default)]
+    pub rg_track_peak: Option<f32>,
+    #[serde(default)]
+    pub rg_album_gain_db: Option<f32>,
+    #[serde(default)]
+    pub rg_album_peak: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,12 +349,73 @@ pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
     "flac", "alac", "m4a", "wav", "mp3", "ogg", "opus", "aac", "aiff", "aif", "wv",
 ];
 
+/// ISO-BMFF video container extensions supported for audio extraction & library indexing.
+pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov"];
+
+/// Sidecar cover image extensions in priority order (`jpg` > `jpeg` > `png` > `webp`).
+pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+
+/// Extract the lowercased file extension from the basename of `path`, returning `None`
+/// for extensionless filenames or dotfiles (e.g. `.mp4`).
+pub fn path_extension_lower(path: &str) -> Option<String> {
+    let filename = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let (stem, ext) = filename.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
 pub fn is_supported_audio_path(path: &str) -> bool {
-    path.rsplit('.')
-        .next()
-        .map(|ext| {
-            let lower = ext.to_ascii_lowercase();
-            SUPPORTED_AUDIO_EXTENSIONS.iter().any(|&e| e == lower)
-        })
+    path_extension_lower(path)
+        .map(|ext| SUPPORTED_AUDIO_EXTENSIONS.iter().any(|&e| e == ext))
         .unwrap_or(false)
+}
+
+pub fn is_supported_video_path(path: &str) -> bool {
+    path_extension_lower(path)
+        .map(|ext| SUPPORTED_VIDEO_EXTENSIONS.iter().any(|&e| e == ext))
+        .unwrap_or(false)
+}
+
+pub fn is_supported_media_path(path: &str) -> bool {
+    is_supported_audio_path(path) || is_supported_video_path(path)
+}
+
+pub fn is_supported_image_path(path: &str) -> bool {
+    path_extension_lower(path)
+        .map(|ext| SUPPORTED_IMAGE_EXTENSIONS.iter().any(|&e| e == ext))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_media_and_image_extension_helpers() {
+        assert!(is_supported_audio_path("/music/track.FLAC"));
+        assert!(is_supported_audio_path("song.m4a"));
+        assert!(!is_supported_audio_path("flac"));
+        assert!(!is_supported_audio_path("/dir.flac/noext"));
+        assert!(!is_supported_audio_path(".flac"));
+
+        assert!(is_supported_video_path("/drive/Concert.mp4"));
+        assert!(is_supported_video_path("/drive/Clip.M4V"));
+        assert!(is_supported_video_path("/drive/Live.mov"));
+        assert!(!is_supported_video_path("/drive/Movie.mkv"));
+        assert!(!is_supported_video_path("/drive/Video.webm"));
+        assert!(!is_supported_video_path("mp4"));
+
+        assert!(is_supported_media_path("/drive/Concert.mp4"));
+        assert!(is_supported_media_path("/drive/Song.flac"));
+        assert!(!is_supported_media_path("/drive/Concert.jpg"));
+
+        assert!(is_supported_image_path("Concert.jpg"));
+        assert!(is_supported_image_path("Concert.JPEG"));
+        assert!(is_supported_image_path("Concert.png"));
+        assert!(is_supported_image_path("Concert.webp"));
+        assert!(!is_supported_image_path("Concert.gif"));
+        assert!(!is_supported_image_path("jpg"));
+    }
 }
