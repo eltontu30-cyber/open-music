@@ -1,5 +1,9 @@
 name: Build iOS IPA
 
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
     inputs:
