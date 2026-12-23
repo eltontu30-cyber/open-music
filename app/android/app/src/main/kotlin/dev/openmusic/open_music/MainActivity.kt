@@ -5,9 +5,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -25,10 +31,56 @@ class MainActivity : FlutterActivity() {
   private var nativeChannel: MethodChannel? = null
   private var audioReceiver: BroadcastReceiver? = null
   private var audioDeviceCallback: AudioDeviceCallback? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private var audioFocusRequest: AudioFocusRequest? = null
+  private var hasAudioFocus: Boolean = false
+  private var lostFocusTransiently: Boolean = false
+  private var isDucked: Boolean = false
+  private var lastNetworkState: String? = null
   private val mainHandler = Handler(Looper.getMainLooper())
 
   private val audioManager: AudioManager
     get() = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+  private val connectivityManager: ConnectivityManager
+    get() = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+  private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+    when (focusChange) {
+      AudioManager.AUDIOFOCUS_LOSS -> {
+        hasAudioFocus = false
+        lostFocusTransiently = false
+        if (isDucked) {
+          isDucked = false
+          emitDuckingChanged(ducking = false, volumeScale = 1.0)
+        }
+        emitAudioInterruptionBegan(permanent = true)
+      }
+      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+        lostFocusTransiently = true
+        if (isDucked) {
+          isDucked = false
+          emitDuckingChanged(ducking = false, volumeScale = 1.0)
+        }
+        emitAudioInterruptionBegan(permanent = false)
+      }
+      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+        isDucked = true
+        emitDuckingChanged(ducking = true, volumeScale = 0.25)
+      }
+      AudioManager.AUDIOFOCUS_GAIN -> {
+        hasAudioFocus = true
+        if (isDucked) {
+          isDucked = false
+          emitDuckingChanged(ducking = false, volumeScale = 1.0)
+        }
+        if (lostFocusTransiently) {
+          lostFocusTransiently = false
+          emitAudioInterruptionEnded(shouldResume = true)
+        }
+      }
+    }
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -59,23 +111,200 @@ class MainActivity : FlutterActivity() {
         "getAudioRoute" -> {
           result.success(currentAudioRoutePayload())
         }
+        "requestAudioFocus" -> {
+          result.success(requestAudioFocus())
+        }
+        "abandonAudioFocus" -> {
+          abandonAudioFocus()
+          result.success(null)
+        }
+        "getNetworkState" -> {
+          result.success(currentNetworkState())
+        }
         else -> result.notImplemented()
       }
     }
 
     registerAudioObservers()
+    registerNetworkObserver()
   }
 
   override fun onResume() {
     super.onResume()
     emitAudioRouteChanged()
+    emitNetworkStateChanged(force = false)
   }
 
   override fun onDestroy() {
+    abandonAudioFocus()
+    unregisterNetworkObserver()
     unregisterAudioObservers()
     nativeChannel?.setMethodCallHandler(null)
     nativeChannel = null
     super.onDestroy()
+  }
+
+  private fun requestAudioFocus(): Boolean {
+    val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val attrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+      val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        .setAudioAttributes(attrs)
+        .setAcceptsDelayedFocusGain(false)
+        .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
+        .build()
+      audioFocusRequest = request
+      audioManager.requestAudioFocus(request)
+    } else {
+      @Suppress("DEPRECATION")
+      audioManager.requestAudioFocus(
+        audioFocusChangeListener,
+        AudioManager.STREAM_MUSIC,
+        AudioManager.AUDIOFOCUS_GAIN,
+      )
+    }
+    val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    hasAudioFocus = granted
+    if (granted) {
+      lostFocusTransiently = false
+    }
+    return granted
+  }
+
+  private fun abandonAudioFocus() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      audioFocusRequest?.let { req ->
+        audioManager.abandonAudioFocusRequest(req)
+      }
+      audioFocusRequest = null
+    } else {
+      @Suppress("DEPRECATION")
+      audioManager.abandonAudioFocus(audioFocusChangeListener)
+    }
+    hasAudioFocus = false
+    lostFocusTransiently = false
+    isDucked = false
+  }
+
+  private fun emitAudioInterruptionBegan(permanent: Boolean) {
+    mainHandler.post {
+      nativeChannel?.invokeMethod(
+        "onAudioInterruptionBegan",
+        mapOf("permanent" to permanent),
+      )
+    }
+  }
+
+  private fun emitAudioInterruptionEnded(shouldResume: Boolean) {
+    mainHandler.post {
+      nativeChannel?.invokeMethod(
+        "onAudioInterruptionEnded",
+        mapOf("shouldResume" to shouldResume),
+      )
+    }
+  }
+
+  private fun emitDuckingChanged(ducking: Boolean, volumeScale: Double) {
+    mainHandler.post {
+      nativeChannel?.invokeMethod(
+        "onAudioDuckingChanged",
+        mapOf(
+          "ducking" to ducking,
+          "volumeScale" to volumeScale,
+        ),
+      )
+    }
+  }
+
+  private fun currentNetworkState(): String {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val activeNetwork = connectivityManager.activeNetwork ?: return "offline"
+        val caps = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return "offline"
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+          return "offline"
+        }
+        return when {
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wifi"
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+          else -> "wifi"
+        }
+      } else {
+        @Suppress("DEPRECATION")
+        val info = connectivityManager.activeNetworkInfo
+        if (info == null || !info.isConnected) return "offline"
+        @Suppress("DEPRECATION")
+        return when (info.type) {
+          ConnectivityManager.TYPE_WIFI,
+          ConnectivityManager.TYPE_ETHERNET -> "wifi"
+          ConnectivityManager.TYPE_MOBILE -> "cellular"
+          else -> "wifi"
+        }
+      }
+    } catch (_: SecurityException) {
+      return "wifi"
+    }
+  }
+
+  private fun emitNetworkStateChanged(force: Boolean = false) {
+    val state = currentNetworkState()
+    if (!force && state == lastNetworkState) return
+    lastNetworkState = state
+    mainHandler.post {
+      nativeChannel?.invokeMethod("onNetworkStateChanged", state)
+    }
+  }
+
+  private fun registerNetworkObserver() {
+    if (networkCallback != null) return
+    val callback = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        emitNetworkStateChanged(force = false)
+      }
+
+      override fun onLost(network: Network) {
+        emitNetworkStateChanged(force = false)
+      }
+
+      override fun onCapabilitiesChanged(
+        network: Network,
+        networkCapabilities: NetworkCapabilities,
+      ) {
+        emitNetworkStateChanged(force = false)
+      }
+
+      override fun onUnavailable() {
+        emitNetworkStateChanged(force = false)
+      }
+    }
+
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        connectivityManager.registerDefaultNetworkCallback(callback)
+      } else {
+        val request = NetworkRequest.Builder()
+          .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+          .build()
+        connectivityManager.registerNetworkCallback(request, callback)
+      }
+      networkCallback = callback
+      emitNetworkStateChanged(force = true)
+    } catch (_: SecurityException) {
+      networkCallback = null
+    }
+  }
+
+  private fun unregisterNetworkObserver() {
+    networkCallback?.let { cb ->
+      try {
+        connectivityManager.unregisterNetworkCallback(cb)
+      } catch (_: IllegalArgumentException) {
+      }
+    }
+    networkCallback = null
   }
 
   private fun currentMusicVolume(): Double {

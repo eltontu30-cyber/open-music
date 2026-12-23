@@ -1,7 +1,8 @@
 use crate::frb_generated::StreamSink;
 use crate::{
-    AppPlaybackEvent, AudioDspSnapshot, OpenMusicApp, PkceStartResult, PlaybackContext,
-    QueueSnapshot, RepeatMode, RestoredPlaybackSession, TokenHydrationEntry,
+    AppPlaybackEvent, AudioDspSnapshot, BackupImportSummary, CacheStats, NetworkPolicySnapshot,
+    NetworkState, OpenMusicApp, PkceStartResult, PlaybackContext, QualityTier, QueueSnapshot,
+    RepeatMode, RestoredPlaybackSession, StreamingQualityPolicy, TokenHydrationEntry,
 };
 use audio_engine::{
     AudioDspOptions, EqPreset, EqualizerConfig, ReplayGainConfig, ReplayGainMode, EQ_BAND_COUNT,
@@ -556,6 +557,10 @@ pub enum PlaybackEventDto {
     SpeedChanged {
         speed: f32,
     },
+    Notice {
+        code: String,
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -585,6 +590,170 @@ impl From<AppPlaybackEvent> for PlaybackEventDto {
             },
             AppPlaybackEvent::QueueUpdated(q) => Self::QueueUpdated { queue: q.into() },
             AppPlaybackEvent::SpeedChanged(speed) => Self::SpeedChanged { speed },
+            AppPlaybackEvent::Notice { code, message } => Self::Notice { code, message },
+        }
+    }
+}
+
+// ============================================================================
+// Phase 3B DTOs (Cache / Network Policy / Backup)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct CacheStatsDto {
+    pub unpinned_bytes: u64,
+    pub pinned_bytes: u64,
+    pub total_bytes: u64,
+    pub quota_bytes: u64,
+    pub unpinned_track_count: u64,
+    pub pinned_track_count: u64,
+}
+
+impl From<CacheStats> for CacheStatsDto {
+    fn from(s: CacheStats) -> Self {
+        Self {
+            unpinned_bytes: s.unpinned_bytes,
+            pinned_bytes: s.pinned_bytes,
+            total_bytes: s.total_bytes,
+            quota_bytes: s.quota_bytes,
+            unpinned_track_count: s.unpinned_track_count,
+            pinned_track_count: s.pinned_track_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkStateDto {
+    Wifi,
+    Cellular,
+    Offline,
+}
+
+impl From<NetworkState> for NetworkStateDto {
+    fn from(s: NetworkState) -> Self {
+        match s {
+            NetworkState::Wifi => Self::Wifi,
+            NetworkState::Cellular => Self::Cellular,
+            NetworkState::Offline => Self::Offline,
+        }
+    }
+}
+
+impl From<NetworkStateDto> for NetworkState {
+    fn from(s: NetworkStateDto) -> Self {
+        match s {
+            NetworkStateDto::Wifi => Self::Wifi,
+            NetworkStateDto::Cellular => Self::Cellular,
+            NetworkStateDto::Offline => Self::Offline,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityTierDto {
+    Auto,
+    Lossless,
+    High,
+    Standard,
+    Low,
+}
+
+impl From<QualityTier> for QualityTierDto {
+    fn from(q: QualityTier) -> Self {
+        match q {
+            QualityTier::Auto => Self::Auto,
+            QualityTier::Lossless => Self::Lossless,
+            QualityTier::High => Self::High,
+            QualityTier::Standard => Self::Standard,
+            QualityTier::Low => Self::Low,
+        }
+    }
+}
+
+impl From<QualityTierDto> for QualityTier {
+    fn from(q: QualityTierDto) -> Self {
+        match q {
+            QualityTierDto::Auto => Self::Auto,
+            QualityTierDto::Lossless => Self::Lossless,
+            QualityTierDto::High => Self::High,
+            QualityTierDto::Standard => Self::Standard,
+            QualityTierDto::Low => Self::Low,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamingQualityPolicyDto {
+    pub wifi_quality: QualityTierDto,
+    pub cellular_quality: QualityTierDto,
+    pub wifi_only_prefetch: bool,
+    pub wifi_only_metadata_scan: bool,
+    pub cellular_hires_warning_mb: u32,
+    pub prefer_offline_cache: bool,
+}
+
+impl From<StreamingQualityPolicy> for StreamingQualityPolicyDto {
+    fn from(p: StreamingQualityPolicy) -> Self {
+        Self {
+            wifi_quality: p.wifi_quality.into(),
+            cellular_quality: p.cellular_quality.into(),
+            wifi_only_prefetch: p.wifi_only_prefetch,
+            wifi_only_metadata_scan: p.wifi_only_metadata_scan,
+            cellular_hires_warning_mb: p.cellular_hires_warning_mb,
+            prefer_offline_cache: p.prefer_offline_cache,
+        }
+    }
+}
+
+impl From<StreamingQualityPolicyDto> for StreamingQualityPolicy {
+    fn from(p: StreamingQualityPolicyDto) -> Self {
+        Self {
+            wifi_quality: p.wifi_quality.into(),
+            cellular_quality: p.cellular_quality.into(),
+            wifi_only_prefetch: p.wifi_only_prefetch,
+            wifi_only_metadata_scan: p.wifi_only_metadata_scan,
+            cellular_hires_warning_mb: p.cellular_hires_warning_mb,
+            prefer_offline_cache: p.prefer_offline_cache,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NetworkPolicySnapshotDto {
+    pub network_state: NetworkStateDto,
+    pub ewma_throughput_kbps: u64,
+    pub effective_quality: QualityTierDto,
+    pub recommended_prefetch_chunks: u32,
+    pub policy: StreamingQualityPolicyDto,
+}
+
+impl From<NetworkPolicySnapshot> for NetworkPolicySnapshotDto {
+    fn from(s: NetworkPolicySnapshot) -> Self {
+        Self {
+            network_state: s.network_state.into(),
+            ewma_throughput_kbps: s.ewma_throughput_kbps,
+            effective_quality: s.effective_quality.into(),
+            recommended_prefetch_chunks: s.recommended_prefetch_chunks,
+            policy: s.policy.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupImportSummaryDto {
+    pub settings_restored: u32,
+    pub playlists_restored: u32,
+    pub sources_restored: u32,
+    pub skipped_sensitive_fields: u32,
+}
+
+impl From<BackupImportSummary> for BackupImportSummaryDto {
+    fn from(s: BackupImportSummary) -> Self {
+        Self {
+            settings_restored: s.settings_restored,
+            playlists_restored: s.playlists_restored,
+            sources_restored: s.sources_restored,
+            skipped_sensitive_fields: s.skipped_sensitive_fields,
         }
     }
 }
@@ -1144,4 +1313,148 @@ pub async fn set_playback_mode(
 pub async fn get_queue_snapshot() -> Result<QueueSnapshotDto, String> {
     let app = require_app()?;
     Ok(QueueSnapshotDto::from(app.get_queue_snapshot()))
+}
+
+// ============================================================================
+// Phase 3B Cache Quota, LRU & Offline Pin
+// ============================================================================
+
+pub async fn get_cache_stats() -> Result<CacheStatsDto, String> {
+    let app = require_app()?;
+    app.get_cache_stats()
+        .map(CacheStatsDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn set_cache_quota_bytes(bytes: u64) -> Result<CacheStatsDto, String> {
+    let app = require_app()?;
+    app.set_cache_quota_bytes(bytes)
+        .map(CacheStatsDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn clear_unpinned_cache() -> Result<CacheStatsDto, String> {
+    let app = require_app()?;
+    app.clear_unpinned_cache()
+        .map(CacheStatsDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn pin_track(track_id: String) -> Result<CacheStatsDto, String> {
+    let app = require_app()?;
+    app.pin_track(&TrackId(track_id))
+        .await
+        .map(CacheStatsDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn unpin_track(track_id: String) -> Result<CacheStatsDto, String> {
+    let app = require_app()?;
+    app.unpin_track(&TrackId(track_id))
+        .await
+        .map(CacheStatsDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn pin_tracks(track_ids: Vec<String>) -> Result<CacheStatsDto, String> {
+    let app = require_app()?;
+    let ids: Vec<TrackId> = track_ids.into_iter().map(TrackId).collect();
+    app.pin_tracks(&ids)
+        .await
+        .map(CacheStatsDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn unpin_tracks(track_ids: Vec<String>) -> Result<CacheStatsDto, String> {
+    let app = require_app()?;
+    let ids: Vec<TrackId> = track_ids.into_iter().map(TrackId).collect();
+    app.unpin_tracks(&ids)
+        .await
+        .map(CacheStatsDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn list_pinned_track_ids() -> Result<Vec<String>, String> {
+    let app = require_app()?;
+    app.list_pinned_track_ids()
+        .map(|ids| ids.into_iter().map(|id| id.0).collect())
+        .map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Phase 3B Network State & Adaptive Bitrate Policy
+// ============================================================================
+
+pub async fn update_network_state(
+    state: NetworkStateDto,
+) -> Result<NetworkPolicySnapshotDto, String> {
+    let app = require_app()?;
+    app.update_network_state(state.into())
+        .map(NetworkPolicySnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn set_streaming_quality_policy(
+    wifi_quality: QualityTierDto,
+    cellular_quality: QualityTierDto,
+    wifi_only_prefetch: bool,
+    wifi_only_metadata_scan: bool,
+    cellular_hires_warning_mb: u32,
+    prefer_offline_cache: bool,
+) -> Result<NetworkPolicySnapshotDto, String> {
+    let app = require_app()?;
+    app.set_streaming_quality_policy(StreamingQualityPolicy {
+        wifi_quality: wifi_quality.into(),
+        cellular_quality: cellular_quality.into(),
+        wifi_only_prefetch,
+        wifi_only_metadata_scan,
+        cellular_hires_warning_mb,
+        prefer_offline_cache,
+    })
+    .map(NetworkPolicySnapshotDto::from)
+    .map_err(|e| e.to_string())
+}
+
+pub async fn get_network_policy_snapshot() -> Result<NetworkPolicySnapshotDto, String> {
+    let app = require_app()?;
+    app.get_network_policy_snapshot()
+        .map(NetworkPolicySnapshotDto::from)
+        .map_err(|e| e.to_string())
+}
+
+// ============================================================================
+// Phase 3B Config & Playlist Backup / Restore (Local JSON & WebDAV)
+// ============================================================================
+
+pub async fn export_app_backup_json() -> Result<String, String> {
+    let app = require_app()?;
+    app.export_app_backup_json().map_err(|e| e.to_string())
+}
+
+pub async fn import_app_backup_json(payload: String) -> Result<BackupImportSummaryDto, String> {
+    let app = require_app()?;
+    app.import_app_backup_json(&payload)
+        .map(BackupImportSummaryDto::from)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn backup_config_to_webdav(
+    source_id: String,
+    remote_path: String,
+) -> Result<String, String> {
+    let app = require_app()?;
+    app.backup_config_to_webdav(&SourceId(source_id), &remote_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn restore_config_from_webdav(
+    source_id: String,
+    remote_path: String,
+) -> Result<BackupImportSummaryDto, String> {
+    let app = require_app()?;
+    app.restore_config_from_webdav(&SourceId(source_id), &remote_path)
+        .await
+        .map(BackupImportSummaryDto::from)
+        .map_err(|e| e.to_string())
 }

@@ -7,18 +7,220 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
 pub const DEFAULT_PREFETCH_CHUNKS: usize = 3;
 pub const DEFAULT_SPARSE_PAGE_SIZE: usize = 64 * 1024; // 64 KiB
-pub const MAX_RANGE_RETRIES: usize = 3;
-const RETRY_BASE_DELAY_MS: u64 = 20;
+pub const MAX_RANGE_RETRIES: usize = 5;
+pub const DEFAULT_RETRY_DELAYS_MS: [u64; MAX_RANGE_RETRIES] = [250, 600, 1500, 3000, 5000];
+pub const DEFAULT_JITTER_RATIO: f64 = 0.20;
+const MAX_OFFLINE_RECOVERY_CYCLES: usize = 8;
+
+static JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a pseudo-random f64 uniformly in `[-1.0, 1.0]` without external RNG crates.
+fn next_jitter_unit() -> f64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // SplitMix64 finalizer
+    let mut z = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // Map upper 53 bits into [0.0, 1.0], then into [-1.0, 1.0]
+    let unit_01 = ((z >> 11) as f64) / ((1u64 << 53) as f64);
+    unit_01 * 2.0 - 1.0
+}
+
+/// Configurable weak-network retry policy for Range requests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryPolicy {
+    pub max_retries: usize,
+    pub backoff_delays: Vec<Duration>,
+    pub jitter_enabled: bool,
+    pub jitter_ratio: f64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self::production()
+    }
+}
+
+impl RetryPolicy {
+    /// Production weak-network policy: 5 retries with `[250ms, 600ms, 1500ms, 3000ms, 5000ms]`
+    /// exponential backoff (~10.35s total window) and ±20% jitter.
+    pub fn production() -> Self {
+        Self {
+            max_retries: MAX_RANGE_RETRIES,
+            backoff_delays: DEFAULT_RETRY_DELAYS_MS
+                .iter()
+                .copied()
+                .map(Duration::from_millis)
+                .collect(),
+            jitter_enabled: true,
+            jitter_ratio: DEFAULT_JITTER_RATIO,
+        }
+    }
+
+    /// Fast deterministic policy for unit and stress tests (millisecond-scale delays, no jitter).
+    pub fn fast_for_test() -> Self {
+        Self {
+            max_retries: MAX_RANGE_RETRIES,
+            backoff_delays: vec![
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8),
+                Duration::from_millis(12),
+                Duration::from_millis(16),
+            ],
+            jitter_enabled: false,
+            jitter_ratio: 0.0,
+        }
+    }
+
+    /// Custom retry policy with explicit per-attempt backoff schedule and jitter toggle.
+    pub fn custom(backoff_delays: Vec<Duration>, jitter_enabled: bool) -> Self {
+        Self {
+            max_retries: backoff_delays.len(),
+            backoff_delays,
+            jitter_enabled,
+            jitter_ratio: if jitter_enabled {
+                DEFAULT_JITTER_RATIO
+            } else {
+                0.0
+            },
+        }
+    }
+
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    pub fn with_jitter(mut self, enabled: bool) -> Self {
+        self.jitter_enabled = enabled;
+        if enabled && self.jitter_ratio <= 0.0 {
+            self.jitter_ratio = DEFAULT_JITTER_RATIO;
+        }
+        self
+    }
+
+    pub fn with_jitter_ratio(mut self, ratio: f64) -> Self {
+        self.jitter_ratio = ratio.clamp(0.0, 0.95);
+        self
+    }
+
+    pub fn base_delay_for_attempt(&self, attempt: usize) -> Duration {
+        self.backoff_delays
+            .get(attempt)
+            .or_else(|| self.backoff_delays.last())
+            .copied()
+            .unwrap_or(Duration::ZERO)
+    }
+
+    pub fn delay_for_attempt(&self, attempt: usize) -> Duration {
+        let base = self.base_delay_for_attempt(attempt);
+        if !self.jitter_enabled || self.jitter_ratio <= 0.0 || base.is_zero() {
+            return base;
+        }
+        let ratio = self.jitter_ratio.clamp(0.0, 0.95);
+        let factor = 1.0 + next_jitter_unit() * ratio;
+        Duration::from_secs_f64((base.as_secs_f64() * factor).max(0.0))
+    }
+}
+
+/// Shared offline/online gate allowing in-flight chunk fetches to pause cleanly while offline
+/// and immediately wake & resume when connectivity returns.
+#[derive(Debug, Default)]
+pub struct NetworkRecoveryGate {
+    offline: AtomicBool,
+    restored_notify: Notify,
+    epoch: AtomicU64,
+}
+
+impl NetworkRecoveryGate {
+    pub fn new() -> Self {
+        Self {
+            offline: AtomicBool::new(false),
+            restored_notify: Notify::new(),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub fn new_offline() -> Self {
+        Self {
+            offline: AtomicBool::new(true),
+            restored_notify: Notify::new(),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::Acquire)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Mark network as offline (`true`) or online (`false`).
+    /// Transitioning to online notifies all waiting/sleeping fetches immediately.
+    pub fn set_offline(&self, offline: bool) {
+        if offline {
+            self.offline.store(true, Ordering::Release);
+        } else {
+            self.notify_network_restored();
+        }
+    }
+
+    /// Signal that connectivity has been restored, waking both offline-paused fetches
+    /// and any fetches currently sleeping in retry backoff.
+    pub fn notify_network_restored(&self) {
+        self.offline.store(false, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.restored_notify.notify_waiters();
+    }
+
+    /// Wait until the gate is online, using `Notified::enable()` to avoid lost wakeups.
+    pub async fn wait_until_online(&self) {
+        loop {
+            let notified = self.restored_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.offline.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Wait until `notify_network_restored()` advances the epoch past `since_epoch`
+    /// while the gate is online.
+    pub async fn wait_for_network_restored(&self, since_epoch: u64) {
+        loop {
+            let notified = self.restored_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.offline.load(Ordering::Acquire)
+                && self.epoch.load(Ordering::Acquire) != since_epoch
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 fn is_transient_source_error(err: &SourceError) -> bool {
     matches!(err, SourceError::Network(_) | SourceError::Io(_))
@@ -29,15 +231,34 @@ async fn fetch_range_with_retry(
     remote_key: &str,
     offset: u64,
     expected_len: u64,
+    policy: &RetryPolicy,
+    network_gate: Option<&NetworkRecoveryGate>,
 ) -> Result<Bytes, SourceError> {
+    if expected_len == 0 {
+        return Ok(Bytes::new());
+    }
     let mut attempt = 0usize;
+    let mut offline_recoveries = 0usize;
     loop {
+        if let Some(gate) = network_gate {
+            if gate.is_offline() {
+                tracing::debug!(
+                    "network offline before range read for {remote_key} at offset {offset}; waiting for recovery"
+                );
+                gate.wait_until_online().await;
+            }
+        }
+
         let err = match source.read_range(remote_key, offset, expected_len).await {
             Ok(data) => {
-                if expected_len > 0 && (data.len() as u64) < expected_len {
+                let actual_len = data.len() as u64;
+                if actual_len < expected_len {
                     SourceError::Network(format!(
-                        "truncated range response for {remote_key} at offset {offset}: expected {expected_len} bytes, got {}",
-                        data.len()
+                        "truncated range response for {remote_key} at offset {offset}: expected {expected_len} bytes, got {actual_len}"
+                    ))
+                } else if actual_len > expected_len {
+                    SourceError::Network(format!(
+                        "oversized range response for {remote_key} at offset {offset}: expected {expected_len} bytes, got {actual_len}"
                     ))
                 } else {
                     return Ok(data);
@@ -46,18 +267,52 @@ async fn fetch_range_with_retry(
             Err(err) => err,
         };
 
-        if !is_transient_source_error(&err) || attempt >= MAX_RANGE_RETRIES {
+        if !is_transient_source_error(&err) {
             return Err(err);
         }
-        let delay = Duration::from_millis(RETRY_BASE_DELAY_MS << attempt);
+
+        if let Some(gate) = network_gate {
+            if gate.is_offline() && offline_recoveries < MAX_OFFLINE_RECOVERY_CYCLES {
+                tracing::debug!(
+                    "range read failed while offline for {remote_key} at offset {offset}: {err}; waiting for network restore"
+                );
+                gate.wait_until_online().await;
+                offline_recoveries += 1;
+                attempt = 0;
+                continue;
+            }
+        }
+
+        if attempt >= policy.max_retries {
+            return Err(err);
+        }
+
+        let delay = policy.delay_for_attempt(attempt);
         tracing::debug!(
             "transient range read failure for {remote_key} at offset {offset} (attempt {}/{}): {err}; retrying in {:?}",
             attempt + 1,
-            MAX_RANGE_RETRIES + 1,
+            policy.max_retries + 1,
             delay
         );
-        tokio::time::sleep(delay).await;
-        attempt += 1;
+
+        let woken_by_restore = if let Some(gate) = network_gate {
+            let epoch = gate.epoch();
+            tokio::select! {
+                biased;
+                _ = gate.wait_for_network_restored(epoch) => true,
+                _ = tokio::time::sleep(delay) => false,
+            }
+        } else {
+            tokio::time::sleep(delay).await;
+            false
+        };
+
+        if woken_by_restore && offline_recoveries < MAX_OFFLINE_RECOVERY_CYCLES {
+            offline_recoveries += 1;
+            attempt = 0;
+        } else {
+            attempt += 1;
+        }
     }
 }
 
@@ -121,6 +376,8 @@ pub struct ChunkedStreamCache {
     chunk_size: usize,
     prefetch_count: usize,
     cache_path: PathBuf,
+    retry_policy: RetryPolicy,
+    network_gate: Arc<NetworkRecoveryGate>,
     file: Mutex<File>,
     state: Mutex<ChunkState>,
     next_slot: AtomicU64,
@@ -136,6 +393,50 @@ impl ChunkedStreamCache {
         chunk_size: usize,
         prefetch_count: usize,
     ) -> Result<Arc<Self>, CacheError> {
+        Self::open_with_policy(
+            source,
+            remote_key,
+            total_size,
+            cache_path,
+            chunk_size,
+            prefetch_count,
+            RetryPolicy::production(),
+        )
+    }
+
+    pub fn open_with_policy(
+        source: Arc<dyn FileSystemSource>,
+        remote_key: String,
+        total_size: u64,
+        cache_path: impl AsRef<Path>,
+        chunk_size: usize,
+        prefetch_count: usize,
+        retry_policy: RetryPolicy,
+    ) -> Result<Arc<Self>, CacheError> {
+        Self::open_with_recovery(
+            source,
+            remote_key,
+            total_size,
+            cache_path,
+            chunk_size,
+            prefetch_count,
+            retry_policy,
+            Arc::new(NetworkRecoveryGate::new()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_recovery(
+        source: Arc<dyn FileSystemSource>,
+        remote_key: String,
+        total_size: u64,
+        cache_path: impl AsRef<Path>,
+        chunk_size: usize,
+        prefetch_count: usize,
+        retry_policy: RetryPolicy,
+        network_gate: Arc<NetworkRecoveryGate>,
+    ) -> Result<Arc<Self>, CacheError> {
+        let chunk_size = chunk_size.max(1);
         let cache_path = cache_path.as_ref().to_path_buf();
         if let Some(parent) = cache_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -160,6 +461,8 @@ impl ChunkedStreamCache {
             chunk_size,
             prefetch_count,
             cache_path,
+            retry_policy,
+            network_gate,
             file: Mutex::new(file),
             state: Mutex::new(ChunkState {
                 slots: vec![None; num_chunks],
@@ -176,6 +479,30 @@ impl ChunkedStreamCache {
         self.total_size
     }
 
+    pub fn num_chunks(&self) -> usize {
+        self.state.lock().slots.len()
+    }
+
+    pub fn retry_policy(&self) -> &RetryPolicy {
+        &self.retry_policy
+    }
+
+    pub fn network_gate(&self) -> Arc<NetworkRecoveryGate> {
+        Arc::clone(&self.network_gate)
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.network_gate.set_offline(offline);
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.network_gate.is_offline()
+    }
+
+    pub fn notify_network_restored(&self) {
+        self.network_gate.notify_network_restored();
+    }
+
     pub fn cached_bytes(&self) -> u64 {
         self.cached_bytes_atomic.load(Ordering::Relaxed)
     }
@@ -187,6 +514,79 @@ impl ChunkedStreamCache {
     pub fn is_complete(&self) -> bool {
         let st = self.state.lock();
         st.slots.iter().all(Option::is_some)
+    }
+
+    pub fn sync_all(&self) -> Result<(), CacheError> {
+        let mut f = self.file.lock();
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Sequentially pull every chunk (`0..num_chunks`) into this cache file and flush cleanly.
+    /// Useful for offline Pin downloads or pre-warming an entire track.
+    pub async fn download_all_chunks(&self) -> Result<u64, CacheError> {
+        let total_chunks = self.num_chunks();
+        for idx in 0..total_chunks {
+            self.ensure_chunk(idx).await?;
+        }
+        self.sync_all()?;
+        Ok(self.cached_bytes())
+    }
+
+    /// Download any missing chunks and write the complete track in logical byte order (`0..total_size`)
+    /// to `dest_path` using a sibling `.part` file + flush + sync + atomic rename.
+    pub async fn export_sequential_file(
+        &self,
+        dest_path: impl AsRef<Path>,
+    ) -> Result<u64, CacheError> {
+        self.download_all_chunks().await?;
+        let dest = dest_path.as_ref();
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let part_path = temp_part_path(dest);
+        let write_result: Result<u64, CacheError> = (|| {
+            let mut out = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)?;
+            let mut buf = vec![0u8; self.chunk_size];
+            let slots: Vec<Option<u64>> = self.state.lock().slots.clone();
+            let mut src_file = self.file.lock();
+            let mut written = 0u64;
+            for (chunk_idx, slot_opt) in slots.into_iter().enumerate() {
+                let slot = slot_opt.ok_or_else(|| {
+                    io::Error::other(format!(
+                        "chunk {chunk_idx} missing during sequential export"
+                    ))
+                })?;
+                let logical_offset = (chunk_idx as u64) * (self.chunk_size as u64);
+                let expected = (self.chunk_size as u64)
+                    .min(self.total_size.saturating_sub(logical_offset))
+                    as usize;
+                let phys_off = slot * (self.chunk_size as u64);
+                src_file.seek(SeekFrom::Start(phys_off))?;
+                src_file.read_exact(&mut buf[..expected])?;
+                out.write_all(&buf[..expected])?;
+                written += expected as u64;
+            }
+            out.flush()?;
+            out.sync_all()?;
+            Ok(written)
+        })();
+
+        match write_result {
+            Ok(written) => {
+                replace_file(&part_path, dest)?;
+                Ok(written)
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&part_path);
+                Err(err)
+            }
+        }
     }
 
     /// Cancel any in-flight sequential prefetches (called on Seek).
@@ -231,16 +631,25 @@ impl ChunkedStreamCache {
                 &self.remote_key,
                 offset,
                 expected_len,
+                &self.retry_policy,
+                Some(self.network_gate.as_ref()),
             )
             .await?;
 
             let written_len = data.len() as u64;
+            if written_len != expected_len {
+                return Err(CacheError::Source(SourceError::Network(format!(
+                    "chunk {chunk_idx} size mismatch for {}: expected {expected_len}, got {written_len}",
+                    self.remote_key
+                ))));
+            }
             let slot = self.next_slot.fetch_add(1, Ordering::SeqCst);
             let phys_offset = slot * (self.chunk_size as u64);
             {
                 let mut f = self.file.lock();
                 f.seek(SeekFrom::Start(phys_offset))?;
                 f.write_all(&data)?;
+                f.flush()?;
             }
             {
                 let mut st = self.state.lock();
@@ -336,6 +745,84 @@ impl ChunkedStreamCache {
             copied += take;
         }
         Ok(to_read)
+    }
+}
+
+fn temp_part_path(dest: &Path) -> PathBuf {
+    let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = dest
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "track.cache".into());
+    name.push(format!(".part.{seq}"));
+    dest.with_file_name(name)
+}
+
+fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if dst.exists() {
+            let _ = std::fs::remove_file(dst);
+        }
+    }
+    std::fs::rename(src, dst)
+}
+
+/// Download a complete track sequentially via `ChunkedStreamCache` into a sibling `.part` file,
+/// flush & sync every byte, verify exact completion, and atomically move into `dest_path`.
+///
+/// Guarantees zero partial/corrupted files at `dest_path` if an error or disconnect occurs.
+pub async fn download_complete_track_to_file(
+    source: Arc<dyn FileSystemSource>,
+    remote_key: String,
+    total_size: u64,
+    dest_path: impl AsRef<Path>,
+    chunk_size: usize,
+    retry_policy: RetryPolicy,
+    network_gate: Option<Arc<NetworkRecoveryGate>>,
+) -> Result<u64, CacheError> {
+    let dest = dest_path.as_ref();
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let part_path = temp_part_path(dest);
+    let gate = network_gate.unwrap_or_else(|| Arc::new(NetworkRecoveryGate::new()));
+
+    let download_result: Result<u64, CacheError> = async {
+        let cache = ChunkedStreamCache::open_with_recovery(
+            source,
+            remote_key,
+            total_size,
+            &part_path,
+            chunk_size.max(1),
+            0, // strictly sequential so slot i == logical chunk i
+            retry_policy,
+            gate,
+        )?;
+        let written = cache.download_all_chunks().await?;
+        if !cache.is_complete() || written != total_size {
+            return Err(CacheError::Io(io::Error::other(format!(
+                "incomplete download: expected {total_size} bytes, got {written}"
+            ))));
+        }
+        // Drop cache handle before renaming (required on Windows).
+        drop(cache);
+        Ok(written)
+    }
+    .await;
+
+    match download_result {
+        Ok(written) => {
+            if let Err(err) = replace_file(&part_path, dest) {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(CacheError::Io(err));
+            }
+            Ok(written)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&part_path);
+            Err(err)
+        }
     }
 }
 
@@ -435,6 +922,7 @@ pub struct SparseRangeReader {
     total_size: u64,
     page_size: usize,
     max_pages: usize,
+    retry_policy: RetryPolicy,
     rt: Handle,
     pos: u64,
     pages: HashMap<u64, Vec<u8>>,
@@ -449,12 +937,29 @@ impl SparseRangeReader {
         total_size: u64,
         rt: Handle,
     ) -> Self {
+        Self::new_with_policy(
+            source,
+            remote_key,
+            total_size,
+            rt,
+            RetryPolicy::production(),
+        )
+    }
+
+    pub fn new_with_policy(
+        source: Arc<dyn FileSystemSource>,
+        remote_key: String,
+        total_size: u64,
+        rt: Handle,
+        retry_policy: RetryPolicy,
+    ) -> Self {
         Self {
             source,
             remote_key,
             total_size,
             page_size: DEFAULT_SPARSE_PAGE_SIZE,
             max_pages: 32,
+            retry_policy,
             rt,
             pos: 0,
             pages: HashMap::new(),
@@ -482,6 +987,8 @@ impl SparseRangeReader {
                     &self.remote_key,
                     offset,
                     len,
+                    &self.retry_policy,
+                    None,
                 ))
                 .map_err(io::Error::other)?;
             self.bytes_fetched += data.len() as u64;
@@ -844,13 +1351,14 @@ mod tests {
             behavior: FaultBehavior::NetworkThenTruncatedThenOk,
         });
 
-        let cache = ChunkedStreamCache::open(
+        let cache = ChunkedStreamCache::open_with_policy(
             source.clone(),
             "/flaky.flac".into(),
             payload.len() as u64,
             dir.path().join("flaky.cache"),
             16 * 1024,
             0,
+            RetryPolicy::fast_for_test(),
         )
         .unwrap();
 
@@ -873,13 +1381,14 @@ mod tests {
             calls: AtomicUsize::new(0),
             behavior: FaultBehavior::ExhaustRetries,
         });
-        let exhaust_cache = ChunkedStreamCache::open(
+        let exhaust_cache = ChunkedStreamCache::open_with_policy(
             exhaust_source.clone(),
             "/dead.flac".into(),
             payload.len() as u64,
             dir.path().join("dead.cache"),
             16 * 1024,
             0,
+            RetryPolicy::fast_for_test(),
         )
         .unwrap();
         let err = exhaust_cache.ensure_chunk(0).await.unwrap_err();
@@ -1033,5 +1542,291 @@ mod tests {
             disk_len <= (2 * chunk_size) as u64,
             "compact slot cache must only allocate fetched chunks on disk, got {disk_len} bytes"
         );
+    }
+
+    #[test]
+    fn test_retry_policy_production_backoff_and_jitter_bounds() {
+        let prod = RetryPolicy::production();
+        assert_eq!(prod.max_retries, 5);
+        assert_eq!(MAX_RANGE_RETRIES, 5);
+        assert_eq!(
+            prod.backoff_delays,
+            vec![
+                Duration::from_millis(250),
+                Duration::from_millis(600),
+                Duration::from_millis(1500),
+                Duration::from_millis(3000),
+                Duration::from_millis(5000),
+            ]
+        );
+        assert!(prod.jitter_enabled);
+        assert!((prod.jitter_ratio - 0.20).abs() < 1e-9);
+
+        for attempt in 0..prod.max_retries {
+            let base = prod.base_delay_for_attempt(attempt).as_secs_f64();
+            let lo = base * 0.80 - 1e-6;
+            let hi = base * 1.20 + 1e-6;
+            let mut min_seen = f64::MAX;
+            let mut max_seen = 0.0f64;
+            for _ in 0..64 {
+                let d = prod.delay_for_attempt(attempt).as_secs_f64();
+                assert!(
+                    d >= lo && d <= hi,
+                    "attempt {attempt} jittered delay {d}s outside [{lo}, {hi}]"
+                );
+                min_seen = min_seen.min(d);
+                max_seen = max_seen.max(d);
+            }
+            assert!(
+                max_seen > min_seen,
+                "jittered delays should vary across samples"
+            );
+        }
+
+        // Custom policy with jitter disabled returns exact schedule
+        let custom = RetryPolicy::custom(
+            vec![Duration::from_millis(10), Duration::from_millis(50)],
+            false,
+        );
+        assert_eq!(custom.max_retries, 2);
+        assert_eq!(custom.delay_for_attempt(0), Duration::from_millis(10));
+        assert_eq!(custom.delay_for_attempt(1), Duration::from_millis(50));
+        assert_eq!(custom.delay_for_attempt(5), Duration::from_millis(50));
+    }
+
+    struct ToggleableSource {
+        id: SourceId,
+        data: Vec<u8>,
+        disconnected: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FileSystemSource for ToggleableSource {
+        fn source_id(&self) -> &SourceId {
+            &self.id
+        }
+        fn kind(&self) -> SourceKind {
+            SourceKind::WebDav
+        }
+        async fn test_connection(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        async fn list_dir(&self, _path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+            Ok(vec![])
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+            Ok(RemoteEntry {
+                path: path.to_string(),
+                name: "live.flac".to_string(),
+                is_dir: false,
+                size: Some(self.data.len() as u64),
+                etag: None,
+                mtime: None,
+                content_type: None,
+            })
+        }
+        async fn read_range(
+            &self,
+            _path: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Bytes, SourceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.disconnected.load(Ordering::Acquire) {
+                return Err(SourceError::Network("simulated disconnect".into()));
+            }
+            let start = offset as usize;
+            let end = (start + len as usize).min(self.data.len());
+            Ok(Bytes::copy_from_slice(&self.data[start..end]))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_offline_to_online_recovery_resumes_cleanly_without_corruption() {
+        let dir = tempdir().unwrap();
+        let payload: Vec<u8> = (0..48 * 1024u32)
+            .map(|i| ((i * 13 + 5) % 251) as u8)
+            .collect();
+        let source = Arc::new(ToggleableSource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            disconnected: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        });
+        let gate = Arc::new(NetworkRecoveryGate::new_offline());
+        let cache = ChunkedStreamCache::open_with_recovery(
+            source.clone(),
+            "/offline.flac".into(),
+            payload.len() as u64,
+            dir.path().join("offline.cache"),
+            16 * 1024,
+            0,
+            RetryPolicy::fast_for_test(),
+            gate.clone(),
+        )
+        .unwrap();
+
+        let cache_bg = cache.clone();
+        let reader_task = tokio::spawn(async move {
+            let mut out = vec![0u8; 48 * 1024];
+            cache_bg.read_at(0, &mut out).await.map(|n| (n, out))
+        });
+
+        // While offline, fetch must wait cleanly without hammering the source.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+        assert!(cache.is_offline());
+
+        // Restore connectivity and notify gate.
+        source.disconnected.store(false, Ordering::Release);
+        gate.notify_network_restored();
+
+        let (n, out) = tokio::time::timeout(Duration::from_secs(2), reader_task)
+            .await
+            .expect("reader did not resume after network restore")
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(out, payload);
+        assert!(cache.is_complete());
+        assert_eq!(cache.cached_bytes(), payload.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn test_notify_network_restored_wakes_sleeping_retry_immediately() {
+        let dir = tempdir().unwrap();
+        let payload: Vec<u8> = (0..16 * 1024u32).map(|i| (i % 173) as u8).collect();
+        let source = Arc::new(ToggleableSource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            disconnected: AtomicBool::new(true),
+            calls: AtomicUsize::new(0),
+        });
+        let long_policy = RetryPolicy::custom(vec![Duration::from_secs(10)], false);
+        let cache = ChunkedStreamCache::open_with_policy(
+            source.clone(),
+            "/wakeup.flac".into(),
+            payload.len() as u64,
+            dir.path().join("wakeup.cache"),
+            16 * 1024,
+            0,
+            long_policy,
+        )
+        .unwrap();
+
+        let cache_bg = cache.clone();
+        let started = std::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            cache_bg.read_at(0, &mut buf).await.map(|n| (n, buf))
+        });
+
+        // Wait until first attempt fails and enters the 10s backoff sleep.
+        while source.calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Bring network back and signal restored; must wake immediately instead of sleeping 10s.
+        source.disconnected.store(false, Ordering::Release);
+        cache.notify_network_restored();
+
+        let (n, buf) = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("retry did not wake on notify_network_restored")
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(buf, payload);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected immediate wake, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_download_complete_track_and_export_sequential_file() {
+        let dir = tempdir().unwrap();
+        let payload: Vec<u8> = (0..70_000u32).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+        let source = Arc::new(FaultySource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            calls: AtomicUsize::new(0),
+            behavior: FaultBehavior::NetworkThenTruncatedThenOk,
+        });
+
+        // 1. Atomic sequential download into destination file (recovers from transient errors)
+        let dest = dir.path().join("pinned_complete.cache");
+        let written = download_complete_track_to_file(
+            source,
+            "/album/song.flac".into(),
+            payload.len() as u64,
+            &dest,
+            16 * 1024,
+            RetryPolicy::fast_for_test(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        // 2. Out-of-order cached stream exported into sequential logical order
+        let ok_source = Arc::new(MockSource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            range_calls: AtomicUsize::new(0),
+        });
+        let ooo_cache = ChunkedStreamCache::open_with_policy(
+            ok_source,
+            "/album/ooo.flac".into(),
+            payload.len() as u64,
+            dir.path().join("ooo.cache"),
+            16 * 1024,
+            0,
+            RetryPolicy::fast_for_test(),
+        )
+        .unwrap();
+        // Fetch last chunk BEFORE first chunk so physical slot order != logical chunk order.
+        ooo_cache
+            .ensure_chunk(ooo_cache.num_chunks() - 1)
+            .await
+            .unwrap();
+        ooo_cache.ensure_chunk(0).await.unwrap();
+
+        let exported = dir.path().join("exported_seq.cache");
+        let exp_written = ooo_cache.export_sequential_file(&exported).await.unwrap();
+        assert_eq!(exp_written, payload.len() as u64);
+        assert_eq!(std::fs::read(&exported).unwrap(), payload);
+
+        // 3. Failed download must leave no destination or .part file behind
+        let failing_source = Arc::new(FaultySource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            calls: AtomicUsize::new(0),
+            behavior: FaultBehavior::ExhaustRetries,
+        });
+        let failed_dest = dir.path().join("never_created.cache");
+        let err = download_complete_track_to_file(
+            failing_source,
+            "/album/broken.flac".into(),
+            payload.len() as u64,
+            &failed_dest,
+            16 * 1024,
+            RetryPolicy::fast_for_test(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CacheError::Source(SourceError::Network(_))));
+        assert!(!failed_dest.exists());
+        let leftover_parts: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".part."))
+            .collect();
+        assert!(leftover_parts.is_empty());
     }
 }

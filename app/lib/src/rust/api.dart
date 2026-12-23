@@ -10,7 +10,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `app_slot`, `extract_endpoint`, `require_app`, `source_to_dto`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 Future<void> initApp({required String dataDir}) =>
     RustLib.instance.api.crateApiInitApp(dataDir: dataDir);
@@ -283,6 +283,75 @@ Future<QueueSnapshotDto> setPlaybackMode({
 Future<QueueSnapshotDto> getQueueSnapshot() =>
     RustLib.instance.api.crateApiGetQueueSnapshot();
 
+Future<CacheStatsDto> getCacheStats() =>
+    RustLib.instance.api.crateApiGetCacheStats();
+
+Future<CacheStatsDto> setCacheQuotaBytes({required BigInt bytes}) =>
+    RustLib.instance.api.crateApiSetCacheQuotaBytes(bytes: bytes);
+
+Future<CacheStatsDto> clearUnpinnedCache() =>
+    RustLib.instance.api.crateApiClearUnpinnedCache();
+
+Future<CacheStatsDto> pinTrack({required String trackId}) =>
+    RustLib.instance.api.crateApiPinTrack(trackId: trackId);
+
+Future<CacheStatsDto> unpinTrack({required String trackId}) =>
+    RustLib.instance.api.crateApiUnpinTrack(trackId: trackId);
+
+Future<CacheStatsDto> pinTracks({required List<String> trackIds}) =>
+    RustLib.instance.api.crateApiPinTracks(trackIds: trackIds);
+
+Future<CacheStatsDto> unpinTracks({required List<String> trackIds}) =>
+    RustLib.instance.api.crateApiUnpinTracks(trackIds: trackIds);
+
+Future<List<String>> listPinnedTrackIds() =>
+    RustLib.instance.api.crateApiListPinnedTrackIds();
+
+Future<NetworkPolicySnapshotDto> updateNetworkState({
+  required NetworkStateDto state,
+}) => RustLib.instance.api.crateApiUpdateNetworkState(state: state);
+
+Future<NetworkPolicySnapshotDto> setStreamingQualityPolicy({
+  required QualityTierDto wifiQuality,
+  required QualityTierDto cellularQuality,
+  required bool wifiOnlyPrefetch,
+  required bool wifiOnlyMetadataScan,
+  required int cellularHiresWarningMb,
+  required bool preferOfflineCache,
+}) => RustLib.instance.api.crateApiSetStreamingQualityPolicy(
+  wifiQuality: wifiQuality,
+  cellularQuality: cellularQuality,
+  wifiOnlyPrefetch: wifiOnlyPrefetch,
+  wifiOnlyMetadataScan: wifiOnlyMetadataScan,
+  cellularHiresWarningMb: cellularHiresWarningMb,
+  preferOfflineCache: preferOfflineCache,
+);
+
+Future<NetworkPolicySnapshotDto> getNetworkPolicySnapshot() =>
+    RustLib.instance.api.crateApiGetNetworkPolicySnapshot();
+
+Future<String> exportAppBackupJson() =>
+    RustLib.instance.api.crateApiExportAppBackupJson();
+
+Future<BackupImportSummaryDto> importAppBackupJson({required String payload}) =>
+    RustLib.instance.api.crateApiImportAppBackupJson(payload: payload);
+
+Future<String> backupConfigToWebdav({
+  required String sourceId,
+  required String remotePath,
+}) => RustLib.instance.api.crateApiBackupConfigToWebdav(
+  sourceId: sourceId,
+  remotePath: remotePath,
+);
+
+Future<BackupImportSummaryDto> restoreConfigFromWebdav({
+  required String sourceId,
+  required String remotePath,
+}) => RustLib.instance.api.crateApiRestoreConfigFromWebdav(
+  sourceId: sourceId,
+  remotePath: remotePath,
+);
+
 @freezed
 sealed class AudioCommandDto with _$AudioCommandDto {
   const AudioCommandDto._();
@@ -364,6 +433,76 @@ class AudioDspSnapshotDto {
           presets == other.presets;
 }
 
+class BackupImportSummaryDto {
+  final int settingsRestored;
+  final int playlistsRestored;
+  final int sourcesRestored;
+  final int skippedSensitiveFields;
+
+  const BackupImportSummaryDto({
+    required this.settingsRestored,
+    required this.playlistsRestored,
+    required this.sourcesRestored,
+    required this.skippedSensitiveFields,
+  });
+
+  @override
+  int get hashCode =>
+      settingsRestored.hashCode ^
+      playlistsRestored.hashCode ^
+      sourcesRestored.hashCode ^
+      skippedSensitiveFields.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BackupImportSummaryDto &&
+          runtimeType == other.runtimeType &&
+          settingsRestored == other.settingsRestored &&
+          playlistsRestored == other.playlistsRestored &&
+          sourcesRestored == other.sourcesRestored &&
+          skippedSensitiveFields == other.skippedSensitiveFields;
+}
+
+class CacheStatsDto {
+  final BigInt unpinnedBytes;
+  final BigInt pinnedBytes;
+  final BigInt totalBytes;
+  final BigInt quotaBytes;
+  final BigInt unpinnedTrackCount;
+  final BigInt pinnedTrackCount;
+
+  const CacheStatsDto({
+    required this.unpinnedBytes,
+    required this.pinnedBytes,
+    required this.totalBytes,
+    required this.quotaBytes,
+    required this.unpinnedTrackCount,
+    required this.pinnedTrackCount,
+  });
+
+  @override
+  int get hashCode =>
+      unpinnedBytes.hashCode ^
+      pinnedBytes.hashCode ^
+      totalBytes.hashCode ^
+      quotaBytes.hashCode ^
+      unpinnedTrackCount.hashCode ^
+      pinnedTrackCount.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CacheStatsDto &&
+          runtimeType == other.runtimeType &&
+          unpinnedBytes == other.unpinnedBytes &&
+          pinnedBytes == other.pinnedBytes &&
+          totalBytes == other.totalBytes &&
+          quotaBytes == other.quotaBytes &&
+          unpinnedTrackCount == other.unpinnedTrackCount &&
+          pinnedTrackCount == other.pinnedTrackCount;
+}
+
 class EqPresetDto {
   final String id;
   final String name;
@@ -429,6 +568,43 @@ class EqualizerConfigDto {
           bandsDb == other.bandsDb &&
           balance == other.balance;
 }
+
+class NetworkPolicySnapshotDto {
+  final NetworkStateDto networkState;
+  final BigInt ewmaThroughputKbps;
+  final QualityTierDto effectiveQuality;
+  final int recommendedPrefetchChunks;
+  final StreamingQualityPolicyDto policy;
+
+  const NetworkPolicySnapshotDto({
+    required this.networkState,
+    required this.ewmaThroughputKbps,
+    required this.effectiveQuality,
+    required this.recommendedPrefetchChunks,
+    required this.policy,
+  });
+
+  @override
+  int get hashCode =>
+      networkState.hashCode ^
+      ewmaThroughputKbps.hashCode ^
+      effectiveQuality.hashCode ^
+      recommendedPrefetchChunks.hashCode ^
+      policy.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NetworkPolicySnapshotDto &&
+          runtimeType == other.runtimeType &&
+          networkState == other.networkState &&
+          ewmaThroughputKbps == other.ewmaThroughputKbps &&
+          effectiveQuality == other.effectiveQuality &&
+          recommendedPrefetchChunks == other.recommendedPrefetchChunks &&
+          policy == other.policy;
+}
+
+enum NetworkStateDto { wifi, cellular, offline }
 
 class PkceStartResultDto {
   final String sessionId;
@@ -502,6 +678,10 @@ sealed class PlaybackEventDto with _$PlaybackEventDto {
   }) = PlaybackEventDto_QueueUpdated;
   const factory PlaybackEventDto.speedChanged({required double speed}) =
       PlaybackEventDto_SpeedChanged;
+  const factory PlaybackEventDto.notice({
+    required String code,
+    required String message,
+  }) = PlaybackEventDto_Notice;
   const factory PlaybackEventDto.error({required String message}) =
       PlaybackEventDto_Error;
 }
@@ -554,6 +734,8 @@ class PlaylistDto {
           createdAtMs == other.createdAtMs &&
           updatedAtMs == other.updatedAtMs;
 }
+
+enum QualityTierDto { auto, lossless, high, standard, low }
 
 class QueueSnapshotDto {
   final List<TrackDto> tracks;
@@ -754,6 +936,45 @@ enum SourceKindDto {
   dropbox,
   s3,
   youTube,
+}
+
+class StreamingQualityPolicyDto {
+  final QualityTierDto wifiQuality;
+  final QualityTierDto cellularQuality;
+  final bool wifiOnlyPrefetch;
+  final bool wifiOnlyMetadataScan;
+  final int cellularHiresWarningMb;
+  final bool preferOfflineCache;
+
+  const StreamingQualityPolicyDto({
+    required this.wifiQuality,
+    required this.cellularQuality,
+    required this.wifiOnlyPrefetch,
+    required this.wifiOnlyMetadataScan,
+    required this.cellularHiresWarningMb,
+    required this.preferOfflineCache,
+  });
+
+  @override
+  int get hashCode =>
+      wifiQuality.hashCode ^
+      cellularQuality.hashCode ^
+      wifiOnlyPrefetch.hashCode ^
+      wifiOnlyMetadataScan.hashCode ^
+      cellularHiresWarningMb.hashCode ^
+      preferOfflineCache.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is StreamingQualityPolicyDto &&
+          runtimeType == other.runtimeType &&
+          wifiQuality == other.wifiQuality &&
+          cellularQuality == other.cellularQuality &&
+          wifiOnlyPrefetch == other.wifiOnlyPrefetch &&
+          wifiOnlyMetadataScan == other.wifiOnlyMetadataScan &&
+          cellularHiresWarningMb == other.cellularHiresWarningMb &&
+          preferOfflineCache == other.preferOfflineCache;
 }
 
 class TokenHydrationEntryDto {

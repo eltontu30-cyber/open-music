@@ -17,9 +17,11 @@ import 'youtube_handoff.dart';
 export 'system_audio_bridge.dart'
     show
         AndroidAudioNativeBridge,
+        AudioFocusSystemAudioController,
         NativeSystemAudioController,
         NoopSystemAudioController,
-        SystemAudioController;
+        SystemAudioController,
+        SystemAudioControllerPhase3BExtension;
 
 export 'youtube_handoff.dart'
     show
@@ -229,6 +231,42 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
   Future<void> previousTrack();
   Future<void> seekMs(int positionMs);
   Future<void> setVolume(double volume);
+
+  // Phase 3B: Ducking, Offline Cache, Adaptive Network Policy & Backup/Restore
+  double get duckingGain;
+  bool get isDucked => duckingGain < 0.999;
+  CacheStatsModel get cacheStats;
+  Set<String> get pinnedTrackIds;
+  NetworkPolicySnapshotModel get networkPolicy;
+  String? get dataDir;
+
+  Future<void> setDuckingGain(double scale);
+
+  Future<CacheStatsModel> refreshCacheStats();
+  Future<CacheStatsModel> setCacheQuotaBytes(int bytes);
+  Future<CacheStatsModel> clearUnpinnedCache();
+  Future<CacheStatsModel> pinTrack(String trackId);
+  Future<CacheStatsModel> unpinTrack(String trackId);
+  Future<CacheStatsModel> pinTracks(List<String> trackIds);
+  Future<CacheStatsModel> unpinTracks(List<String> trackIds);
+  Future<List<String>> listPinnedTrackIds();
+
+  Future<NetworkPolicySnapshotModel> refreshNetworkPolicy();
+  Future<NetworkPolicySnapshotModel> updateNetworkState(AppNetworkState state);
+  Future<NetworkPolicySnapshotModel> setStreamingQualityPolicy(
+    StreamingQualityPolicyModel policy,
+  );
+
+  Future<String> exportAppBackupJson();
+  Future<BackupImportSummaryModel> importAppBackupJson(String payload);
+  Future<String> backupConfigToWebdav({
+    required String sourceId,
+    required String remotePath,
+  });
+  Future<BackupImportSummaryModel> restoreConfigFromWebdav({
+    required String sourceId,
+    required String remotePath,
+  });
 }
 
 // ============================================================================
@@ -271,6 +309,11 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   YouTubePlaybackMode _youtubePlaybackMode =
       YouTubePlaybackMode.handoffToYouTubeMusic;
   double _desktopVolumePref = 1.0;
+  double _duckingGain = 1.0;
+  CacheStatsModel _cacheStats = const CacheStatsModel();
+  Set<String> _pinnedTrackIds = <String>{};
+  NetworkPolicySnapshotModel _networkPolicy =
+      const NetworkPolicySnapshotModel();
   String? _pendingColdStartResumeTrackId;
   int _pendingColdStartResumeMs = 0;
   Timer? _prefsSaveTimer;
@@ -369,6 +412,16 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     } catch (_) {
       // Ignore cold-start restore errors and leave clean idle state.
     }
+    try {
+      await refreshCacheStats();
+    } catch (_) {
+      // Keep default cache stats if backend cache store is not initialized yet.
+    }
+    try {
+      await refreshNetworkPolicy();
+    } catch (_) {
+      // Keep default network policy if backend is unavailable.
+    }
   }
 
   void _applyDspSnapshot(rust_api.AudioDspSnapshotDto snap) {
@@ -464,7 +517,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     final sysVol = await _systemAudio.getSystemVolume();
     final route = await _systemAudio.getAudioRoute();
     await rust_api.sendAudioCommand(
-      cmd: const rust_api.AudioCommandDto.setVolume(volume: 1.0),
+      cmd: rust_api.AudioCommandDto.setVolume(volume: 1.0 * _duckingGain),
     );
     _playback = _playback.copyWith(
       usesSystemVolume: true,
@@ -554,6 +607,10 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       },
       speedChanged: (speed) {
         _playback = _playback.copyWith(playbackSpeed: speed.clamp(0.5, 2.0));
+        notifyListeners();
+      },
+      notice: (code, message) {
+        _playback = _playback.copyWith(handoffNotice: message);
         notifyListeners();
       },
       error: (message) {
@@ -1634,10 +1691,208 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     } else {
       _desktopVolumePref = clamped;
       await rust_api.sendAudioCommand(
-        cmd: rust_api.AudioCommandDto.setVolume(volume: clamped),
+        cmd: rust_api.AudioCommandDto.setVolume(
+          volume: clamped * _duckingGain,
+        ),
       );
       _scheduleSaveUiPrefs();
     }
+  }
+
+  @override
+  double get duckingGain => _duckingGain;
+
+  @override
+  CacheStatsModel get cacheStats => _cacheStats;
+
+  @override
+  Set<String> get pinnedTrackIds => Set.unmodifiable(_pinnedTrackIds);
+
+  @override
+  NetworkPolicySnapshotModel get networkPolicy => _networkPolicy;
+
+  @override
+  String? get dataDir => _dataDir;
+
+  @override
+  Future<void> setDuckingGain(double scale) async {
+    final clamped = scale.isFinite ? scale.clamp(0.0, 1.0) : 1.0;
+    if ((_duckingGain - clamped).abs() < 1e-4) return;
+    _duckingGain = clamped;
+    final baseGain = _systemAudio.usesSystemVolume ? 1.0 : _desktopVolumePref;
+    await rust_api.sendAudioCommand(
+      cmd: rust_api.AudioCommandDto.setVolume(
+        volume: (baseGain * _duckingGain).clamp(0.0, 1.0),
+      ),
+    );
+    notifyListeners();
+  }
+
+  @override
+  Future<CacheStatsModel> refreshCacheStats() async {
+    final dto = await rust_api.getCacheStats();
+    final pinned = await rust_api.listPinnedTrackIds();
+    _cacheStats = _mapCacheStats(dto);
+    _pinnedTrackIds = pinned.toSet();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> setCacheQuotaBytes(int bytes) async {
+    final safeBytes = bytes.clamp(
+      CacheStatsModel.minQuotaBytes,
+      CacheStatsModel.maxQuotaBytes,
+    );
+    final dto = await rust_api.setCacheQuotaBytes(
+      bytes: BigInt.from(safeBytes),
+    );
+    _cacheStats = _mapCacheStats(dto);
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> clearUnpinnedCache() async {
+    final dto = await rust_api.clearUnpinnedCache();
+    _cacheStats = _mapCacheStats(dto);
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> pinTrack(String trackId) async {
+    final dto = await rust_api.pinTrack(trackId: trackId);
+    final pinned = await rust_api.listPinnedTrackIds();
+    _cacheStats = _mapCacheStats(dto);
+    _pinnedTrackIds = pinned.toSet();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> unpinTrack(String trackId) async {
+    final dto = await rust_api.unpinTrack(trackId: trackId);
+    final pinned = await rust_api.listPinnedTrackIds();
+    _cacheStats = _mapCacheStats(dto);
+    _pinnedTrackIds = pinned.toSet();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> pinTracks(List<String> trackIds) async {
+    final dto = await rust_api.pinTracks(trackIds: trackIds);
+    final pinned = await rust_api.listPinnedTrackIds();
+    _cacheStats = _mapCacheStats(dto);
+    _pinnedTrackIds = pinned.toSet();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> unpinTracks(List<String> trackIds) async {
+    final dto = await rust_api.unpinTracks(trackIds: trackIds);
+    final pinned = await rust_api.listPinnedTrackIds();
+    _cacheStats = _mapCacheStats(dto);
+    _pinnedTrackIds = pinned.toSet();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<List<String>> listPinnedTrackIds() async {
+    final pinned = await rust_api.listPinnedTrackIds();
+    _pinnedTrackIds = pinned.toSet();
+    notifyListeners();
+    return List.unmodifiable(pinned);
+  }
+
+  @override
+  Future<NetworkPolicySnapshotModel> refreshNetworkPolicy() async {
+    final dto = await rust_api.getNetworkPolicySnapshot();
+    _networkPolicy = _mapNetworkPolicySnapshot(dto);
+    notifyListeners();
+    return _networkPolicy;
+  }
+
+  @override
+  Future<NetworkPolicySnapshotModel> updateNetworkState(
+    AppNetworkState state,
+  ) async {
+    final dto = await rust_api.updateNetworkState(
+      state: _toNetworkStateDto(state),
+    );
+    _networkPolicy = _mapNetworkPolicySnapshot(dto);
+    notifyListeners();
+    return _networkPolicy;
+  }
+
+  @override
+  Future<NetworkPolicySnapshotModel> setStreamingQualityPolicy(
+    StreamingQualityPolicyModel policy,
+  ) async {
+    final dto = await rust_api.setStreamingQualityPolicy(
+      wifiQuality: _toQualityTierDto(policy.wifiQuality),
+      cellularQuality: _toQualityTierDto(policy.cellularQuality),
+      wifiOnlyPrefetch: policy.wifiOnlyPrefetch,
+      wifiOnlyMetadataScan: policy.wifiOnlyMetadataScan,
+      cellularHiresWarningMb: policy.cellularHiresWarningMb,
+      preferOfflineCache: policy.preferOfflineCache,
+    );
+    _networkPolicy = _mapNetworkPolicySnapshot(dto);
+    notifyListeners();
+    return _networkPolicy;
+  }
+
+  @override
+  Future<String> exportAppBackupJson() => rust_api.exportAppBackupJson();
+
+  @override
+  Future<BackupImportSummaryModel> importAppBackupJson(String payload) async {
+    final dto = await rust_api.importAppBackupJson(payload: payload);
+    await _refreshAfterBackupImport();
+    return _mapBackupSummary(dto);
+  }
+
+  @override
+  Future<String> backupConfigToWebdav({
+    required String sourceId,
+    required String remotePath,
+  }) =>
+      rust_api.backupConfigToWebdav(
+        sourceId: sourceId,
+        remotePath: remotePath,
+      );
+
+  @override
+  Future<BackupImportSummaryModel> restoreConfigFromWebdav({
+    required String sourceId,
+    required String remotePath,
+  }) async {
+    final dto = await rust_api.restoreConfigFromWebdav(
+      sourceId: sourceId,
+      remotePath: remotePath,
+    );
+    await _refreshAfterBackupImport();
+    return _mapBackupSummary(dto);
+  }
+
+  Future<void> _refreshAfterBackupImport() async {
+    try {
+      await refreshAll();
+    } catch (_) {}
+    try {
+      final dspSnap = await rust_api.getAudioDspSnapshot();
+      _applyDspSnapshot(dspSnap);
+    } catch (_) {}
+    try {
+      await refreshNetworkPolicy();
+    } catch (_) {}
+    try {
+      await refreshCacheStats();
+    } catch (_) {}
+    notifyListeners();
   }
 
   @override
@@ -1825,6 +2080,99 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
         return rust_api.RepeatModeDto.one;
     }
   }
+
+  static CacheStatsModel _mapCacheStats(rust_api.CacheStatsDto dto) {
+    return CacheStatsModel(
+      unpinnedBytes: dto.unpinnedBytes.toInt(),
+      pinnedBytes: dto.pinnedBytes.toInt(),
+      totalBytes: dto.totalBytes.toInt(),
+      quotaBytes: dto.quotaBytes.toInt(),
+      unpinnedTrackCount: dto.unpinnedTrackCount.toInt(),
+      pinnedTrackCount: dto.pinnedTrackCount.toInt(),
+    );
+  }
+
+  static AppNetworkState _mapNetworkState(rust_api.NetworkStateDto s) {
+    switch (s) {
+      case rust_api.NetworkStateDto.wifi:
+        return AppNetworkState.wifi;
+      case rust_api.NetworkStateDto.cellular:
+        return AppNetworkState.cellular;
+      case rust_api.NetworkStateDto.offline:
+        return AppNetworkState.offline;
+    }
+  }
+
+  static rust_api.NetworkStateDto _toNetworkStateDto(AppNetworkState s) {
+    switch (s) {
+      case AppNetworkState.wifi:
+        return rust_api.NetworkStateDto.wifi;
+      case AppNetworkState.cellular:
+        return rust_api.NetworkStateDto.cellular;
+      case AppNetworkState.offline:
+        return rust_api.NetworkStateDto.offline;
+    }
+  }
+
+  static QualityTier _mapQualityTier(rust_api.QualityTierDto q) {
+    switch (q) {
+      case rust_api.QualityTierDto.auto:
+        return QualityTier.auto;
+      case rust_api.QualityTierDto.lossless:
+        return QualityTier.lossless;
+      case rust_api.QualityTierDto.high:
+        return QualityTier.high;
+      case rust_api.QualityTierDto.standard:
+        return QualityTier.standard;
+      case rust_api.QualityTierDto.low:
+        return QualityTier.low;
+    }
+  }
+
+  static rust_api.QualityTierDto _toQualityTierDto(QualityTier q) {
+    switch (q) {
+      case QualityTier.auto:
+        return rust_api.QualityTierDto.auto;
+      case QualityTier.lossless:
+        return rust_api.QualityTierDto.lossless;
+      case QualityTier.high:
+        return rust_api.QualityTierDto.high;
+      case QualityTier.standard:
+        return rust_api.QualityTierDto.standard;
+      case QualityTier.low:
+        return rust_api.QualityTierDto.low;
+    }
+  }
+
+  static NetworkPolicySnapshotModel _mapNetworkPolicySnapshot(
+    rust_api.NetworkPolicySnapshotDto dto,
+  ) {
+    return NetworkPolicySnapshotModel(
+      networkState: _mapNetworkState(dto.networkState),
+      ewmaThroughputKbps: dto.ewmaThroughputKbps.toInt(),
+      effectiveQuality: _mapQualityTier(dto.effectiveQuality),
+      recommendedPrefetchChunks: dto.recommendedPrefetchChunks,
+      policy: StreamingQualityPolicyModel(
+        wifiQuality: _mapQualityTier(dto.policy.wifiQuality),
+        cellularQuality: _mapQualityTier(dto.policy.cellularQuality),
+        wifiOnlyPrefetch: dto.policy.wifiOnlyPrefetch,
+        wifiOnlyMetadataScan: dto.policy.wifiOnlyMetadataScan,
+        cellularHiresWarningMb: dto.policy.cellularHiresWarningMb,
+        preferOfflineCache: dto.policy.preferOfflineCache,
+      ),
+    );
+  }
+
+  static BackupImportSummaryModel _mapBackupSummary(
+    rust_api.BackupImportSummaryDto dto,
+  ) {
+    return BackupImportSummaryModel(
+      settingsRestored: dto.settingsRestored,
+      playlistsRestored: dto.playlistsRestored,
+      sourcesRestored: dto.sourcesRestored,
+      skippedSensitiveFields: dto.skippedSensitiveFields,
+    );
+  }
 }
 
 // ============================================================================
@@ -1858,9 +2206,17 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   final SystemAudioController _systemAudio;
   YouTubePlaybackMode _youtubePlaybackMode;
   double _softwareEngineVolume = 1.0;
+  double _duckingGain = 1.0;
 
-  /// Mirrors the Rust PCM software gain (`1.0` on mobile Plan A; tracks slider on desktop).
+  /// Mirrors the Rust PCM software gain (`1.0` on mobile Plan A; tracks slider on desktop,
+  /// scaled by [duckingGain] during transient Android audio ducking).
   double get softwareEngineVolume => _softwareEngineVolume;
+
+  @override
+  double get duckingGain => _duckingGain;
+
+  @override
+  String? get dataDir => null;
 
   void _onSystemVolumeChanged(double volume) {
     _playback = _playback.copyWith(
@@ -1885,7 +2241,7 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   @override
   Future<void> refreshSystemAudioState() async {
     if (!_systemAudio.usesSystemVolume) return;
-    _softwareEngineVolume = 1.0;
+    _softwareEngineVolume = 1.0 * _duckingGain;
     final sysVol = await _systemAudio.getSystemVolume();
     final route = await _systemAudio.getAudioRoute();
     _playback = _playback.copyWith(
@@ -1972,9 +2328,35 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   final Map<String, List<MusicTrack>> _playlistTracks = {};
   final Map<String, CloudOAuthStart> _pendingOAuth = {};
   final List<EqPreset> _presets = List<EqPreset>.from(EqPreset.builtins);
+  final Set<String> _pinnedTrackIds = {'trk-1'};
+  final Map<String, String> _webdavBackups = {};
+  CacheStatsModel _cacheStats = const CacheStatsModel(
+    unpinnedBytes: 320 * 1024 * 1024,
+    pinnedBytes: 128 * 1024 * 1024,
+    totalBytes: 448 * 1024 * 1024,
+    quotaBytes: CacheStatsModel.defaultQuotaBytes,
+    unpinnedTrackCount: 2,
+    pinnedTrackCount: 1,
+  );
+  NetworkPolicySnapshotModel _networkPolicy = const NetworkPolicySnapshotModel(
+    networkState: AppNetworkState.wifi,
+    ewmaThroughputKbps: 24500,
+    effectiveQuality: QualityTier.lossless,
+    recommendedPrefetchChunks: 3,
+    policy: StreamingQualityPolicyModel(),
+  );
   int persistSessionCalls = 0;
   PlaybackSnapshot _playback = const PlaybackSnapshot();
   ScanProgressModel? _activeScan;
+
+  @override
+  CacheStatsModel get cacheStats => _cacheStats;
+
+  @override
+  Set<String> get pinnedTrackIds => Set.unmodifiable(_pinnedTrackIds);
+
+  @override
+  NetworkPolicySnapshotModel get networkPolicy => _networkPolicy;
 
   @override
   List<MusicSource> get sources => List.unmodifiable(_sources);
@@ -2835,11 +3217,470 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
     _playback = _playback.copyWith(volume: clamped);
     notifyListeners();
     if (_systemAudio.usesSystemVolume) {
-      _softwareEngineVolume = 1.0;
+      _softwareEngineVolume = 1.0 * _duckingGain;
       await _systemAudio.setSystemVolume(clamped);
     } else {
-      _softwareEngineVolume = clamped;
+      _softwareEngineVolume = clamped * _duckingGain;
     }
+  }
+
+  @override
+  Future<void> setDuckingGain(double scale) async {
+    final clamped = scale.isFinite ? scale.clamp(0.0, 1.0) : 1.0;
+    _duckingGain = clamped;
+    final baseGain = _systemAudio.usesSystemVolume ? 1.0 : _playback.volume;
+    _softwareEngineVolume = (baseGain * _duckingGain).clamp(0.0, 1.0);
+    notifyListeners();
+  }
+
+  static const int _simulatedBytesPerPinnedTrack = 128 * 1024 * 1024;
+
+  void _recalculateCacheStats({
+    int? unpinnedBytes,
+    int? unpinnedTrackCount,
+    int? quotaBytes,
+  }) {
+    final nextQuota = (quotaBytes ?? _cacheStats.quotaBytes).clamp(
+      CacheStatsModel.minQuotaBytes,
+      CacheStatsModel.maxQuotaBytes,
+    );
+    var nextUnpinnedBytes = unpinnedBytes ?? _cacheStats.unpinnedBytes;
+    var nextUnpinnedCount =
+        unpinnedTrackCount ?? _cacheStats.unpinnedTrackCount;
+    if (nextUnpinnedBytes > nextQuota) {
+      nextUnpinnedBytes = nextQuota;
+    }
+    final nextPinnedBytes =
+        _pinnedTrackIds.length * _simulatedBytesPerPinnedTrack;
+    _cacheStats = CacheStatsModel(
+      unpinnedBytes: nextUnpinnedBytes,
+      pinnedBytes: nextPinnedBytes,
+      totalBytes: nextUnpinnedBytes + nextPinnedBytes,
+      quotaBytes: nextQuota,
+      unpinnedTrackCount: nextUnpinnedCount,
+      pinnedTrackCount: _pinnedTrackIds.length,
+    );
+  }
+
+  @override
+  Future<CacheStatsModel> refreshCacheStats() async {
+    _recalculateCacheStats();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> setCacheQuotaBytes(int bytes) async {
+    _recalculateCacheStats(quotaBytes: bytes);
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> clearUnpinnedCache() async {
+    _recalculateCacheStats(unpinnedBytes: 0, unpinnedTrackCount: 0);
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> pinTrack(String trackId) async {
+    _pinnedTrackIds.add(trackId);
+    _recalculateCacheStats();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> unpinTrack(String trackId) async {
+    _pinnedTrackIds.remove(trackId);
+    _recalculateCacheStats();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> pinTracks(List<String> trackIds) async {
+    _pinnedTrackIds.addAll(trackIds);
+    _recalculateCacheStats();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<CacheStatsModel> unpinTracks(List<String> trackIds) async {
+    _pinnedTrackIds.removeAll(trackIds);
+    _recalculateCacheStats();
+    notifyListeners();
+    return _cacheStats;
+  }
+
+  @override
+  Future<List<String>> listPinnedTrackIds() async =>
+      List.unmodifiable(_pinnedTrackIds);
+
+  NetworkPolicySnapshotModel _computeNetworkSnapshot({
+    required AppNetworkState state,
+    required StreamingQualityPolicyModel policy,
+  }) {
+    final ewma = switch (state) {
+      AppNetworkState.wifi => 24500,
+      AppNetworkState.cellular => 3200,
+      AppNetworkState.offline => 0,
+    };
+    final effective = switch (state) {
+      AppNetworkState.wifi =>
+        policy.wifiQuality == QualityTier.auto
+            ? QualityTier.lossless
+            : policy.wifiQuality,
+      AppNetworkState.cellular =>
+        policy.cellularQuality == QualityTier.auto
+            ? QualityTier.standard
+            : policy.cellularQuality,
+      AppNetworkState.offline => QualityTier.low,
+    };
+    final prefetch = switch (state) {
+      AppNetworkState.wifi => 3,
+      AppNetworkState.cellular => policy.wifiOnlyPrefetch ? 0 : 1,
+      AppNetworkState.offline => 0,
+    };
+    return NetworkPolicySnapshotModel(
+      networkState: state,
+      ewmaThroughputKbps: ewma,
+      effectiveQuality: effective,
+      recommendedPrefetchChunks: prefetch,
+      policy: policy,
+    );
+  }
+
+  @override
+  Future<NetworkPolicySnapshotModel> refreshNetworkPolicy() async {
+    notifyListeners();
+    return _networkPolicy;
+  }
+
+  @override
+  Future<NetworkPolicySnapshotModel> updateNetworkState(
+    AppNetworkState state,
+  ) async {
+    _networkPolicy = _computeNetworkSnapshot(
+      state: state,
+      policy: _networkPolicy.policy,
+    );
+    notifyListeners();
+    return _networkPolicy;
+  }
+
+  @override
+  Future<NetworkPolicySnapshotModel> setStreamingQualityPolicy(
+    StreamingQualityPolicyModel policy,
+  ) async {
+    _networkPolicy = _computeNetworkSnapshot(
+      state: _networkPolicy.networkState,
+      policy: policy,
+    );
+    notifyListeners();
+    return _networkPolicy;
+  }
+
+  @override
+  Future<String> exportAppBackupJson() async {
+    final dsp = _playback.dsp;
+    final policy = _networkPolicy.policy;
+    final payload = <String, dynamic>{
+      'version': 1,
+      'exported_at_ms': DateTime.now().millisecondsSinceEpoch,
+      'settings': {
+        'replay_gain': {
+          'mode': dsp.replayGain.mode.name,
+          'preamp_db': dsp.replayGain.preampDb,
+          'fallback_preamp_db': dsp.replayGain.fallbackPreampDb,
+          'prevent_clipping': dsp.replayGain.preventClipping,
+        },
+        'equalizer': {
+          'enabled': dsp.equalizer.enabled,
+          'preamp_db': dsp.equalizer.preampDb,
+          'bands_db': dsp.equalizer.bandsDb,
+          'balance': dsp.equalizer.balance,
+          'active_preset_id': dsp.activePresetId,
+        },
+        'custom_eq_presets': _presets
+            .where((p) => !p.isBuiltin)
+            .map(
+              (p) => {
+                'id': p.id,
+                'name': p.name,
+                'preamp_db': p.preampDb,
+                'bands_db': p.bandsDb,
+              },
+            )
+            .toList(),
+        'playback_speed': _playback.playbackSpeed,
+        'speed_per_track': dsp.speedPerTrack,
+        'high_quality_resampler': dsp.highQualityResampler,
+        'cache_quota_bytes': _cacheStats.quotaBytes,
+        'streaming_policy': {
+          'wifi_quality': policy.wifiQuality.id,
+          'cellular_quality': policy.cellularQuality.id,
+          'wifi_only_prefetch': policy.wifiOnlyPrefetch,
+          'wifi_only_metadata_scan': policy.wifiOnlyMetadataScan,
+          'cellular_hires_warning_mb': policy.cellularHiresWarningMb,
+          'prefer_offline_cache': policy.preferOfflineCache,
+        },
+      },
+      'playlists': _playlists
+          .map(
+            (pl) => {
+              'id': pl.id,
+              'name': pl.name,
+              'description': pl.description,
+              'track_ids': playlistTracks(pl.id).map((t) => t.id).toList(),
+            },
+          )
+          .toList(),
+      // Intentionally excludes plaintext credentials (passwords / S3 secrets / OAuth tokens).
+      'sources': _sources
+          .map(
+            (s) => {
+              'id': s.id,
+              'kind': s.kind.name,
+              'name': s.name,
+              'endpoint': s.endpoint,
+            },
+          )
+          .toList(),
+    };
+    return const JsonEncoder.withIndent('  ').convert(payload);
+  }
+
+  @override
+  Future<BackupImportSummaryModel> importAppBackupJson(String payload) async {
+    final decoded = jsonDecode(payload);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('备份文件不是有效的 JSON 对象');
+    }
+
+    int settingsRestored = 0;
+    int playlistsRestored = 0;
+    int sourcesRestored = 0;
+    int skippedSensitive = 0;
+
+    const sensitiveKeys = {
+      'password',
+      'secret',
+      'secret_access_key',
+      'access_key_id',
+      'access_token',
+      'refresh_token',
+      'client_secret',
+      'token',
+    };
+
+    void countSensitive(Object? node) {
+      if (node is Map) {
+        for (final entry in node.entries) {
+          final k = entry.key.toString().toLowerCase();
+          if (sensitiveKeys.contains(k)) {
+            skippedSensitive += 1;
+          } else {
+            countSensitive(entry.value);
+          }
+        }
+      } else if (node is List) {
+        for (final item in node) {
+          countSensitive(item);
+        }
+      }
+    }
+
+    countSensitive(decoded);
+
+    final settings = decoded['settings'];
+    if (settings is Map<String, dynamic>) {
+      final rg = settings['replay_gain'];
+      if (rg is Map<String, dynamic>) {
+        final modeStr = rg['mode'] as String? ?? 'off';
+        final mode = ReplayGainMode.values.firstWhere(
+          (m) => m.name == modeStr,
+          orElse: () => ReplayGainMode.off,
+        );
+        await setReplayGainConfig(
+          ReplayGainConfig(
+            mode: mode,
+            preampDb: (rg['preamp_db'] as num?)?.toDouble() ?? 0.0,
+            fallbackPreampDb:
+                (rg['fallback_preamp_db'] as num?)?.toDouble() ?? -4.0,
+            preventClipping: rg['prevent_clipping'] != false,
+          ),
+        );
+        settingsRestored += 1;
+      }
+
+      final customPresets = settings['custom_eq_presets'];
+      if (customPresets is List) {
+        for (final item in customPresets) {
+          if (item is Map<String, dynamic>) {
+            final id = item['id'] as String?;
+            final name = item['name'] as String?;
+            final rawBands = item['bands_db'];
+            if (id != null && name != null && rawBands is List) {
+              await saveCustomEqPreset(
+                id: id,
+                name: name,
+                preampDb: (item['preamp_db'] as num?)?.toDouble() ?? 0.0,
+                bandsDb: rawBands.map((e) => (e as num).toDouble()).toList(),
+              );
+            }
+          }
+        }
+      }
+
+      final eq = settings['equalizer'];
+      if (eq is Map<String, dynamic>) {
+        final rawBands = eq['bands_db'];
+        final bands = rawBands is List
+            ? rawBands.map((e) => (e as num).toDouble()).toList()
+            : const <double>[0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        await setEqualizerConfig(
+          EqualizerConfig(
+            enabled: eq['enabled'] == true,
+            preampDb: (eq['preamp_db'] as num?)?.toDouble() ?? 0.0,
+            bandsDb: bands,
+            balance: (eq['balance'] as num?)?.toDouble() ?? 0.0,
+          ),
+        );
+        settingsRestored += 1;
+      }
+
+      final speed = settings['playback_speed'];
+      if (speed is num) {
+        await setPlaybackSpeed(speed.toDouble());
+        settingsRestored += 1;
+      }
+      if (settings['speed_per_track'] is bool) {
+        await setPlaybackSpeedScope(settings['speed_per_track'] as bool);
+        settingsRestored += 1;
+      }
+      if (settings['high_quality_resampler'] is bool) {
+        await setHighQualityResampler(
+          settings['high_quality_resampler'] as bool,
+        );
+        settingsRestored += 1;
+      }
+      if (settings['cache_quota_bytes'] is num) {
+        await setCacheQuotaBytes((settings['cache_quota_bytes'] as num).toInt());
+        settingsRestored += 1;
+      }
+      final sp = settings['streaming_policy'];
+      if (sp is Map<String, dynamic>) {
+        await setStreamingQualityPolicy(
+          StreamingQualityPolicyModel(
+            wifiQuality: QualityTier.fromId(sp['wifi_quality'] as String?),
+            cellularQuality:
+                QualityTier.fromId(sp['cellular_quality'] as String?),
+            wifiOnlyPrefetch: sp['wifi_only_prefetch'] != false,
+            wifiOnlyMetadataScan: sp['wifi_only_metadata_scan'] != false,
+            cellularHiresWarningMb:
+                (sp['cellular_hires_warning_mb'] as num?)?.toInt() ?? 50,
+            preferOfflineCache: sp['prefer_offline_cache'] != false,
+          ),
+        );
+        settingsRestored += 1;
+      }
+    }
+
+    final rawPlaylists = decoded['playlists'];
+    if (rawPlaylists is List) {
+      for (final item in rawPlaylists) {
+        if (item is Map<String, dynamic>) {
+          final id = item['id'] as String?;
+          final name = item['name'] as String?;
+          if (id != null && name != null && name.trim().isNotEmpty) {
+            final exists = _playlists.any((p) => p.id == id);
+            if (!exists) {
+              _playlists.add(
+                MusicPlaylist(
+                  id: id,
+                  name: name,
+                  description: item['description'] as String?,
+                ),
+              );
+            }
+            playlistsRestored += 1;
+          }
+        }
+      }
+    }
+
+    final rawSources = decoded['sources'];
+    if (rawSources is List) {
+      for (final item in rawSources) {
+        if (item is Map<String, dynamic>) {
+          final id = item['id'] as String?;
+          final name = item['name'] as String?;
+          final endpoint = item['endpoint'] as String? ?? '';
+          final kindStr = item['kind'] as String? ?? 'local';
+          if (id != null && name != null && name.trim().isNotEmpty) {
+            final exists = _sources.any((s) => s.id == id);
+            if (!exists) {
+              final kind = SourceKind.values.firstWhere(
+                (k) => k.name == kindStr,
+                orElse: () => SourceKind.local,
+              );
+              _sources.add(
+                MusicSource(
+                  id: id,
+                  kind: kind,
+                  name: name,
+                  endpoint: endpoint,
+                ),
+              );
+            }
+            sourcesRestored += 1;
+          }
+        }
+      }
+    }
+
+    notifyListeners();
+    return BackupImportSummaryModel(
+      settingsRestored: settingsRestored,
+      playlistsRestored: playlistsRestored,
+      sourcesRestored: sourcesRestored,
+      skippedSensitiveFields: skippedSensitive,
+    );
+  }
+
+  @override
+  Future<String> backupConfigToWebdav({
+    required String sourceId,
+    required String remotePath,
+  }) async {
+    final matching = _sources.where(
+      (s) => s.id == sourceId && s.kind == SourceKind.webdav,
+    );
+    if (matching.isEmpty) {
+      throw StateError('未找到指定的 WebDAV 音源 ($sourceId)');
+    }
+    final cleanPath =
+        remotePath.trim().isEmpty ? '/open-music-backup.json' : remotePath.trim();
+    final jsonPayload = await exportAppBackupJson();
+    _webdavBackups['$sourceId::$cleanPath'] = jsonPayload;
+    return cleanPath;
+  }
+
+  @override
+  Future<BackupImportSummaryModel> restoreConfigFromWebdav({
+    required String sourceId,
+    required String remotePath,
+  }) async {
+    final cleanPath =
+        remotePath.trim().isEmpty ? '/open-music-backup.json' : remotePath.trim();
+    final payload = _webdavBackups['$sourceId::$cleanPath'];
+    if (payload == null) {
+      throw StateError('WebDAV 路径 $cleanPath 上未找到备份文件');
+    }
+    return importAppBackupJson(payload);
   }
 
   @override

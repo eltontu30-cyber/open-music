@@ -43,64 +43,261 @@ abstract class SystemAudioController {
   void clearLifecycleCallbacks();
 }
 
+/// Phase 3B extension contract for Android AudioFocus, transient ducking, and
+/// native network connectivity observation.
+///
+/// Implemented by [NativeSystemAudioController] and [NoopSystemAudioController],
+/// and surfaced on any [SystemAudioController] via
+/// [SystemAudioControllerPhase3BExtension] without breaking legacy test doubles.
+abstract class AudioFocusSystemAudioController implements SystemAudioController {
+  Future<bool> requestAudioFocus();
+  Future<void> abandonAudioFocus();
+  Future<AppNetworkState?> getNetworkState();
+  void addNetworkStateListener(void Function(AppNetworkState state) listener);
+  void removeNetworkStateListener(void Function(AppNetworkState state) listener);
+
+  void registerAudioFocusCallbacks({
+    void Function(bool permanent)? onInterruptionBegan,
+    void Function(bool shouldResume)? onInterruptionEnded,
+    void Function(bool ducking, double volumeScale)? onDuckingChanged,
+  });
+
+  void clearAudioFocusCallbacks();
+}
+
+extension SystemAudioControllerPhase3BExtension on SystemAudioController {
+  Future<bool> requestAudioFocus() {
+    final self = this;
+    if (self is AudioFocusSystemAudioController) {
+      return self.requestAudioFocus();
+    }
+    return Future<bool>.value(true);
+  }
+
+  Future<void> abandonAudioFocus() {
+    final self = this;
+    if (self is AudioFocusSystemAudioController) {
+      return self.abandonAudioFocus();
+    }
+    return Future<void>.value();
+  }
+
+  Future<AppNetworkState?> getNetworkState() {
+    final self = this;
+    if (self is AudioFocusSystemAudioController) {
+      return self.getNetworkState();
+    }
+    return Future<AppNetworkState?>.value(null);
+  }
+
+  void addNetworkStateListener(void Function(AppNetworkState state) listener) {
+    final self = this;
+    if (self is AudioFocusSystemAudioController) {
+      self.addNetworkStateListener(listener);
+    }
+  }
+
+  void removeNetworkStateListener(
+    void Function(AppNetworkState state) listener,
+  ) {
+    final self = this;
+    if (self is AudioFocusSystemAudioController) {
+      self.removeNetworkStateListener(listener);
+    }
+  }
+
+  void registerAudioFocusCallbacks({
+    void Function(bool permanent)? onInterruptionBegan,
+    void Function(bool shouldResume)? onInterruptionEnded,
+    void Function(bool ducking, double volumeScale)? onDuckingChanged,
+  }) {
+    final self = this;
+    if (self is AudioFocusSystemAudioController) {
+      self.registerAudioFocusCallbacks(
+        onInterruptionBegan: onInterruptionBegan,
+        onInterruptionEnded: onInterruptionEnded,
+        onDuckingChanged: onDuckingChanged,
+      );
+    }
+  }
+
+  void clearAudioFocusCallbacks() {
+    final self = this;
+    if (self is AudioFocusSystemAudioController) {
+      self.clearAudioFocusCallbacks();
+    }
+  }
+}
+
 /// Native Android platform channel bridge (`MainActivity.kt`) providing:
 /// - `AudioManager.STREAM_MUSIC` bidirectional volume sync
 /// - Headphone / Bluetooth / USB DAC output route detection
 /// - `ACTION_AUDIO_BECOMING_NOISY` auto-pause callback
+/// - `AudioManager.requestAudioFocus` / `abandonAudioFocus` + transient ducking
+/// - `ConnectivityManager.NetworkCallback` Wi-Fi / Cellular / Offline monitoring
 class AndroidAudioNativeBridge {
-  static const MethodChannel _channel = MethodChannel(
-    'dev.openmusic.openMusic/android_native',
-  );
+  static const String channelName = 'dev.openmusic.openMusic/android_native';
+  static const MethodChannel channel = MethodChannel(channelName);
+
+  @visibleForTesting
+  static bool? debugIsSupportedOverride;
 
   static bool _handlerRegistered = false;
+  static VoidCallback? _onAudioInterruptionBegan;
+  static void Function(bool permanent)? _onAudioInterruptionBeganWithPermanent;
+  static void Function(bool shouldResume)? _onAudioInterruptionEnded;
   static VoidCallback? _onAudioRouteUnavailable;
+  static void Function(bool ducking, double volumeScale)? _onAudioDuckingChanged;
+
   static final List<void Function(double volume)> _volumeListeners = [];
   static final List<void Function(AudioRouteInfo route, double? volume)>
       _routeListeners = [];
+  static final List<void Function(AppNetworkState state)> _networkListeners = [];
 
-  static bool get isSupported => !kIsWeb && Platform.isAndroid;
+  static bool get isSupported =>
+      debugIsSupportedOverride ?? (!kIsWeb && Platform.isAndroid);
+
+  @visibleForTesting
+  static void resetForTesting() {
+    _handlerRegistered = false;
+    _onAudioInterruptionBegan = null;
+    _onAudioInterruptionBeganWithPermanent = null;
+    _onAudioInterruptionEnded = null;
+    _onAudioRouteUnavailable = null;
+    _onAudioDuckingChanged = null;
+    _volumeListeners.clear();
+    _routeListeners.clear();
+    _networkListeners.clear();
+    debugIsSupportedOverride = null;
+    channel.setMethodCallHandler(null);
+  }
 
   static void _ensureHandlerRegistered() {
     if (_handlerRegistered || !isSupported) return;
     _handlerRegistered = true;
-    _channel.setMethodCallHandler((call) async {
-      switch (call.method) {
-        case 'onAudioRouteUnavailable':
-          _onAudioRouteUnavailable?.call();
-        case 'onSystemVolumeChanged':
-          final raw = call.arguments;
-          if (raw is num) {
-            final vol = raw.toDouble().clamp(0.0, 1.0);
+    channel.setMethodCallHandler(_handleMethodCall);
+  }
+
+  @visibleForTesting
+  static Future<dynamic> handleMethodCallForTesting(MethodCall call) =>
+      _handleMethodCall(call);
+
+  static Future<dynamic> _handleMethodCall(MethodCall call) async {
+    switch (call.method) {
+      case 'onAudioInterruptionBegan':
+        final args = call.arguments;
+        final permanent = args is Map && args['permanent'] == true;
+        if (_onAudioInterruptionBeganWithPermanent != null) {
+          _onAudioInterruptionBeganWithPermanent!(permanent);
+        } else {
+          _onAudioInterruptionBegan?.call();
+        }
+      case 'onAudioInterruptionEnded':
+        final args = call.arguments;
+        final shouldResume = args is Map && args['shouldResume'] == true;
+        _onAudioInterruptionEnded?.call(shouldResume);
+      case 'onAudioDuckingChanged':
+        final args = call.arguments;
+        final ducking = args is Map && args['ducking'] == true;
+        final rawScale = args is Map ? args['volumeScale'] : null;
+        final scale = rawScale is num
+            ? rawScale.toDouble().clamp(0.0, 1.0)
+            : (ducking ? 0.25 : 1.0);
+        _onAudioDuckingChanged?.call(ducking, scale);
+      case 'onAudioRouteUnavailable':
+        _onAudioRouteUnavailable?.call();
+      case 'onSystemVolumeChanged':
+        final raw = call.arguments;
+        if (raw is num) {
+          final vol = raw.toDouble().clamp(0.0, 1.0);
+          for (final listener in List.of(_volumeListeners)) {
+            listener(vol);
+          }
+        }
+      case 'onAudioRouteChanged':
+        final args = call.arguments;
+        if (args is Map) {
+          final route = AudioRouteInfo.fromMap(args['route']);
+          final rawVol = args['volume'];
+          final vol = rawVol is num ? rawVol.toDouble().clamp(0.0, 1.0) : null;
+          if (route != null) {
+            for (final listener in List.of(_routeListeners)) {
+              listener(route, vol);
+            }
+          }
+          if (vol != null) {
             for (final listener in List.of(_volumeListeners)) {
               listener(vol);
             }
           }
-        case 'onAudioRouteChanged':
-          final args = call.arguments;
-          if (args is Map) {
-            final route = AudioRouteInfo.fromMap(args['route']);
-            final rawVol = args['volume'];
-            final vol = rawVol is num ? rawVol.toDouble().clamp(0.0, 1.0) : null;
-            if (route != null) {
-              for (final listener in List.of(_routeListeners)) {
-                listener(route, vol);
-              }
-            }
-            if (vol != null) {
-              for (final listener in List.of(_volumeListeners)) {
-                listener(vol);
-              }
-            }
+        }
+      case 'onNetworkStateChanged':
+        final raw = call.arguments;
+        final stateStr = raw is String
+            ? raw
+            : (raw is Map ? raw['state'] as String? : null);
+        final parsed = AppNetworkState.tryFromId(stateStr);
+        if (parsed != null) {
+          for (final listener in List.of(_networkListeners)) {
+            listener(parsed);
           }
-      }
-    });
+        }
+    }
+    return null;
+  }
+
+  static Future<bool> requestAudioFocus() async {
+    if (!isSupported) return true;
+    _ensureHandlerRegistered();
+    try {
+      final granted = await channel.invokeMethod<bool>('requestAudioFocus');
+      return granted ?? true;
+    } on MissingPluginException {
+      return true;
+    }
+  }
+
+  static Future<void> abandonAudioFocus() async {
+    if (!isSupported) return;
+    _ensureHandlerRegistered();
+    try {
+      await channel.invokeMethod<void>('abandonAudioFocus');
+    } on MissingPluginException {
+      // Ignore in headless unit tests.
+    }
+  }
+
+  static Future<AppNetworkState?> getNetworkState() async {
+    if (!isSupported) return null;
+    _ensureHandlerRegistered();
+    try {
+      final raw = await channel.invokeMethod<String>('getNetworkState');
+      return AppNetworkState.tryFromId(raw);
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static void addNetworkStateListener(
+    void Function(AppNetworkState state) listener,
+  ) {
+    if (!_networkListeners.contains(listener)) {
+      _networkListeners.add(listener);
+    }
+    _ensureHandlerRegistered();
+  }
+
+  static void removeNetworkStateListener(
+    void Function(AppNetworkState state) listener,
+  ) {
+    _networkListeners.remove(listener);
   }
 
   static Future<double?> getSystemVolume() async {
     if (!isSupported) return null;
     _ensureHandlerRegistered();
     try {
-      final raw = await _channel.invokeMethod<num>('getSystemVolume');
+      final raw = await channel.invokeMethod<num>('getSystemVolume');
       return raw?.toDouble().clamp(0.0, 1.0);
     } on MissingPluginException {
       return null;
@@ -111,7 +308,7 @@ class AndroidAudioNativeBridge {
     if (!isSupported) return;
     _ensureHandlerRegistered();
     try {
-      await _channel.invokeMethod<void>(
+      await channel.invokeMethod<void>(
         'setSystemVolume',
         <String, Object>{'volume': volume.clamp(0.0, 1.0)},
       );
@@ -124,7 +321,7 @@ class AndroidAudioNativeBridge {
     if (!isSupported) return null;
     _ensureHandlerRegistered();
     try {
-      final raw = await _channel.invokeMethod<Object?>('getAudioRoute');
+      final raw = await channel.invokeMethod<Object?>('getAudioRoute');
       return AudioRouteInfo.fromMap(raw);
     } on MissingPluginException {
       return null;
@@ -158,26 +355,52 @@ class AndroidAudioNativeBridge {
   }
 
   static void registerLifecycleCallbacks({
+    VoidCallback? onInterruptionBegan,
+    void Function(bool permanent)? onInterruptionBeganWithPermanent,
+    void Function(bool shouldResume)? onInterruptionEnded,
     VoidCallback? onRouteUnavailable,
+    void Function(bool ducking, double volumeScale)? onDuckingChanged,
   }) {
+    if (onInterruptionBegan != null) {
+      _onAudioInterruptionBegan = onInterruptionBegan;
+    }
+    if (onInterruptionBeganWithPermanent != null) {
+      _onAudioInterruptionBeganWithPermanent = onInterruptionBeganWithPermanent;
+    }
+    if (onInterruptionEnded != null) {
+      _onAudioInterruptionEnded = onInterruptionEnded;
+    }
     if (onRouteUnavailable != null) {
       _onAudioRouteUnavailable = onRouteUnavailable;
+    }
+    if (onDuckingChanged != null) {
+      _onAudioDuckingChanged = onDuckingChanged;
     }
     _ensureHandlerRegistered();
   }
 
   static void clearLifecycleCallbacks() {
+    _onAudioInterruptionBegan = null;
+    _onAudioInterruptionBeganWithPermanent = null;
+    _onAudioInterruptionEnded = null;
     _onAudioRouteUnavailable = null;
+    _onAudioDuckingChanged = null;
   }
 }
 
 /// Production [SystemAudioController] automatically targeting iOS, Android,
 /// or desktop (no-op software volume mode).
-class NativeSystemAudioController implements SystemAudioController {
-  const NativeSystemAudioController();
+class NativeSystemAudioController implements AudioFocusSystemAudioController {
+  const NativeSystemAudioController({
+    this.isIOSOverride,
+    this.isAndroidOverride,
+  });
 
-  bool get _isIOS => !kIsWeb && Platform.isIOS;
-  bool get _isAndroid => !kIsWeb && Platform.isAndroid;
+  final bool? isIOSOverride;
+  final bool? isAndroidOverride;
+
+  bool get _isIOS => isIOSOverride ?? (!kIsWeb && Platform.isIOS);
+  bool get _isAndroid => isAndroidOverride ?? (!kIsWeb && Platform.isAndroid);
 
   @override
   bool get usesSystemVolume => _isIOS || _isAndroid;
@@ -189,6 +412,45 @@ class NativeSystemAudioController implements SystemAudioController {
   Future<void> configureAudioSession() async {
     if (_isIOS) {
       await IosNativeBridge.configureAudioSession();
+    }
+  }
+
+  @override
+  Future<bool> requestAudioFocus() async {
+    if (_isAndroid) {
+      return AndroidAudioNativeBridge.requestAudioFocus();
+    }
+    return true;
+  }
+
+  @override
+  Future<void> abandonAudioFocus() async {
+    if (_isAndroid) {
+      await AndroidAudioNativeBridge.abandonAudioFocus();
+    }
+  }
+
+  @override
+  Future<AppNetworkState?> getNetworkState() async {
+    if (_isAndroid) {
+      return AndroidAudioNativeBridge.getNetworkState();
+    }
+    return null;
+  }
+
+  @override
+  void addNetworkStateListener(void Function(AppNetworkState state) listener) {
+    if (_isAndroid) {
+      AndroidAudioNativeBridge.addNetworkStateListener(listener);
+    }
+  }
+
+  @override
+  void removeNetworkStateListener(
+    void Function(AppNetworkState state) listener,
+  ) {
+    if (_isAndroid) {
+      AndroidAudioNativeBridge.removeNetworkStateListener(listener);
     }
   }
 
@@ -277,8 +539,32 @@ class NativeSystemAudioController implements SystemAudioController {
       );
     } else if (_isAndroid) {
       AndroidAudioNativeBridge.registerLifecycleCallbacks(
+        onInterruptionBegan: onInterruptionBegan,
+        onInterruptionEnded: onInterruptionEnded,
         onRouteUnavailable: onRouteUnavailable,
       );
+    }
+  }
+
+  @override
+  void registerAudioFocusCallbacks({
+    void Function(bool permanent)? onInterruptionBegan,
+    void Function(bool shouldResume)? onInterruptionEnded,
+    void Function(bool ducking, double volumeScale)? onDuckingChanged,
+  }) {
+    if (_isAndroid) {
+      AndroidAudioNativeBridge.registerLifecycleCallbacks(
+        onInterruptionBeganWithPermanent: onInterruptionBegan,
+        onInterruptionEnded: onInterruptionEnded,
+        onDuckingChanged: onDuckingChanged,
+      );
+    }
+  }
+
+  @override
+  void clearAudioFocusCallbacks() {
+    if (_isAndroid) {
+      AndroidAudioNativeBridge.clearLifecycleCallbacks();
     }
   }
 
@@ -293,7 +579,7 @@ class NativeSystemAudioController implements SystemAudioController {
 }
 
 /// Desktop / default headless [SystemAudioController] (software volume mode).
-class NoopSystemAudioController implements SystemAudioController {
+class NoopSystemAudioController implements AudioFocusSystemAudioController {
   const NoopSystemAudioController();
 
   @override
@@ -304,6 +590,23 @@ class NoopSystemAudioController implements SystemAudioController {
 
   @override
   Future<void> configureAudioSession() async {}
+
+  @override
+  Future<bool> requestAudioFocus() async => true;
+
+  @override
+  Future<void> abandonAudioFocus() async {}
+
+  @override
+  Future<AppNetworkState?> getNetworkState() async => null;
+
+  @override
+  void addNetworkStateListener(void Function(AppNetworkState state) listener) {}
+
+  @override
+  void removeNetworkStateListener(
+    void Function(AppNetworkState state) listener,
+  ) {}
 
   @override
   Future<double?> getSystemVolume() async => null;
@@ -340,6 +643,16 @@ class NoopSystemAudioController implements SystemAudioController {
     VoidCallback? onRouteUnavailable,
     VoidCallback? onMediaServicesReset,
   }) {}
+
+  @override
+  void registerAudioFocusCallbacks({
+    void Function(bool permanent)? onInterruptionBegan,
+    void Function(bool shouldResume)? onInterruptionEnded,
+    void Function(bool ducking, double volumeScale)? onDuckingChanged,
+  }) {}
+
+  @override
+  void clearAudioFocusCallbacks() {}
 
   @override
   void clearLifecycleCallbacks() {}

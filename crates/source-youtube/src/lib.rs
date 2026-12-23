@@ -65,6 +65,136 @@ const DEFAULT_ANDROID_USER_AGENT: &str =
     "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
 const DEFAULT_CONSENT_COOKIE: &str = "SOCS=CAI";
 const MAX_CONTINUATION_PAGES: usize = 50;
+pub const DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD: u32 = 2;
+
+/// Target bitrate preference for YouTube adaptive audio stream selection.
+/// - `High`: ~160-256 kbps (Wi-Fi / lossless-preferring networks)
+/// - `Standard`: ~128 kbps (Cellular default)
+/// - `Low`: ~48-64 kbps (Weak network / data saver / post-downgrade)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioQualityPreference {
+    #[default]
+    High,
+    Standard,
+    Low,
+}
+
+impl AudioQualityPreference {
+    /// Return the next lower quality tier, or `None` if already at `Low`.
+    pub fn downgrade(self) -> Option<Self> {
+        downgrade_quality(self)
+    }
+}
+
+/// Step down one adaptive audio quality tier (`High` -> `Standard` -> `Low` -> `None`).
+pub fn downgrade_quality(current: AudioQualityPreference) -> Option<AudioQualityPreference> {
+    match current {
+        AudioQualityPreference::High => Some(AudioQualityPreference::Standard),
+        AudioQualityPreference::Standard => Some(AudioQualityPreference::Low),
+        AudioQualityPreference::Low => None,
+    }
+}
+
+/// Outcome of an automatic adaptive-bitrate downgrade triggered by consecutive buffering timeouts.
+#[derive(Debug, Clone)]
+pub struct DowngradeAction {
+    pub from_quality: AudioQualityPreference,
+    pub to_quality: AudioQualityPreference,
+    pub resume_position_ms: u64,
+    pub stream: ResolvedStream,
+}
+
+/// Stateful controller tracking consecutive buffering timeouts during YouTube playback
+/// and coordinating automatic quality downgrade + re-resolution.
+#[derive(Debug, Clone)]
+pub struct AdaptiveQualityController {
+    current_quality: AudioQualityPreference,
+    consecutive_timeouts: u32,
+    timeout_threshold: u32,
+}
+
+impl AdaptiveQualityController {
+    pub fn new(initial_quality: AudioQualityPreference) -> Self {
+        Self::with_threshold(initial_quality, DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD)
+    }
+
+    pub fn with_threshold(initial_quality: AudioQualityPreference, timeout_threshold: u32) -> Self {
+        Self {
+            current_quality: initial_quality,
+            consecutive_timeouts: 0,
+            timeout_threshold: timeout_threshold.max(1),
+        }
+    }
+
+    pub fn current_quality(&self) -> AudioQualityPreference {
+        self.current_quality
+    }
+
+    pub fn consecutive_timeouts(&self) -> u32 {
+        self.consecutive_timeouts
+    }
+
+    pub fn timeout_threshold(&self) -> u32 {
+        self.timeout_threshold
+    }
+
+    pub fn set_quality(&mut self, quality: AudioQualityPreference) {
+        self.current_quality = quality;
+        self.consecutive_timeouts = 0;
+    }
+
+    /// Reset consecutive timeout counter after a healthy range fetch.
+    pub fn record_success(&mut self) {
+        self.consecutive_timeouts = 0;
+    }
+
+    /// Record a buffering timeout / slow fetch. When consecutive timeouts reach
+    /// `timeout_threshold` and a lower quality tier exists, returns `Some(next_quality)`
+    /// and updates the active quality tier.
+    pub fn record_timeout(&mut self) -> Option<AudioQualityPreference> {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        if self.consecutive_timeouts < self.timeout_threshold {
+            return None;
+        }
+        let next = downgrade_quality(self.current_quality)?;
+        self.current_quality = next;
+        self.consecutive_timeouts = 0;
+        Some(next)
+    }
+
+    /// Record a buffering timeout and, if the threshold is reached and a lower tier exists,
+    /// re-resolve the lower-bitrate stream for `video_id` so the caller can re-open and seek
+    /// to `current_position_ms`.
+    pub async fn handle_buffering_timeout(
+        &mut self,
+        source: &YouTubeSource,
+        video_id: &str,
+        current_position_ms: u64,
+    ) -> Result<Option<DowngradeAction>, SourceError> {
+        let next_count = self.consecutive_timeouts.saturating_add(1);
+        if next_count < self.timeout_threshold {
+            self.consecutive_timeouts = next_count;
+            return Ok(None);
+        }
+        let from_quality = self.current_quality;
+        let Some(to_quality) = downgrade_quality(from_quality) else {
+            self.consecutive_timeouts = next_count;
+            return Ok(None);
+        };
+        let stream = source
+            .resolve_stream_with_quality(video_id, to_quality)
+            .await?;
+        self.current_quality = to_quality;
+        self.consecutive_timeouts = 0;
+        Ok(Some(DowngradeAction {
+            from_quality,
+            to_quality,
+            resume_position_ms: current_position_ms,
+            stream,
+        }))
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct InnerTubeClientProfile {
@@ -258,12 +388,139 @@ impl YouTubeSource {
         cached: Option<&ResolvedStream>,
         safety_margin_secs: i64,
     ) -> Result<ResolvedStream, SourceError> {
+        self.resolve_with_refresh_and_quality(
+            item_key,
+            AudioQualityPreference::High,
+            cached,
+            safety_margin_secs,
+        )
+        .await
+    }
+
+    /// Resolve a playable stream at a target quality tier, reusing `cached` if still fresh.
+    pub async fn resolve_with_refresh_and_quality(
+        &self,
+        item_key: &str,
+        quality: AudioQualityPreference,
+        cached: Option<&ResolvedStream>,
+        safety_margin_secs: i64,
+    ) -> Result<ResolvedStream, SourceError> {
         if let Some(stream) = cached {
             if !is_stream_expired(stream, safety_margin_secs) {
                 return Ok(stream.clone());
             }
         }
-        self.resolve_stream(item_key).await
+        self.resolve_stream_with_quality(item_key, quality).await
+    }
+
+    /// Resolve a direct playable audio stream honoring the requested `AudioQualityPreference`.
+    pub async fn resolve_stream_with_quality(
+        &self,
+        item_key: &str,
+        quality: AudioQualityPreference,
+    ) -> Result<ResolvedStream, SourceError> {
+        let video_id = parse_video_id(item_key)?;
+        let watch_url = self.endpoint("watch", &[("v", &video_id), ("hl", "en")])?;
+
+        let watch_resp = self
+            .client
+            .get(watch_url)
+            .header(USER_AGENT, &self.user_agent)
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(COOKIE, DEFAULT_CONSENT_COOKIE)
+            .send()
+            .await;
+
+        let mut watch_player_json: Option<Value> = None;
+        let mut api_key: Option<String> = None;
+        let mut visitor_data: Option<String> = None;
+        let mut watch_error: Option<SourceError> = None;
+
+        match watch_resp {
+            Ok(resp) => match resp.status() {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    watch_error = Some(SourceError::Auth(format!("HTTP {}", resp.status())));
+                }
+                StatusCode::NOT_FOUND => {
+                    watch_error = Some(SourceError::NotFound(video_id.clone()));
+                }
+                s if s.is_success() => {
+                    let body = resp
+                        .text()
+                        .await
+                        .map_err(|e| SourceError::Network(e.to_string()))?;
+                    api_key = extract_innertube_api_key(&body);
+                    visitor_data = extract_visitor_data(&body);
+                    if body.trim_start().starts_with('{') {
+                        watch_player_json = serde_json::from_str(&body).ok();
+                    } else {
+                        watch_player_json = extract_yt_json(&body, "ytInitialPlayerResponse");
+                    }
+                }
+                s => {
+                    watch_error = Some(SourceError::Network(format!("watch failed: HTTP {s}")));
+                }
+            },
+            Err(e) => {
+                watch_error = Some(SourceError::Network(e.to_string()));
+            }
+        }
+
+        if let Some(ref player) = watch_player_json {
+            if let Some(stream) =
+                try_build_resolved_stream_for_quality(player, &self.user_agent, quality)?
+            {
+                return Ok(stream);
+            }
+        }
+
+        // Fall back across InnerTube mobile profiles (IOS -> ANDROID) which
+        // return direct playable M4A/AAC streams when WEB watch responses omit
+        // or cipher direct URLs.
+        let mut last_player_json: Option<Value> = None;
+        let mut last_innertube_err: Option<SourceError> = None;
+        for &profile in INNERTUBE_PLAYER_PROFILES {
+            match self
+                .fetch_innertube_player(
+                    &video_id,
+                    api_key.as_deref(),
+                    visitor_data.as_deref(),
+                    profile,
+                )
+                .await
+            {
+                Ok(player) => {
+                    let stream_ua = self.effective_stream_user_agent(profile.user_agent);
+                    if let Some(stream) =
+                        try_build_resolved_stream_for_quality(&player, stream_ua, quality)?
+                    {
+                        return Ok(stream);
+                    }
+                    last_player_json = Some(player);
+                }
+                Err(err) => {
+                    last_innertube_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(ref player) = last_player_json {
+            check_playability_status(player, &video_id)?;
+            return Err(SourceError::NotFound(format!(
+                "no direct playable audio format for video {video_id}"
+            )));
+        }
+        if let Some(ref player) = watch_player_json {
+            check_playability_status(player, &video_id)?;
+        }
+        if let Some(err) = watch_error {
+            return Err(err);
+        }
+        Err(last_innertube_err.unwrap_or_else(|| {
+            SourceError::NotFound(format!(
+                "no direct playable audio format for video {video_id}"
+            ))
+        }))
     }
 
     /// Probe content length via HTTP `HEAD` or `GET Range: bytes=0-0` forwarding `stream.headers`.
@@ -626,104 +883,8 @@ impl CatalogSource for YouTubeSource {
     }
 
     async fn resolve_stream(&self, item_key: &str) -> Result<ResolvedStream, SourceError> {
-        let video_id = parse_video_id(item_key)?;
-        let watch_url = self.endpoint("watch", &[("v", &video_id), ("hl", "en")])?;
-
-        let watch_resp = self
-            .client
-            .get(watch_url)
-            .header(USER_AGENT, &self.user_agent)
-            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .header(COOKIE, DEFAULT_CONSENT_COOKIE)
-            .send()
-            .await;
-
-        let mut watch_player_json: Option<Value> = None;
-        let mut api_key: Option<String> = None;
-        let mut visitor_data: Option<String> = None;
-        let mut watch_error: Option<SourceError> = None;
-
-        match watch_resp {
-            Ok(resp) => match resp.status() {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                    watch_error = Some(SourceError::Auth(format!("HTTP {}", resp.status())));
-                }
-                StatusCode::NOT_FOUND => {
-                    watch_error = Some(SourceError::NotFound(video_id.clone()));
-                }
-                s if s.is_success() => {
-                    let body = resp
-                        .text()
-                        .await
-                        .map_err(|e| SourceError::Network(e.to_string()))?;
-                    api_key = extract_innertube_api_key(&body);
-                    visitor_data = extract_visitor_data(&body);
-                    if body.trim_start().starts_with('{') {
-                        watch_player_json = serde_json::from_str(&body).ok();
-                    } else {
-                        watch_player_json = extract_yt_json(&body, "ytInitialPlayerResponse");
-                    }
-                }
-                s => {
-                    watch_error = Some(SourceError::Network(format!("watch failed: HTTP {s}")));
-                }
-            },
-            Err(e) => {
-                watch_error = Some(SourceError::Network(e.to_string()));
-            }
-        }
-
-        if let Some(ref player) = watch_player_json {
-            if let Some(stream) = try_build_resolved_stream(player, &self.user_agent)? {
-                return Ok(stream);
-            }
-        }
-
-        // Fall back across InnerTube mobile profiles (IOS -> ANDROID) which
-        // return direct playable M4A/AAC streams when WEB watch responses omit
-        // or cipher direct URLs.
-        let mut last_player_json: Option<Value> = None;
-        let mut last_innertube_err: Option<SourceError> = None;
-        for &profile in INNERTUBE_PLAYER_PROFILES {
-            match self
-                .fetch_innertube_player(
-                    &video_id,
-                    api_key.as_deref(),
-                    visitor_data.as_deref(),
-                    profile,
-                )
-                .await
-            {
-                Ok(player) => {
-                    let stream_ua = self.effective_stream_user_agent(profile.user_agent);
-                    if let Some(stream) = try_build_resolved_stream(&player, stream_ua)? {
-                        return Ok(stream);
-                    }
-                    last_player_json = Some(player);
-                }
-                Err(err) => {
-                    last_innertube_err = Some(err);
-                }
-            }
-        }
-
-        if let Some(ref player) = last_player_json {
-            check_playability_status(player, &video_id)?;
-            return Err(SourceError::NotFound(format!(
-                "no direct playable audio format for video {video_id}"
-            )));
-        }
-        if let Some(ref player) = watch_player_json {
-            check_playability_status(player, &video_id)?;
-        }
-        if let Some(err) = watch_error {
-            return Err(err);
-        }
-        Err(last_innertube_err.unwrap_or_else(|| {
-            SourceError::NotFound(format!(
-                "no direct playable audio format for video {video_id}"
-            ))
-        }))
+        self.resolve_stream_with_quality(item_key, AudioQualityPreference::High)
+            .await
     }
 }
 
@@ -1320,24 +1481,44 @@ pub fn youtube_loudness_to_replaygain_db(loudness_db: f32) -> Option<f32> {
     Some((-loudness_db).clamp(-30.0, 24.0))
 }
 
-#[derive(Debug, Clone)]
-struct CandidateFormat {
-    itag: u64,
-    url: String,
-    mime_raw: String,
-    base_mime: String,
-    bitrate: u64,
-    content_length: Option<u64>,
-    loudness_db: Option<f32>,
-    is_audio_only: bool,
-    has_video: bool,
-    is_aac_mp4: bool,
-    is_opus_webm: bool,
+/// Parsed YouTube audio/media format candidate exposed for adaptive bitrate selection & testing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioFormatCandidate {
+    pub itag: u64,
+    pub url: String,
+    pub mime_raw: String,
+    pub base_mime: String,
+    pub bitrate: u64,
+    pub content_length: Option<u64>,
+    pub loudness_db: Option<f32>,
+    pub is_audio_only: bool,
+    pub has_video: bool,
+    pub is_aac_mp4: bool,
+    pub is_opus_webm: bool,
 }
 
+/// Resolve a `ResolvedStream` directly from a parsed YouTube player JSON payload
+/// using the specified `AudioQualityPreference`.
+pub fn resolve_stream_from_player_json(
+    player: &Value,
+    quality: AudioQualityPreference,
+    user_agent: &str,
+) -> Result<Option<ResolvedStream>, SourceError> {
+    try_build_resolved_stream_for_quality(player, user_agent, quality)
+}
+
+#[cfg(test)]
 fn try_build_resolved_stream(
     player: &Value,
     user_agent: &str,
+) -> Result<Option<ResolvedStream>, SourceError> {
+    try_build_resolved_stream_for_quality(player, user_agent, AudioQualityPreference::High)
+}
+
+fn try_build_resolved_stream_for_quality(
+    player: &Value,
+    user_agent: &str,
+    quality: AudioQualityPreference,
 ) -> Result<Option<ResolvedStream>, SourceError> {
     let Some(streaming) = player.get("streamingData") else {
         return Ok(None);
@@ -1354,7 +1535,7 @@ fn try_build_resolved_stream(
         }
     }
 
-    let Some(best) = select_best_audio_format(&candidates) else {
+    let Some(best) = select_audio_format_for_quality(&candidates, quality) else {
         return Ok(None);
     };
 
@@ -1387,7 +1568,7 @@ fn try_build_resolved_stream(
     }))
 }
 
-fn parse_format_candidate(f: &Value) -> Option<CandidateFormat> {
+pub fn parse_format_candidate(f: &Value) -> Option<AudioFormatCandidate> {
     let url = f
         .get("url")
         .and_then(Value::as_str)
@@ -1426,7 +1607,7 @@ fn parse_format_candidate(f: &Value) -> Option<CandidateFormat> {
     let content_length = parse_json_u64(f.get("contentLength"));
     let loudness_db = parse_json_f32(f.get("loudnessDb"));
 
-    Some(CandidateFormat {
+    Some(AudioFormatCandidate {
         itag,
         url,
         mime_raw,
@@ -1441,34 +1622,96 @@ fn parse_format_candidate(f: &Value) -> Option<CandidateFormat> {
     })
 }
 
-/// Prefer M4A/AAC (`audio/mp4` / `mp4a`, e.g. itag 140 / 139) over Opus/WebM (`audio/webm` / `opus`)
-/// because `symphonia` 0.5.5 includes AAC + ISOMP4 decoders and lacks an Opus decoder.
-fn select_best_audio_format(candidates: &[CandidateFormat]) -> Option<CandidateFormat> {
+fn codec_compatibility_tier(c: &AudioFormatCandidate) -> u8 {
+    if c.is_audio_only && c.is_aac_mp4 {
+        4
+    } else if c.is_audio_only && !c.is_opus_webm {
+        3
+    } else if c.is_audio_only && c.is_opus_webm {
+        2
+    } else if !c.has_video || c.is_aac_mp4 || c.mime_raw.contains("mp4a") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Select the best audio format for the requested `AudioQualityPreference`.
+///
+/// Prefers Symphonia-compatible audio-only M4A/AAC (`audio/mp4` / `mp4a`) over
+/// Opus/WebM (`audio/webm` / `opus`) when M4A candidates are available, and within
+/// the best available codec tier chooses:
+/// - `High`: highest bitrate (~160–256 kbps or max available)
+/// - `Standard`: ~128 kbps (prefers 96–160 kbps band, closest to 128 kbps)
+/// - `Low`: ~48–64 kbps (prefers 32–72 kbps band, closest to 56 kbps / lowest bitrate)
+pub fn select_audio_format_for_quality(
+    candidates: &[AudioFormatCandidate],
+    quality: AudioQualityPreference,
+) -> Option<AudioFormatCandidate> {
     if candidates.is_empty() {
         return None;
     }
 
+    let best_tier = candidates
+        .iter()
+        .map(codec_compatibility_tier)
+        .max()
+        .unwrap_or(0);
+
     candidates
         .iter()
-        .max_by_key(|c| {
-            let tier: u8 = if c.is_audio_only && c.is_aac_mp4 {
-                4
-            } else if c.is_audio_only && !c.is_opus_webm {
-                3
-            } else if c.is_audio_only && c.is_opus_webm {
-                2
-            } else if !c.has_video || c.is_aac_mp4 || c.mime_raw.contains("mp4a") {
-                1
-            } else {
-                0
-            };
-            let itag_bonus: u8 = match c.itag {
-                141 => 3,
-                140 => 2,
-                139 => 1,
-                _ => 0,
-            };
-            (tier, c.bitrate, itag_bonus)
+        .filter(|c| codec_compatibility_tier(c) == best_tier)
+        .max_by_key(|c| match quality {
+            AudioQualityPreference::High => {
+                let itag_bonus: u8 = match c.itag {
+                    141 | 258 => 4,
+                    256 => 3,
+                    140 | 251 => 2,
+                    139 | 250 | 249 => 1,
+                    _ => 0,
+                };
+                (0u8, c.bitrate, itag_bonus)
+            }
+            AudioQualityPreference::Standard => {
+                const TARGET_STANDARD_BPS: u64 = 128_000;
+                let band_match: u8 = if (96_000..=160_000).contains(&c.bitrate) {
+                    2
+                } else if c.bitrate > 0 && c.bitrate < 160_000 {
+                    1
+                } else {
+                    0
+                };
+                let closeness = u64::MAX - c.bitrate.abs_diff(TARGET_STANDARD_BPS);
+                let itag_bonus: u8 = match c.itag {
+                    140 => 3,
+                    251 => 2,
+                    _ => 0,
+                };
+                (band_match, closeness, itag_bonus)
+            }
+            AudioQualityPreference::Low => {
+                const TARGET_LOW_BPS: u64 = 56_000;
+                let band_match: u8 = if (32_000..=72_000).contains(&c.bitrate) {
+                    2
+                } else if c.bitrate > 0 && c.bitrate <= 96_000 {
+                    1
+                } else {
+                    0
+                };
+                let metric = if band_match == 0 {
+                    // Outside low band: prefer the lowest available bitrate.
+                    u64::MAX - c.bitrate
+                } else {
+                    // Inside low band: prefer closest to ~56 kbps (with slight preference for lower bitrate on tie).
+                    u64::MAX - c.bitrate.abs_diff(TARGET_LOW_BPS)
+                };
+                let itag_bonus: u8 = match c.itag {
+                    139 | 249 => 3,
+                    250 => 2,
+                    _ => 0,
+                };
+                (band_match, metric, itag_bonus)
+            }
         })
         .cloned()
 }
@@ -2201,5 +2444,223 @@ mod tests {
         assert!(!stream.url.is_empty());
         let sample_bytes = yt.fetch_stream_range(&stream, 0, 16_384).await.unwrap();
         assert!(!sample_bytes.is_empty());
+    }
+
+    #[test]
+    fn test_select_audio_format_for_quality_and_downgrade() {
+        assert_eq!(
+            downgrade_quality(AudioQualityPreference::High),
+            Some(AudioQualityPreference::Standard)
+        );
+        assert_eq!(
+            downgrade_quality(AudioQualityPreference::Standard),
+            Some(AudioQualityPreference::Low)
+        );
+        assert_eq!(downgrade_quality(AudioQualityPreference::Low), None);
+
+        let m4a_formats = vec![
+            parse_format_candidate(&json!({
+                "itag": 141,
+                "url": "https://cdn.example/high_256.m4a",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 256000
+            }))
+            .unwrap(),
+            parse_format_candidate(&json!({
+                "itag": 140,
+                "url": "https://cdn.example/std_128.m4a",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128000
+            }))
+            .unwrap(),
+            parse_format_candidate(&json!({
+                "itag": 139,
+                "url": "https://cdn.example/low_48.m4a",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                "bitrate": 48000
+            }))
+            .unwrap(),
+        ];
+
+        assert_eq!(
+            select_audio_format_for_quality(&m4a_formats, AudioQualityPreference::High)
+                .unwrap()
+                .itag,
+            141
+        );
+        assert_eq!(
+            select_audio_format_for_quality(&m4a_formats, AudioQualityPreference::Standard)
+                .unwrap()
+                .itag,
+            140
+        );
+        assert_eq!(
+            select_audio_format_for_quality(&m4a_formats, AudioQualityPreference::Low)
+                .unwrap()
+                .itag,
+            139
+        );
+
+        // Opus-only fallback set
+        let opus_formats = vec![
+            parse_format_candidate(&json!({
+                "itag": 251,
+                "url": "https://cdn.example/high_160.webm",
+                "mimeType": "audio/webm; codecs=\"opus\"",
+                "bitrate": 160000
+            }))
+            .unwrap(),
+            parse_format_candidate(&json!({
+                "itag": 250,
+                "url": "https://cdn.example/mid_70.webm",
+                "mimeType": "audio/webm; codecs=\"opus\"",
+                "bitrate": 70000
+            }))
+            .unwrap(),
+            parse_format_candidate(&json!({
+                "itag": 249,
+                "url": "https://cdn.example/low_50.webm",
+                "mimeType": "audio/webm; codecs=\"opus\"",
+                "bitrate": 50000
+            }))
+            .unwrap(),
+        ];
+        assert_eq!(
+            select_audio_format_for_quality(&opus_formats, AudioQualityPreference::High)
+                .unwrap()
+                .itag,
+            251
+        );
+        assert_eq!(
+            select_audio_format_for_quality(&opus_formats, AudioQualityPreference::Low)
+                .unwrap()
+                .itag,
+            249
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_stream_with_quality_and_adaptive_controller_downgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_watch = base_url.clone();
+
+        let router = Router::new().route(
+            "/watch",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let base = base_for_watch.clone();
+                async move {
+                    let vid = params.get("v").cloned().unwrap_or_default();
+                    let expire = Utc::now().timestamp() + 3600;
+                    let player = json!({
+                        "playabilityStatus": { "status": "OK" },
+                        "streamingData": {
+                            "adaptiveFormats": [
+                                {
+                                    "itag": 141,
+                                    "url": format!("{base}/cdn/{vid}_256.m4a?expire={expire}"),
+                                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                    "bitrate": 256000,
+                                    "contentLength": "400000"
+                                },
+                                {
+                                    "itag": 140,
+                                    "url": format!("{base}/cdn/{vid}_128.m4a?expire={expire}"),
+                                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                    "bitrate": 128000,
+                                    "contentLength": "200000"
+                                },
+                                {
+                                    "itag": 139,
+                                    "url": format!("{base}/cdn/{vid}_48.m4a?expire={expire}"),
+                                    "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                                    "bitrate": 48000,
+                                    "contentLength": "80000"
+                                }
+                            ]
+                        }
+                    });
+                    format!("<html><script>var ytInitialPlayerResponse = {player};</script></html>")
+                }
+            }),
+        );
+
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let yt = YouTubeSource::new(
+            SourceId::new(),
+            YouTubeConfig {
+                base_url: Some(base_url),
+                user_agent: Some("OpenMusicABRTest/1.0".into()),
+            },
+        )
+        .unwrap();
+
+        let high = yt
+            .resolve_stream_with_quality("abr_vid", AudioQualityPreference::High)
+            .await
+            .unwrap();
+        assert!(high.url.contains("_256.m4a"));
+
+        let std_stream = yt
+            .resolve_stream_with_quality("abr_vid", AudioQualityPreference::Standard)
+            .await
+            .unwrap();
+        assert!(std_stream.url.contains("_128.m4a"));
+
+        let low = yt
+            .resolve_stream_with_quality("abr_vid", AudioQualityPreference::Low)
+            .await
+            .unwrap();
+        assert!(low.url.contains("_48.m4a"));
+
+        // Consecutive timeout downgrade: 1st timeout does not downgrade, 2nd downgrades High -> Standard
+        let mut ctrl = AdaptiveQualityController::new(AudioQualityPreference::High);
+        assert!(ctrl
+            .handle_buffering_timeout(&yt, "abr_vid", 42_000)
+            .await
+            .unwrap()
+            .is_none());
+        let first_drop = ctrl
+            .handle_buffering_timeout(&yt, "abr_vid", 42_500)
+            .await
+            .unwrap()
+            .expect("2nd consecutive timeout must downgrade High -> Standard");
+        assert_eq!(first_drop.from_quality, AudioQualityPreference::High);
+        assert_eq!(first_drop.to_quality, AudioQualityPreference::Standard);
+        assert_eq!(first_drop.resume_position_ms, 42_500);
+        assert!(first_drop.stream.url.contains("_128.m4a"));
+
+        // Healthy fetch resets streak
+        ctrl.record_success();
+        assert!(ctrl
+            .handle_buffering_timeout(&yt, "abr_vid", 60_000)
+            .await
+            .unwrap()
+            .is_none());
+        let second_drop = ctrl
+            .handle_buffering_timeout(&yt, "abr_vid", 61_200)
+            .await
+            .unwrap()
+            .expect("2nd consecutive timeout must downgrade Standard -> Low");
+        assert_eq!(second_drop.from_quality, AudioQualityPreference::Standard);
+        assert_eq!(second_drop.to_quality, AudioQualityPreference::Low);
+        assert_eq!(second_drop.resume_position_ms, 61_200);
+        assert!(second_drop.stream.url.contains("_48.m4a"));
+
+        // Already at Low: cannot downgrade further
+        assert!(ctrl
+            .handle_buffering_timeout(&yt, "abr_vid", 70_000)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(ctrl
+            .handle_buffering_timeout(&yt, "abr_vid", 71_000)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

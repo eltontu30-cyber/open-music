@@ -466,7 +466,7 @@ extension PlaybackEventDtoPatterns on PlaybackEventDto {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PlaybackEventDto_StateChanged value)?  stateChanged,TResult Function( PlaybackEventDto_PositionUpdated value)?  positionUpdated,TResult Function( PlaybackEventDto_TrackChanged value)?  trackChanged,TResult Function( PlaybackEventDto_TrackFinished value)?  trackFinished,TResult Function( PlaybackEventDto_QueueUpdated value)?  queueUpdated,TResult Function( PlaybackEventDto_SpeedChanged value)?  speedChanged,TResult Function( PlaybackEventDto_Error value)?  error,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PlaybackEventDto_StateChanged value)?  stateChanged,TResult Function( PlaybackEventDto_PositionUpdated value)?  positionUpdated,TResult Function( PlaybackEventDto_TrackChanged value)?  trackChanged,TResult Function( PlaybackEventDto_TrackFinished value)?  trackFinished,TResult Function( PlaybackEventDto_QueueUpdated value)?  queueUpdated,TResult Function( PlaybackEventDto_SpeedChanged value)?  speedChanged,TResult Function( PlaybackEventDto_Notice value)?  notice,TResult Function( PlaybackEventDto_Error value)?  error,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case PlaybackEventDto_StateChanged() when stateChanged != null:
@@ -475,7 +475,8 @@ return positionUpdated(_that);case PlaybackEventDto_TrackChanged() when trackCha
 return trackChanged(_that);case PlaybackEventDto_TrackFinished() when trackFinished != null:
 return trackFinished(_that);case PlaybackEventDto_QueueUpdated() when queueUpdated != null:
 return queueUpdated(_that);case PlaybackEventDto_SpeedChanged() when speedChanged != null:
-return speedChanged(_that);case PlaybackEventDto_Error() when error != null:
+return speedChanged(_that);case PlaybackEventDto_Notice() when notice != null:
+return notice(_that);case PlaybackEventDto_Error() when error != null:
 return error(_that);case _:
   return orElse();
 
@@ -494,7 +495,7 @@ return error(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PlaybackEventDto_StateChanged value)  stateChanged,required TResult Function( PlaybackEventDto_PositionUpdated value)  positionUpdated,required TResult Function( PlaybackEventDto_TrackChanged value)  trackChanged,required TResult Function( PlaybackEventDto_TrackFinished value)  trackFinished,required TResult Function( PlaybackEventDto_QueueUpdated value)  queueUpdated,required TResult Function( PlaybackEventDto_SpeedChanged value)  speedChanged,required TResult Function( PlaybackEventDto_Error value)  error,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PlaybackEventDto_StateChanged value)  stateChanged,required TResult Function( PlaybackEventDto_PositionUpdated value)  positionUpdated,required TResult Function( PlaybackEventDto_TrackChanged value)  trackChanged,required TResult Function( PlaybackEventDto_TrackFinished value)  trackFinished,required TResult Function( PlaybackEventDto_QueueUpdated value)  queueUpdated,required TResult Function( PlaybackEventDto_SpeedChanged value)  speedChanged,required TResult Function( PlaybackEventDto_Notice value)  notice,required TResult Function( PlaybackEventDto_Error value)  error,}){
 final _that = this;
 switch (_that) {
 case PlaybackEventDto_StateChanged():
@@ -503,7 +504,8 @@ return positionUpdated(_that);case PlaybackEventDto_TrackChanged():
 return trackChanged(_that);case PlaybackEventDto_TrackFinished():
 return trackFinished(_that);case PlaybackEventDto_QueueUpdated():
 return queueUpdated(_that);case PlaybackEventDto_SpeedChanged():
-return speedChanged(_that);case PlaybackEventDto_Error():
+return speedChanged(_that);case PlaybackEventDto_Notice():
+return notice(_that);case PlaybackEventDto_Error():
 return error(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
@@ -518,7 +520,7 @@ return error(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PlaybackEventDto_StateChanged value)?  stateChanged,TResult? Function( PlaybackEventDto_PositionUpdated value)?  positionUpdated,TResult? Function( PlaybackEventDto_TrackChanged value)?  trackChanged,TResult? Function( PlaybackEventDto_TrackFinished value)?  trackFinished,TResult? Function( PlaybackEventDto_QueueUpdated value)?  queueUpdated,TResult? Function( PlaybackEventDto_SpeedChanged value)?  speedChanged,TResult? Function( PlaybackEventDto_Error value)?  error,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PlaybackEventDto_StateChanged value)?  stateChanged,TResult? Function( PlaybackEventDto_PositionUpdated value)?  positionUpdated,TResult? Function( PlaybackEventDto_TrackChanged value)?  trackChanged,TResult? Function( PlaybackEventDto_TrackFinished value)?  trackFinished,TResult? Function( PlaybackEventDto_QueueUpdated value)?  queueUpdated,TResult? Function( PlaybackEventDto_SpeedChanged value)?  speedChanged,TResult? Function( PlaybackEventDto_Notice value)?  notice,TResult? Function( PlaybackEventDto_Error value)?  error,}){
 final _that = this;
 switch (_that) {
 case PlaybackEventDto_StateChanged() when stateChanged != null:
@@ -527,7 +529,8 @@ return positionUpdated(_that);case PlaybackEventDto_TrackChanged() when trackCha
 return trackChanged(_that);case PlaybackEventDto_TrackFinished() when trackFinished != null:
 return trackFinished(_that);case PlaybackEventDto_QueueUpdated() when queueUpdated != null:
 return queueUpdated(_that);case PlaybackEventDto_SpeedChanged() when speedChanged != null:
-return speedChanged(_that);case PlaybackEventDto_Error() when error != null:
+return speedChanged(_that);case PlaybackEventDto_Notice() when notice != null:
+return notice(_that);case PlaybackEventDto_Error() when error != null:
 return error(_that);case _:
   return null;
 
@@ -545,7 +548,7 @@ return error(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PlaybackStateDto state)?  stateChanged,TResult Function( BigInt positionMs,  BigInt? durationMs,  BigInt bufferedBytes,  BigInt? totalBytes)?  positionUpdated,TResult Function( TrackPlaybackMetaDto? meta)?  trackChanged,TResult Function( String trackId)?  trackFinished,TResult Function( QueueSnapshotDto queue)?  queueUpdated,TResult Function( double speed)?  speedChanged,TResult Function( String message)?  error,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PlaybackStateDto state)?  stateChanged,TResult Function( BigInt positionMs,  BigInt? durationMs,  BigInt bufferedBytes,  BigInt? totalBytes)?  positionUpdated,TResult Function( TrackPlaybackMetaDto? meta)?  trackChanged,TResult Function( String trackId)?  trackFinished,TResult Function( QueueSnapshotDto queue)?  queueUpdated,TResult Function( double speed)?  speedChanged,TResult Function( String code,  String message)?  notice,TResult Function( String message)?  error,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case PlaybackEventDto_StateChanged() when stateChanged != null:
 return stateChanged(_that.state);case PlaybackEventDto_PositionUpdated() when positionUpdated != null:
@@ -553,7 +556,8 @@ return positionUpdated(_that.positionMs,_that.durationMs,_that.bufferedBytes,_th
 return trackChanged(_that.meta);case PlaybackEventDto_TrackFinished() when trackFinished != null:
 return trackFinished(_that.trackId);case PlaybackEventDto_QueueUpdated() when queueUpdated != null:
 return queueUpdated(_that.queue);case PlaybackEventDto_SpeedChanged() when speedChanged != null:
-return speedChanged(_that.speed);case PlaybackEventDto_Error() when error != null:
+return speedChanged(_that.speed);case PlaybackEventDto_Notice() when notice != null:
+return notice(_that.code,_that.message);case PlaybackEventDto_Error() when error != null:
 return error(_that.message);case _:
   return orElse();
 
@@ -572,7 +576,7 @@ return error(_that.message);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PlaybackStateDto state)  stateChanged,required TResult Function( BigInt positionMs,  BigInt? durationMs,  BigInt bufferedBytes,  BigInt? totalBytes)  positionUpdated,required TResult Function( TrackPlaybackMetaDto? meta)  trackChanged,required TResult Function( String trackId)  trackFinished,required TResult Function( QueueSnapshotDto queue)  queueUpdated,required TResult Function( double speed)  speedChanged,required TResult Function( String message)  error,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PlaybackStateDto state)  stateChanged,required TResult Function( BigInt positionMs,  BigInt? durationMs,  BigInt bufferedBytes,  BigInt? totalBytes)  positionUpdated,required TResult Function( TrackPlaybackMetaDto? meta)  trackChanged,required TResult Function( String trackId)  trackFinished,required TResult Function( QueueSnapshotDto queue)  queueUpdated,required TResult Function( double speed)  speedChanged,required TResult Function( String code,  String message)  notice,required TResult Function( String message)  error,}) {final _that = this;
 switch (_that) {
 case PlaybackEventDto_StateChanged():
 return stateChanged(_that.state);case PlaybackEventDto_PositionUpdated():
@@ -580,7 +584,8 @@ return positionUpdated(_that.positionMs,_that.durationMs,_that.bufferedBytes,_th
 return trackChanged(_that.meta);case PlaybackEventDto_TrackFinished():
 return trackFinished(_that.trackId);case PlaybackEventDto_QueueUpdated():
 return queueUpdated(_that.queue);case PlaybackEventDto_SpeedChanged():
-return speedChanged(_that.speed);case PlaybackEventDto_Error():
+return speedChanged(_that.speed);case PlaybackEventDto_Notice():
+return notice(_that.code,_that.message);case PlaybackEventDto_Error():
 return error(_that.message);}
 }
 /// A variant of `when` that fallback to returning `null`
@@ -595,7 +600,7 @@ return error(_that.message);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PlaybackStateDto state)?  stateChanged,TResult? Function( BigInt positionMs,  BigInt? durationMs,  BigInt bufferedBytes,  BigInt? totalBytes)?  positionUpdated,TResult? Function( TrackPlaybackMetaDto? meta)?  trackChanged,TResult? Function( String trackId)?  trackFinished,TResult? Function( QueueSnapshotDto queue)?  queueUpdated,TResult? Function( double speed)?  speedChanged,TResult? Function( String message)?  error,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PlaybackStateDto state)?  stateChanged,TResult? Function( BigInt positionMs,  BigInt? durationMs,  BigInt bufferedBytes,  BigInt? totalBytes)?  positionUpdated,TResult? Function( TrackPlaybackMetaDto? meta)?  trackChanged,TResult? Function( String trackId)?  trackFinished,TResult? Function( QueueSnapshotDto queue)?  queueUpdated,TResult? Function( double speed)?  speedChanged,TResult? Function( String code,  String message)?  notice,TResult? Function( String message)?  error,}) {final _that = this;
 switch (_that) {
 case PlaybackEventDto_StateChanged() when stateChanged != null:
 return stateChanged(_that.state);case PlaybackEventDto_PositionUpdated() when positionUpdated != null:
@@ -603,7 +608,8 @@ return positionUpdated(_that.positionMs,_that.durationMs,_that.bufferedBytes,_th
 return trackChanged(_that.meta);case PlaybackEventDto_TrackFinished() when trackFinished != null:
 return trackFinished(_that.trackId);case PlaybackEventDto_QueueUpdated() when queueUpdated != null:
 return queueUpdated(_that.queue);case PlaybackEventDto_SpeedChanged() when speedChanged != null:
-return speedChanged(_that.speed);case PlaybackEventDto_Error() when error != null:
+return speedChanged(_that.speed);case PlaybackEventDto_Notice() when notice != null:
+return notice(_that.code,_that.message);case PlaybackEventDto_Error() when error != null:
 return error(_that.message);case _:
   return null;
 
@@ -1020,6 +1026,76 @@ class _$PlaybackEventDto_SpeedChangedCopyWithImpl<$Res>
   return _then(PlaybackEventDto_SpeedChanged(
 speed: null == speed ? _self.speed : speed // ignore: cast_nullable_to_non_nullable
 as double,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PlaybackEventDto_Notice extends PlaybackEventDto {
+  const PlaybackEventDto_Notice({required this.code, required this.message}): super._();
+  
+
+ final  String code;
+ final  String message;
+
+/// Create a copy of PlaybackEventDto
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PlaybackEventDto_NoticeCopyWith<PlaybackEventDto_Notice> get copyWith => _$PlaybackEventDto_NoticeCopyWithImpl<PlaybackEventDto_Notice>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is PlaybackEventDto_Notice&&(identical(other.code, code) || other.code == code)&&(identical(other.message, message) || other.message == message));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,code,message);
+}
+
+@override
+String toString() {
+    return 'PlaybackEventDto.notice(code: $code, message: $message)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PlaybackEventDto_NoticeCopyWith<$Res> implements $PlaybackEventDtoCopyWith<$Res> {
+  factory $PlaybackEventDto_NoticeCopyWith(PlaybackEventDto_Notice value, $Res Function(PlaybackEventDto_Notice) _then) = _$PlaybackEventDto_NoticeCopyWithImpl;
+@useResult
+$Res call({
+ String code, String message
+});
+
+
+
+
+}
+/// @nodoc
+class _$PlaybackEventDto_NoticeCopyWithImpl<$Res>
+    implements $PlaybackEventDto_NoticeCopyWith<$Res> {
+  _$PlaybackEventDto_NoticeCopyWithImpl(this._self, this._then);
+
+  final PlaybackEventDto_Notice _self;
+  final $Res Function(PlaybackEventDto_Notice) _then;
+
+/// Create a copy of PlaybackEventDto
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? code = null,Object? message = null,}) {
+  return _then(PlaybackEventDto_Notice(
+code: null == code ? _self.code : code // ignore: cast_nullable_to_non_nullable
+as String,message: null == message ? _self.message : message // ignore: cast_nullable_to_non_nullable
+as String,
   ));
 }
 

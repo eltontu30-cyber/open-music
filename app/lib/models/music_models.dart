@@ -647,3 +647,309 @@ class PlaybackSnapshot {
     );
   }
 }
+
+// ============================================================================
+// Phase 3B Models: Offline Cache, Adaptive Bitrate Network Policy & Backups
+// ============================================================================
+
+class CacheStatsModel {
+  const CacheStatsModel({
+    this.unpinnedBytes = 0,
+    this.pinnedBytes = 0,
+    this.totalBytes = 0,
+    this.quotaBytes = defaultQuotaBytes,
+    this.unpinnedTrackCount = 0,
+    this.pinnedTrackCount = 0,
+  });
+
+  static const int minQuotaBytes = 512 * 1024 * 1024; // 512 MiB
+  static const int defaultQuotaBytes = 2 * 1024 * 1024 * 1024; // 2 GiB
+  static const int maxQuotaBytes = 20 * 1024 * 1024 * 1024; // 20 GiB
+
+  final int unpinnedBytes;
+  final int pinnedBytes;
+  final int totalBytes;
+  final int quotaBytes;
+  final int unpinnedTrackCount;
+  final int pinnedTrackCount;
+
+  /// Denominator used for stacked progress bar rendering (never smaller than total).
+  int get visualCapacityBytes {
+    final cap = quotaBytes > 0 ? quotaBytes : defaultQuotaBytes;
+    return totalBytes > cap ? totalBytes : cap;
+  }
+
+  double get pinnedFraction => visualCapacityBytes <= 0
+      ? 0.0
+      : (pinnedBytes / visualCapacityBytes).clamp(0.0, 1.0);
+
+  double get unpinnedFraction => visualCapacityBytes <= 0
+      ? 0.0
+      : (unpinnedBytes / visualCapacityBytes).clamp(0.0, 1.0 - pinnedFraction);
+
+  double get unpinnedQuotaUsageRatio =>
+      quotaBytes <= 0 ? 0.0 : (unpinnedBytes / quotaBytes).clamp(0.0, 1.0);
+
+  static String formatBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
+    const kib = 1024.0;
+    const mib = kib * 1024.0;
+    const gib = mib * 1024.0;
+    if (bytes >= gib) {
+      return '${(bytes / gib).toStringAsFixed(2)} GiB';
+    }
+    if (bytes >= mib) {
+      return '${(bytes / mib).toStringAsFixed(1)} MiB';
+    }
+    if (bytes >= kib) {
+      return '${(bytes / kib).toStringAsFixed(0)} KiB';
+    }
+    return '$bytes B';
+  }
+
+  CacheStatsModel copyWith({
+    int? unpinnedBytes,
+    int? pinnedBytes,
+    int? totalBytes,
+    int? quotaBytes,
+    int? unpinnedTrackCount,
+    int? pinnedTrackCount,
+  }) {
+    return CacheStatsModel(
+      unpinnedBytes: unpinnedBytes ?? this.unpinnedBytes,
+      pinnedBytes: pinnedBytes ?? this.pinnedBytes,
+      totalBytes: totalBytes ?? this.totalBytes,
+      quotaBytes: quotaBytes ?? this.quotaBytes,
+      unpinnedTrackCount: unpinnedTrackCount ?? this.unpinnedTrackCount,
+      pinnedTrackCount: pinnedTrackCount ?? this.pinnedTrackCount,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is CacheStatsModel &&
+            other.unpinnedBytes == unpinnedBytes &&
+            other.pinnedBytes == pinnedBytes &&
+            other.totalBytes == totalBytes &&
+            other.quotaBytes == quotaBytes &&
+            other.unpinnedTrackCount == unpinnedTrackCount &&
+            other.pinnedTrackCount == pinnedTrackCount);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        unpinnedBytes,
+        pinnedBytes,
+        totalBytes,
+        quotaBytes,
+        unpinnedTrackCount,
+        pinnedTrackCount,
+      );
+}
+
+enum AppNetworkState {
+  wifi('wifi', 'Wi-Fi'),
+  cellular('cellular', '蜂窝网络'),
+  offline('offline', '离线');
+
+  const AppNetworkState(this.id, this.label);
+  final String id;
+  final String label;
+
+  static AppNetworkState? tryFromId(String? raw) {
+    switch (raw?.trim().toLowerCase()) {
+      case 'wifi':
+        return AppNetworkState.wifi;
+      case 'cellular':
+      case 'mobile':
+        return AppNetworkState.cellular;
+      case 'offline':
+      case 'none':
+        return AppNetworkState.offline;
+      default:
+        return null;
+    }
+  }
+
+  static AppNetworkState fromId(String? raw) {
+    return tryFromId(raw) ?? AppNetworkState.wifi;
+  }
+}
+
+enum QualityTier {
+  auto('auto', '自动'),
+  lossless('lossless', '无损原盘'),
+  high('high', '极高'),
+  standard('standard', '标准'),
+  low('low', '省流');
+
+  const QualityTier(this.id, this.label);
+  final String id;
+  final String label;
+
+  static QualityTier fromId(String? raw) {
+    switch (raw?.trim().toLowerCase()) {
+      case 'auto':
+        return QualityTier.auto;
+      case 'lossless':
+        return QualityTier.lossless;
+      case 'high':
+        return QualityTier.high;
+      case 'standard':
+        return QualityTier.standard;
+      case 'low':
+        return QualityTier.low;
+      default:
+        return QualityTier.auto;
+    }
+  }
+}
+
+class StreamingQualityPolicyModel {
+  const StreamingQualityPolicyModel({
+    this.wifiQuality = QualityTier.lossless,
+    this.cellularQuality = QualityTier.standard,
+    this.wifiOnlyPrefetch = true,
+    this.wifiOnlyMetadataScan = true,
+    this.cellularHiresWarningMb = 50,
+    this.preferOfflineCache = true,
+  });
+
+  final QualityTier wifiQuality;
+  final QualityTier cellularQuality;
+  final bool wifiOnlyPrefetch;
+  final bool wifiOnlyMetadataScan;
+  final int cellularHiresWarningMb;
+  final bool preferOfflineCache;
+
+  StreamingQualityPolicyModel copyWith({
+    QualityTier? wifiQuality,
+    QualityTier? cellularQuality,
+    bool? wifiOnlyPrefetch,
+    bool? wifiOnlyMetadataScan,
+    int? cellularHiresWarningMb,
+    bool? preferOfflineCache,
+  }) {
+    return StreamingQualityPolicyModel(
+      wifiQuality: wifiQuality ?? this.wifiQuality,
+      cellularQuality: cellularQuality ?? this.cellularQuality,
+      wifiOnlyPrefetch: wifiOnlyPrefetch ?? this.wifiOnlyPrefetch,
+      wifiOnlyMetadataScan: wifiOnlyMetadataScan ?? this.wifiOnlyMetadataScan,
+      cellularHiresWarningMb:
+          cellularHiresWarningMb ?? this.cellularHiresWarningMb,
+      preferOfflineCache: preferOfflineCache ?? this.preferOfflineCache,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is StreamingQualityPolicyModel &&
+            other.wifiQuality == wifiQuality &&
+            other.cellularQuality == cellularQuality &&
+            other.wifiOnlyPrefetch == wifiOnlyPrefetch &&
+            other.wifiOnlyMetadataScan == wifiOnlyMetadataScan &&
+            other.cellularHiresWarningMb == cellularHiresWarningMb &&
+            other.preferOfflineCache == preferOfflineCache);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        wifiQuality,
+        cellularQuality,
+        wifiOnlyPrefetch,
+        wifiOnlyMetadataScan,
+        cellularHiresWarningMb,
+        preferOfflineCache,
+      );
+}
+
+class NetworkPolicySnapshotModel {
+  const NetworkPolicySnapshotModel({
+    this.networkState = AppNetworkState.wifi,
+    this.ewmaThroughputKbps = 0,
+    this.effectiveQuality = QualityTier.lossless,
+    this.recommendedPrefetchChunks = 3,
+    this.policy = const StreamingQualityPolicyModel(),
+  });
+
+  final AppNetworkState networkState;
+  final int ewmaThroughputKbps;
+  final QualityTier effectiveQuality;
+  final int recommendedPrefetchChunks;
+  final StreamingQualityPolicyModel policy;
+
+  NetworkPolicySnapshotModel copyWith({
+    AppNetworkState? networkState,
+    int? ewmaThroughputKbps,
+    QualityTier? effectiveQuality,
+    int? recommendedPrefetchChunks,
+    StreamingQualityPolicyModel? policy,
+  }) {
+    return NetworkPolicySnapshotModel(
+      networkState: networkState ?? this.networkState,
+      ewmaThroughputKbps: ewmaThroughputKbps ?? this.ewmaThroughputKbps,
+      effectiveQuality: effectiveQuality ?? this.effectiveQuality,
+      recommendedPrefetchChunks:
+          recommendedPrefetchChunks ?? this.recommendedPrefetchChunks,
+      policy: policy ?? this.policy,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is NetworkPolicySnapshotModel &&
+            other.networkState == networkState &&
+            other.ewmaThroughputKbps == ewmaThroughputKbps &&
+            other.effectiveQuality == effectiveQuality &&
+            other.recommendedPrefetchChunks == recommendedPrefetchChunks &&
+            other.policy == policy);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        networkState,
+        ewmaThroughputKbps,
+        effectiveQuality,
+        recommendedPrefetchChunks,
+        policy,
+      );
+}
+
+class BackupImportSummaryModel {
+  const BackupImportSummaryModel({
+    required this.settingsRestored,
+    required this.playlistsRestored,
+    required this.sourcesRestored,
+    required this.skippedSensitiveFields,
+  });
+
+  final int settingsRestored;
+  final int playlistsRestored;
+  final int sourcesRestored;
+  final int skippedSensitiveFields;
+
+  String get formattedSummary =>
+      '已恢复 $settingsRestored 项设置、$playlistsRestored 个歌单、$sourcesRestored 个音源'
+      '${skippedSensitiveFields > 0 ? '（已安全忽略 $skippedSensitiveFields 个敏感凭据字段）' : ''}';
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is BackupImportSummaryModel &&
+            other.settingsRestored == settingsRestored &&
+            other.playlistsRestored == playlistsRestored &&
+            other.sourcesRestored == sourcesRestored &&
+            other.skippedSensitiveFields == skippedSensitiveFields);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        settingsRestored,
+        playlistsRestored,
+        sourcesRestored,
+        skippedSensitiveFields,
+      );
+}

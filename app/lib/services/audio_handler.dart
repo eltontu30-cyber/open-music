@@ -13,6 +13,10 @@ import 'engine_client.dart';
 /// (`play`, `pause`, `stop`, `seek`, `fastForward`, `rewind`, `skipToNext`,
 /// `skipToPrevious`) to [OpenMusicEngineClient] and mirrors [PlaybackSnapshot]
 /// updates to `playbackState` and `mediaItem`.
+///
+/// Also coordinates iOS `AVAudioSession` & Android `AudioManager` AudioFocus
+/// lifecycle events (transient/permanent focus loss, transient ducking scale
+/// 0.25 -> 1.0, and `ACTION_AUDIO_BECOMING_NOISY` route removal).
 class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
   OpenMusicAudioHandler(this.engine) {
     engine.addListener(_syncFromEngine);
@@ -23,6 +27,8 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
   final OpenMusicEngineClient engine;
   bool _disposed = false;
   bool _pausedByInterruption = false;
+  bool _hasAudioFocus = false;
+  bool _requestingAudioFocus = false;
 
   void _registerSystemLifecycleCallbacks() {
     engine.systemAudio.registerLifecycleCallbacks(
@@ -30,6 +36,11 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
       onInterruptionEnded: _handleInterruptionEnded,
       onRouteUnavailable: _handleRouteUnavailable,
       onMediaServicesReset: _handleMediaServicesReset,
+    );
+    engine.systemAudio.registerAudioFocusCallbacks(
+      onInterruptionBegan: _handleAndroidInterruptionBegan,
+      onInterruptionEnded: _handleInterruptionEnded,
+      onDuckingChanged: _handleDuckingChanged,
     );
   }
 
@@ -42,8 +53,35 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
     }
   }
 
+  void _handleAndroidInterruptionBegan(bool permanent) {
+    if (_disposed) return;
+    if (permanent) {
+      // AUDIOFOCUS_LOSS: pause permanently and do NOT auto-resume later.
+      _hasAudioFocus = false;
+      _pausedByInterruption = false;
+      if (engine.isDucked) {
+        unawaited(engine.setDuckingGain(1.0));
+      }
+      if (engine.playback.state == models.PlaybackState.playing ||
+          engine.playback.state == models.PlaybackState.buffering) {
+        unawaited(engine.pause());
+      }
+      return;
+    }
+
+    // AUDIOFOCUS_LOSS_TRANSIENT: pause and auto-resume when AUDIOFOCUS_GAIN returns.
+    if (engine.playback.state == models.PlaybackState.playing ||
+        engine.playback.state == models.PlaybackState.buffering) {
+      _pausedByInterruption = true;
+      unawaited(engine.pause());
+    }
+  }
+
   void _handleInterruptionEnded(bool shouldResume) {
     if (_disposed) return;
+    if (engine.isDucked) {
+      unawaited(engine.setDuckingGain(1.0));
+    }
     final resume = shouldResume && _pausedByInterruption;
     _pausedByInterruption = false;
     if (resume) {
@@ -51,8 +89,40 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
     }
   }
 
+  void _handleDuckingChanged(bool ducking, double volumeScale) {
+    if (_disposed) return;
+    final targetScale = ducking ? volumeScale.clamp(0.0, 1.0) : 1.0;
+    unawaited(engine.setDuckingGain(targetScale));
+  }
+
+  Future<bool> _ensureAudioFocus() async {
+    if (_hasAudioFocus) return true;
+    if (_requestingAudioFocus) return true;
+    _requestingAudioFocus = true;
+    try {
+      final granted = await engine.systemAudio.requestAudioFocus();
+      _hasAudioFocus = granted;
+      return granted;
+    } finally {
+      _requestingAudioFocus = false;
+    }
+  }
+
+  Future<void> _abandonAudioFocus() async {
+    _hasAudioFocus = false;
+    if (engine.isDucked) {
+      await engine.setDuckingGain(1.0);
+    }
+    await engine.systemAudio.abandonAudioFocus();
+  }
+
   Future<void> _resumeAfterInterruption() async {
     await engine.systemAudio.configureAudioSession();
+    final granted = await _ensureAudioFocus();
+    if (!granted || _disposed) return;
+    if (engine.isDucked) {
+      await engine.setDuckingGain(1.0);
+    }
     if (!_disposed && engine.playback.state == models.PlaybackState.paused) {
       await engine.resume();
     }
@@ -79,6 +149,18 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
     if (_disposed) return;
     final snap = engine.playback;
     final track = snap.currentTrack;
+
+    if (snap.state == models.PlaybackState.playing ||
+        snap.state == models.PlaybackState.buffering) {
+      if (!_hasAudioFocus) {
+        unawaited(_ensureAudioFocus());
+      }
+    } else if (snap.state == models.PlaybackState.stopped ||
+        snap.state == models.PlaybackState.idle) {
+      if (_hasAudioFocus) {
+        unawaited(_abandonAudioFocus());
+      }
+    }
 
     if (track != null) {
       final artPath = engine.artworkPathForHash(track.artworkHash);
@@ -166,6 +248,12 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
   Future<void> play() async {
     _pausedByInterruption = false;
     await engine.systemAudio.configureAudioSession();
+    final granted = await _ensureAudioFocus();
+    if (!granted) return;
+    if (engine.isDucked) {
+      await engine.setDuckingGain(1.0);
+    }
+
     final snap = engine.playback;
     if (snap.state == models.PlaybackState.playing) return;
 
@@ -198,6 +286,7 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
   Future<void> stop() async {
     _pausedByInterruption = false;
     await engine.stop();
+    await _abandonAudioFocus();
     await super.stop();
   }
 
@@ -224,6 +313,8 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
   Future<void> skipToNext() async {
     _pausedByInterruption = false;
     await engine.systemAudio.configureAudioSession();
+    final granted = await _ensureAudioFocus();
+    if (!granted) return;
     await engine.nextTrack();
   }
 
@@ -231,6 +322,8 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
   Future<void> skipToPrevious() async {
     _pausedByInterruption = false;
     await engine.systemAudio.configureAudioSession();
+    final granted = await _ensureAudioFocus();
+    if (!granted) return;
     await engine.previousTrack();
   }
 
@@ -241,6 +334,10 @@ class OpenMusicAudioHandler extends BaseAudioHandler with SeekHandler {
 
   Future<void> disposeHandler() async {
     _disposed = true;
+    if (_hasAudioFocus || engine.isDucked) {
+      await _abandonAudioFocus();
+    }
+    engine.systemAudio.clearAudioFocusCallbacks();
     engine.systemAudio.clearLifecycleCallbacks();
     engine.removeListener(_syncFromEngine);
   }

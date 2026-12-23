@@ -1,6 +1,6 @@
 //! Embedded SQLite storage layer with FTS5 full-text search and BLAKE3 artwork deduplication.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use core_model::{Playlist, PlaylistId, SourceId, SourceKind, SourceRecord, Track, TrackId};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -41,6 +41,27 @@ pub struct StoredPlaybackSession {
     pub context_id: Option<String>,
     pub context_label: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheEntry {
+    pub track_id: TrackId,
+    pub local_path: String,
+    pub total_bytes: Option<u64>,
+    pub cached_bytes: u64,
+    pub is_complete: bool,
+    pub is_pinned: bool,
+    pub last_accessed_at: DateTime<Utc>,
+    pub pinned_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheUsageSummary {
+    pub unpinned_bytes: u64,
+    pub pinned_bytes: u64,
+    pub total_bytes: u64,
+    pub unpinned_track_count: u64,
+    pub pinned_track_count: u64,
 }
 
 pub struct LibraryDb {
@@ -1013,6 +1034,155 @@ impl LibraryDb {
         }
         Ok(out)
     }
+
+    // ========================================================================
+    // Cache Entries (Phase 3B Quota, LRU & Offline Pin)
+    // ========================================================================
+
+    pub fn upsert_cache_entry(&self, entry: &CacheEntry) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            r#"
+            INSERT INTO cache_entries (
+                track_id, local_path, total_bytes, cached_bytes,
+                is_complete, is_pinned, last_accessed_at, pinned_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(track_id) DO UPDATE SET
+                local_path = excluded.local_path,
+                total_bytes = excluded.total_bytes,
+                cached_bytes = excluded.cached_bytes,
+                is_complete = excluded.is_complete,
+                is_pinned = excluded.is_pinned,
+                last_accessed_at = excluded.last_accessed_at,
+                pinned_at = excluded.pinned_at
+            "#,
+            params![
+                entry.track_id.0,
+                entry.local_path,
+                entry.total_bytes.map(|v| v as i64),
+                entry.cached_bytes as i64,
+                if entry.is_complete { 1i64 } else { 0i64 },
+                if entry.is_pinned { 1i64 } else { 0i64 },
+                format_dt_sortable(&entry.last_accessed_at),
+                entry.pinned_at.as_ref().map(format_dt_sortable),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cache_entry(&self, track_id: &TrackId) -> Result<Option<CacheEntry>, StorageError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT track_id, local_path, total_bytes, cached_bytes,
+                    is_complete, is_pinned, last_accessed_at, pinned_at
+             FROM cache_entries
+             WHERE track_id = ?1",
+            params![track_id.0],
+            row_to_cache_entry,
+        )
+        .optional()
+        .map_err(StorageError::from)
+    }
+
+    pub fn touch_cache_entry(&self, track_id: &TrackId) -> Result<bool, StorageError> {
+        let conn = self.conn.lock();
+        let now = format_dt_sortable(&Utc::now());
+        let affected = conn.execute(
+            "UPDATE cache_entries SET last_accessed_at = ?1 WHERE track_id = ?2",
+            params![now, track_id.0],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn set_cache_pinned(&self, track_id: &TrackId, pinned: bool) -> Result<bool, StorageError> {
+        let conn = self.conn.lock();
+        let affected = if pinned {
+            let now = format_dt_sortable(&Utc::now());
+            conn.execute(
+                "UPDATE cache_entries
+                 SET is_pinned = 1,
+                     pinned_at = COALESCE(pinned_at, ?1),
+                     last_accessed_at = ?1
+                 WHERE track_id = ?2",
+                params![now, track_id.0],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE cache_entries
+                 SET is_pinned = 0,
+                     pinned_at = NULL
+                 WHERE track_id = ?1",
+                params![track_id.0],
+            )?
+        };
+        Ok(affected > 0)
+    }
+
+    pub fn list_pinned_track_ids(&self) -> Result<Vec<TrackId>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT track_id
+             FROM cache_entries
+             WHERE is_pinned = 1
+             ORDER BY COALESCE(pinned_at, last_accessed_at) DESC, track_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok(TrackId(row.get(0)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_unpinned_cache_entries_lru(&self) -> Result<Vec<CacheEntry>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT track_id, local_path, total_bytes, cached_bytes,
+                    is_complete, is_pinned, last_accessed_at, pinned_at
+             FROM cache_entries
+             WHERE is_pinned = 0
+             ORDER BY last_accessed_at ASC, track_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_cache_entry)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_cache_entry(&self, track_id: &TrackId) -> Result<bool, StorageError> {
+        let conn = self.conn.lock();
+        let affected = conn.execute(
+            "DELETE FROM cache_entries WHERE track_id = ?1",
+            params![track_id.0],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn get_cache_usage_summary(&self) -> Result<CacheUsageSummary, StorageError> {
+        let conn = self.conn.lock();
+        let (unpinned_bytes, pinned_bytes, unpinned_count, pinned_count): (i64, i64, i64, i64) =
+            conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN is_pinned = 0 THEN cached_bytes ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_pinned != 0 THEN cached_bytes ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_pinned = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_pinned != 0 THEN 1 ELSE 0 END), 0)
+                 FROM cache_entries",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        let unpinned_bytes = unpinned_bytes.max(0) as u64;
+        let pinned_bytes = pinned_bytes.max(0) as u64;
+        Ok(CacheUsageSummary {
+            unpinned_bytes,
+            pinned_bytes,
+            total_bytes: unpinned_bytes.saturating_add(pinned_bytes),
+            unpinned_track_count: unpinned_count.max(0) as u64,
+            pinned_track_count: pinned_count.max(0) as u64,
+        })
+    }
 }
 
 fn ensure_column_exists(
@@ -1112,10 +1282,33 @@ fn execute_track_upsert(
     ])
 }
 
+fn format_dt_sortable(dt: &DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
 fn parse_dt(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
+}
+
+fn row_to_cache_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<CacheEntry> {
+    let total_bytes: Option<i64> = row.get(2)?;
+    let cached_bytes: i64 = row.get(3)?;
+    let is_complete: i64 = row.get(4)?;
+    let is_pinned: i64 = row.get(5)?;
+    let last_accessed_str: String = row.get(6)?;
+    let pinned_at_str: Option<String> = row.get(7)?;
+    Ok(CacheEntry {
+        track_id: TrackId(row.get(0)?),
+        local_path: row.get(1)?,
+        total_bytes: total_bytes.map(|v| v.max(0) as u64),
+        cached_bytes: cached_bytes.max(0) as u64,
+        is_complete: is_complete != 0,
+        is_pinned: is_pinned != 0,
+        last_accessed_at: parse_dt(&last_accessed_str),
+        pinned_at: pinned_at_str.map(|s| parse_dt(&s)),
+    })
 }
 
 fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
@@ -1687,5 +1880,110 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert_eq!(q[0].id, t1.id);
         assert_eq!(q[1].id, t2.id);
+    }
+
+    #[test]
+    fn test_cache_entries_crud_lru_pinning_and_usage_summary() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        let src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::WebDav,
+            name: "Cache NAS".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        db.upsert_source(&src).unwrap();
+
+        let t1 = make_test_track(&src.id, "/01.flac", "Track 1");
+        let t2 = make_test_track(&src.id, "/02.flac", "Track 2");
+        let t3 = make_test_track(&src.id, "/03.flac", "Track 3");
+        db.upsert_tracks_batch(&[t1.clone(), t2.clone(), t3.clone()])
+            .unwrap();
+
+        let base_time = Utc::now() - chrono::Duration::seconds(300);
+
+        let e1 = CacheEntry {
+            track_id: t1.id.clone(),
+            local_path: "/cache/t1.cache".into(),
+            total_bytes: Some(1000),
+            cached_bytes: 1000,
+            is_complete: true,
+            is_pinned: false,
+            last_accessed_at: base_time,
+            pinned_at: None,
+        };
+        let e2 = CacheEntry {
+            track_id: t2.id.clone(),
+            local_path: "/cache/t2.cache".into(),
+            total_bytes: Some(2000),
+            cached_bytes: 2000,
+            is_complete: true,
+            is_pinned: true,
+            last_accessed_at: base_time + chrono::Duration::seconds(10),
+            pinned_at: Some(base_time + chrono::Duration::seconds(10)),
+        };
+        let e3 = CacheEntry {
+            track_id: t3.id.clone(),
+            local_path: "/cache/t3.cache".into(),
+            total_bytes: Some(3000),
+            cached_bytes: 1500,
+            is_complete: false,
+            is_pinned: false,
+            last_accessed_at: base_time + chrono::Duration::seconds(20),
+            pinned_at: None,
+        };
+
+        db.upsert_cache_entry(&e1).unwrap();
+        db.upsert_cache_entry(&e2).unwrap();
+        db.upsert_cache_entry(&e3).unwrap();
+
+        let got_e2 = db.get_cache_entry(&t2.id).unwrap().unwrap();
+        assert!(got_e2.is_pinned);
+        assert!(got_e2.pinned_at.is_some());
+        assert_eq!(got_e2.cached_bytes, 2000);
+
+        let summary = db.get_cache_usage_summary().unwrap();
+        assert_eq!(summary.unpinned_bytes, 2500);
+        assert_eq!(summary.pinned_bytes, 2000);
+        assert_eq!(summary.total_bytes, 4500);
+        assert_eq!(summary.unpinned_track_count, 2);
+        assert_eq!(summary.pinned_track_count, 1);
+
+        assert_eq!(db.list_pinned_track_ids().unwrap(), vec![t2.id.clone()]);
+
+        // LRU order must exclude pinned entries and return oldest unpinned first (t1 then t3)
+        let lru = db.list_unpinned_cache_entries_lru().unwrap();
+        let lru_ids: Vec<TrackId> = lru.iter().map(|e| e.track_id.clone()).collect();
+        assert_eq!(lru_ids, vec![t1.id.clone(), t3.id.clone()]);
+
+        // Touching t1 makes it newest, so LRU order flips to [t3, t1]
+        assert!(db.touch_cache_entry(&t1.id).unwrap());
+        let lru_after_touch = db.list_unpinned_cache_entries_lru().unwrap();
+        let lru_ids_after: Vec<TrackId> =
+            lru_after_touch.iter().map(|e| e.track_id.clone()).collect();
+        assert_eq!(lru_ids_after, vec![t3.id.clone(), t1.id.clone()]);
+
+        // Unpin t2 and pin t3
+        assert!(db.set_cache_pinned(&t2.id, false).unwrap());
+        assert!(db.set_cache_pinned(&t3.id, true).unwrap());
+        assert_eq!(db.list_pinned_track_ids().unwrap(), vec![t3.id.clone()]);
+        let t2_after = db.get_cache_entry(&t2.id).unwrap().unwrap();
+        assert!(!t2_after.is_pinned);
+        assert!(t2_after.pinned_at.is_none());
+
+        // Delete entry
+        assert!(db.delete_cache_entry(&t1.id).unwrap());
+        assert!(!db.delete_cache_entry(&t1.id).unwrap());
+        assert!(db.get_cache_entry(&t1.id).unwrap().is_none());
+
+        let final_summary = db.get_cache_usage_summary().unwrap();
+        assert_eq!(final_summary.unpinned_bytes, 2000);
+        assert_eq!(final_summary.pinned_bytes, 1500);
+        assert_eq!(final_summary.total_bytes, 3500);
+        assert_eq!(final_summary.unpinned_track_count, 1);
+        assert_eq!(final_summary.pinned_track_count, 1);
     }
 }

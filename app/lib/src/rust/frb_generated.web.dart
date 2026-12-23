@@ -49,6 +49,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AudioDspSnapshotDto dco_decode_audio_dsp_snapshot_dto(dynamic raw);
 
   @protected
+  BackupImportSummaryDto dco_decode_backup_import_summary_dto(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
@@ -89,6 +92,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int dco_decode_box_autoadd_u_8(dynamic raw);
+
+  @protected
+  CacheStatsDto dco_decode_cache_stats_dto(dynamic raw);
 
   @protected
   EqPresetDto dco_decode_eq_preset_dto(dynamic raw);
@@ -133,6 +139,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<TrackDto> dco_decode_list_track_dto(dynamic raw);
+
+  @protected
+  NetworkPolicySnapshotDto dco_decode_network_policy_snapshot_dto(dynamic raw);
+
+  @protected
+  NetworkStateDto dco_decode_network_state_dto(dynamic raw);
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
@@ -188,6 +200,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlaylistDto dco_decode_playlist_dto(dynamic raw);
 
   @protected
+  QualityTierDto dco_decode_quality_tier_dto(dynamic raw);
+
+  @protected
   QueueSnapshotDto dco_decode_queue_snapshot_dto(dynamic raw);
 
   @protected
@@ -212,6 +227,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SourceKindDto dco_decode_source_kind_dto(dynamic raw);
+
+  @protected
+  StreamingQualityPolicyDto dco_decode_streaming_quality_policy_dto(
+    dynamic raw,
+  );
 
   @protected
   TokenHydrationEntryDto dco_decode_token_hydration_entry_dto(dynamic raw);
@@ -260,6 +280,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   AudioDspSnapshotDto sse_decode_audio_dsp_snapshot_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BackupImportSummaryDto sse_decode_backup_import_summary_dto(
     SseDeserializer deserializer,
   );
 
@@ -314,6 +339,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int sse_decode_box_autoadd_u_8(SseDeserializer deserializer);
 
   @protected
+  CacheStatsDto sse_decode_cache_stats_dto(SseDeserializer deserializer);
+
+  @protected
   EqPresetDto sse_decode_eq_preset_dto(SseDeserializer deserializer);
 
   @protected
@@ -358,6 +386,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<TrackDto> sse_decode_list_track_dto(SseDeserializer deserializer);
+
+  @protected
+  NetworkPolicySnapshotDto sse_decode_network_policy_snapshot_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  NetworkStateDto sse_decode_network_state_dto(SseDeserializer deserializer);
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
@@ -419,6 +455,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlaylistDto sse_decode_playlist_dto(SseDeserializer deserializer);
 
   @protected
+  QualityTierDto sse_decode_quality_tier_dto(SseDeserializer deserializer);
+
+  @protected
   QueueSnapshotDto sse_decode_queue_snapshot_dto(SseDeserializer deserializer);
 
   @protected
@@ -447,6 +486,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SourceKindDto sse_decode_source_kind_dto(SseDeserializer deserializer);
+
+  @protected
+  StreamingQualityPolicyDto sse_decode_streaming_quality_policy_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   TokenHydrationEntryDto sse_decode_token_hydration_entry_dto(
@@ -513,6 +557,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_backup_import_summary_dto(
+    BackupImportSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
@@ -571,6 +621,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_u_8(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_cache_stats_dto(CacheStatsDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_eq_preset_dto(EqPresetDto self, SseSerializer serializer);
@@ -637,6 +690,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_track_dto(List<TrackDto> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_network_policy_snapshot_dto(
+    NetworkPolicySnapshotDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_network_state_dto(
+    NetworkStateDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
@@ -714,6 +779,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_playlist_dto(PlaylistDto self, SseSerializer serializer);
 
   @protected
+  void sse_encode_quality_tier_dto(
+    QualityTierDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_queue_snapshot_dto(
     QueueSnapshotDto self,
     SseSerializer serializer,
@@ -751,6 +822,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_source_kind_dto(SourceKindDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_streaming_quality_policy_dto(
+    StreamingQualityPolicyDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_token_hydration_entry_dto(

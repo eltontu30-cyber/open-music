@@ -8,6 +8,7 @@ import 'models/music_models.dart';
 import 'providers/app_providers.dart';
 import 'services/audio_handler.dart';
 import 'services/engine_client.dart';
+import 'services/network_monitor.dart';
 import 'theme/app_theme.dart';
 import 'views/detail_views.dart';
 import 'views/home_view.dart';
@@ -15,6 +16,7 @@ import 'views/library_view.dart';
 import 'views/now_playing_page.dart';
 import 'views/playlists_view.dart';
 import 'views/search_view.dart';
+import 'views/settings_view.dart';
 import 'views/sources_view.dart';
 import 'widgets/ag_components.dart';
 import 'widgets/artwork_box.dart';
@@ -38,11 +40,13 @@ class OpenMusicRootApp extends StatefulWidget {
     super.key,
     required this.engine,
     this.audioHandler,
+    this.networkMonitor,
     this.initialLocation = '/home',
   });
 
   final OpenMusicEngineClient engine;
   final OpenMusicAudioHandler? audioHandler;
+  final NetworkStateMonitor? networkMonitor;
   final String initialLocation;
 
   @override
@@ -52,11 +56,17 @@ class OpenMusicRootApp extends StatefulWidget {
 class _OpenMusicRootAppState extends State<OpenMusicRootApp>
     with WidgetsBindingObserver {
   late final GoRouter _router;
+  late final NetworkStateMonitor _networkMonitor;
+  late final bool _ownsNetworkMonitor;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _ownsNetworkMonitor = widget.networkMonitor == null;
+    _networkMonitor =
+        widget.networkMonitor ?? NetworkStateMonitor(engine: widget.engine);
+    unawaited(_networkMonitor.start());
     _router = GoRouter(
       initialLocation: widget.initialLocation,
       routes: [
@@ -97,6 +107,10 @@ class _OpenMusicRootAppState extends State<OpenMusicRootApp>
         GoRoute(
           path: '/search',
           builder: (_, _) => const SearchView(),
+        ),
+        GoRoute(
+          path: '/settings',
+          builder: (_, _) => const SettingsView(),
         ),
         GoRoute(
           path: '/playlists',
@@ -166,6 +180,9 @@ class _OpenMusicRootAppState extends State<OpenMusicRootApp>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (_ownsNetworkMonitor) {
+      unawaited(_networkMonitor.dispose());
+    }
     final handler = widget.audioHandler;
     if (handler != null) {
       unawaited(handler.disposeHandler());
@@ -352,6 +369,13 @@ class _DesktopSidebar extends StatelessWidget {
                   label: '搜索',
                   selected: false,
                   onTap: () => context.push('/search'),
+                ),
+                _SidebarNavItem(
+                  icon: Icons.settings_outlined,
+                  selectedIcon: Icons.settings_rounded,
+                  label: '设置',
+                  selected: false,
+                  onTap: () => context.push('/settings'),
                 ),
                 const Padding(
                   padding: EdgeInsets.symmetric(horizontal: 16, vertical: 12),

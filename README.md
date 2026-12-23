@@ -34,5 +34,9 @@ cd app
 flutter test
 ```
 
+## Contributors
+- [@eltontu30-cyber](https://github.com/eltontu30-cyber)
+- **Gemini** (Google DeepMind)
+
 ## License
 [MIT](LICENSE)

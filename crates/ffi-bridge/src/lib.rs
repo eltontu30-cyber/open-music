@@ -4,11 +4,24 @@
 //! Designed so `flutter_rust_bridge` exposes thin wrappers over `OpenMusicApp`.
 
 pub mod api;
+pub mod backup;
+pub mod cache_ops;
 pub mod cloud;
 mod frb_generated;
+pub mod network_policy;
 mod secure_store;
 #[cfg(feature = "youtube-source")]
 pub mod youtube;
+
+pub use backup::{
+    AppBackupPayload, BackupImportSummary, BackupPlaylist, BackupPlaylistTrackRef, BackupSource,
+    BACKUP_SCHEMA_VERSION,
+};
+pub use cache_ops::{CacheStats, DEFAULT_CACHE_QUOTA_BYTES, MIN_CACHE_QUOTA_BYTES};
+pub use network_policy::{
+    NetworkPolicyManager, NetworkPolicySnapshot, NetworkState, QualityTier, StreamingQualityPolicy,
+    SETTING_STREAMING_POLICY,
+};
 
 use audio_engine::{
     builtin_eq_presets, clamp_speed, AudioDspOptions, AudioEngine, AudioError, EqPreset,
@@ -154,13 +167,13 @@ pub struct RestoredPlaybackSession {
     pub context: Option<PlaybackContext>,
 }
 
-const SETTING_RG_CONFIG: &str = "dsp.replay_gain";
-const SETTING_EQ_CONFIG: &str = "dsp.equalizer";
-const SETTING_SPEED: &str = "dsp.speed";
-const SETTING_SPEED_PER_TRACK: &str = "dsp.speed_per_track";
-const SETTING_DSP_OPTIONS: &str = "dsp.options";
-const SETTING_ACTIVE_PRESET: &str = "dsp.active_preset_id";
-const SETTING_CUSTOM_PRESETS: &str = "dsp.custom_presets";
+pub(crate) const SETTING_RG_CONFIG: &str = "dsp.replay_gain";
+pub(crate) const SETTING_EQ_CONFIG: &str = "dsp.equalizer";
+pub(crate) const SETTING_SPEED: &str = "dsp.speed";
+pub(crate) const SETTING_SPEED_PER_TRACK: &str = "dsp.speed_per_track";
+pub(crate) const SETTING_DSP_OPTIONS: &str = "dsp.options";
+pub(crate) const SETTING_ACTIVE_PRESET: &str = "dsp.active_preset_id";
+pub(crate) const SETTING_CUSTOM_PRESETS: &str = "dsp.custom_presets";
 const SESSION_PERSIST_DEBOUNCE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -168,6 +181,7 @@ pub enum AppPlaybackEvent {
     Playback(PlaybackEvent),
     QueueUpdated(QueueSnapshot),
     SpeedChanged(f32),
+    Notice { code: String, message: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +209,15 @@ struct PendingCloudMeta {
     oauth_config: source_cloud::OAuthConfig,
 }
 
+#[cfg(feature = "youtube-source")]
+#[derive(Debug, Clone)]
+struct ActiveYouTubePlayback {
+    track_id: TrackId,
+    current_quality: source_youtube::AudioQualityPreference,
+    consecutive_timeouts: u32,
+    timeout_threshold: u32,
+}
+
 #[derive(Clone)]
 pub struct OpenMusicApp {
     inner: Arc<OpenMusicAppInner>,
@@ -206,6 +229,13 @@ struct OpenMusicAppInner {
     audio: Arc<AudioEngine>,
     data_dir: PathBuf,
     cache_dir: PathBuf,
+    cache_quota_bytes: AtomicU64,
+    active_track_id: Mutex<Option<TrackId>>,
+    #[cfg(feature = "youtube-source")]
+    active_youtube: Mutex<Option<ActiveYouTubePlayback>>,
+    #[cfg(feature = "youtube-source")]
+    youtube_downgrade_in_progress: AtomicBool,
+    network_policy: Arc<network_policy::NetworkPolicyManager>,
     cache_session_seq: AtomicU64,
     queue: Mutex<PlaybackQueue>,
     last_position_ms: AtomicU64,
@@ -275,6 +305,13 @@ impl OpenMusicApp {
                 audio,
                 data_dir,
                 cache_dir,
+                cache_quota_bytes: AtomicU64::new(cache_ops::DEFAULT_CACHE_QUOTA_BYTES),
+                active_track_id: Mutex::new(None),
+                #[cfg(feature = "youtube-source")]
+                active_youtube: Mutex::new(None),
+                #[cfg(feature = "youtube-source")]
+                youtube_downgrade_in_progress: AtomicBool::new(false),
+                network_policy: Arc::new(network_policy::NetworkPolicyManager::new()),
                 cache_session_seq: AtomicU64::new(0),
                 queue: Mutex::new(PlaybackQueue::default()),
                 last_position_ms: AtomicU64::new(0),
@@ -316,8 +353,10 @@ impl OpenMusicApp {
                 }
             }));
 
-        // Hydrate persisted Phase 3A DSP settings and playback session/queue
+        // Hydrate persisted Phase 3A/3B settings, streaming policy, cache quota, and playback session/queue
         app.inner.hydrate_dsp_settings();
+        app.inner.hydrate_network_policy();
+        app.inner.hydrate_cache_quota_setting();
         if let Err(err) = app.inner.hydrate_playback_session() {
             tracing::warn!("failed to hydrate playback session on open: {err}");
         }
@@ -335,6 +374,53 @@ impl OpenMusicApp {
 
     pub fn token_provider(&self) -> &Arc<cloud::InMemoryTokenProvider> {
         &self.inner.token_provider
+    }
+
+    pub fn active_track_id(&self) -> Option<TrackId> {
+        self.inner.active_track_id.lock().clone()
+    }
+
+    #[cfg(feature = "youtube-source")]
+    pub fn active_youtube_quality(&self) -> Option<source_youtube::AudioQualityPreference> {
+        self.inner
+            .active_youtube
+            .lock()
+            .as_ref()
+            .map(|yt| yt.current_quality)
+    }
+
+    /// Record a buffering timeout / slow fetch for the active YouTube track.
+    /// Once consecutive timeouts reach the threshold (default: 2) and a lower quality tier
+    /// is available, automatically downgrades quality, re-resolves the lower-bitrate stream,
+    /// emits `AppPlaybackEvent::Notice { code: "youtube_quality_downgraded", ... }`, and
+    /// re-opens playback seeking to the current position (or `position_ms_override`).
+    #[cfg(feature = "youtube-source")]
+    pub async fn report_youtube_buffering_timeout(
+        &self,
+        position_ms_override: Option<u64>,
+    ) -> Result<Option<youtube::YouTubeDowngradeResult>, AppError> {
+        self.inner
+            .report_youtube_buffering_timeout(position_ms_override)
+            .await
+    }
+
+    /// Explicitly downgrade a YouTube track from `current_quality` to the next lower tier,
+    /// re-resolve the lower-bitrate stream, emit `youtube_quality_downgraded` notice, and
+    /// resume playback at `position_ms`.
+    #[cfg(feature = "youtube-source")]
+    pub async fn downgrade_youtube_track_at_position(
+        &self,
+        track_id: &TrackId,
+        current_quality: source_youtube::AudioQualityPreference,
+        position_ms: u64,
+    ) -> Result<Option<youtube::YouTubeDowngradeResult>, AppError> {
+        let Some(next_quality) = source_youtube::downgrade_quality(current_quality) else {
+            return Ok(None);
+        };
+        self.inner
+            .execute_youtube_downgrade(track_id, current_quality, next_quality, position_ms)
+            .await
+            .map(Some)
     }
 
     pub fn build_fs_source(
@@ -456,6 +542,7 @@ impl OpenMusicApp {
         };
 
         if stop_active {
+            self.inner.clear_active_playback_tracking();
             self.inner.audio.send_command(AudioCommand::Stop);
             let _ = self.inner.app_events_tx.send(AppPlaybackEvent::Playback(
                 PlaybackEvent::TrackChanged(None),
@@ -794,6 +881,15 @@ impl OpenMusicApp {
             .get_source(source_id)?
             .ok_or_else(|| AppError::NotFound(format!("source {source_id}")))?;
 
+        if record.kind != SourceKind::Local
+            && !self.inner.network_policy.allows_remote_metadata_scan()
+        {
+            let state = self.inner.network_policy.network_state();
+            return Err(AppError::Source(SourceError::Network(format!(
+                "remote metadata scan blocked by network policy (wifi_only_metadata_scan enabled while {state:?})"
+            ))));
+        }
+
         #[cfg(feature = "youtube-source")]
         if record.kind == SourceKind::YouTube {
             let cfg: source_youtube::YouTubeConfig =
@@ -950,7 +1046,11 @@ impl OpenMusicApp {
 
     pub fn send_audio_command(&self, cmd: AudioCommand) {
         let should_persist = match &cmd {
-            AudioCommand::Pause | AudioCommand::Stop => true,
+            AudioCommand::Pause => true,
+            AudioCommand::Stop => {
+                self.inner.clear_active_playback_tracking();
+                true
+            }
             AudioCommand::SeekMs(ms) => {
                 self.inner.last_position_ms.store(*ms, Ordering::Relaxed);
                 self.inner.restored_position_ms.store(0, Ordering::Relaxed);
@@ -1315,10 +1415,12 @@ impl OpenMusicApp {
                         .play_track_internal(&next_id, false, None)
                         .await?;
                 } else {
+                    self.inner.clear_active_playback_tracking();
                     self.inner.audio.send_command(AudioCommand::Stop);
                     self.inner.last_position_ms.store(0, Ordering::Relaxed);
                 }
             } else {
+                self.inner.clear_active_playback_tracking();
                 self.inner.audio.send_command(AudioCommand::Stop);
                 self.inner.last_position_ms.store(0, Ordering::Relaxed);
                 let _ = self.inner.app_events_tx.send(AppPlaybackEvent::Playback(
@@ -1344,6 +1446,7 @@ impl OpenMusicApp {
             q.played_indices.clear();
             QueueSnapshot::from(&*q)
         };
+        self.inner.clear_active_playback_tracking();
         self.inner.audio.send_command(AudioCommand::Stop);
         self.inner.last_position_ms.store(0, Ordering::Relaxed);
         self.inner.restored_position_ms.store(0, Ordering::Relaxed);
@@ -1438,7 +1541,21 @@ impl OpenMusicApp {
 }
 
 impl OpenMusicAppInner {
-    fn hydrate_dsp_settings(&self) {
+    fn as_app(self: &Arc<Self>) -> OpenMusicApp {
+        OpenMusicApp {
+            inner: Arc::clone(self),
+        }
+    }
+
+    fn clear_active_playback_tracking(&self) {
+        *self.active_track_id.lock() = None;
+        #[cfg(feature = "youtube-source")]
+        {
+            *self.active_youtube.lock() = None;
+        }
+    }
+
+    pub(crate) fn hydrate_dsp_settings(&self) {
         if let Ok(Some(raw)) = self.db.get_setting(SETTING_RG_CONFIG) {
             if let Ok(rg) = serde_json::from_str::<ReplayGainConfig>(&raw) {
                 self.audio.set_replay_gain_config(rg);
@@ -1464,6 +1581,26 @@ impl OpenMusicAppInner {
         if let Ok(Some(raw)) = self.db.get_setting(SETTING_DSP_OPTIONS) {
             if let Ok(opts) = serde_json::from_str::<AudioDspOptions>(&raw) {
                 self.audio.set_audio_dsp_options(opts);
+            }
+        }
+    }
+
+    pub(crate) fn hydrate_network_policy(&self) {
+        if let Ok(Some(raw)) = self
+            .db
+            .get_setting(network_policy::SETTING_STREAMING_POLICY)
+        {
+            if let Ok(policy) = serde_json::from_str::<StreamingQualityPolicy>(&raw) {
+                self.network_policy.set_policy(policy);
+            }
+        }
+    }
+
+    pub(crate) fn hydrate_cache_quota_setting(&self) {
+        if let Ok(Some(raw)) = self.db.get_setting(cache_ops::SETTING_CACHE_QUOTA_BYTES) {
+            if let Ok(bytes) = serde_json::from_str::<u64>(&raw) {
+                let clamped = bytes.max(cache_ops::MIN_CACHE_QUOTA_BYTES);
+                self.cache_quota_bytes.store(clamped, Ordering::Relaxed);
             }
         }
     }
@@ -1686,6 +1823,9 @@ impl OpenMusicAppInner {
                                 }
                                 PlaybackEvent::StateChanged(state) => {
                                     *inner.playback_state.lock() = *state;
+                                    if matches!(state, PlaybackState::Stopped) {
+                                        inner.clear_active_playback_tracking();
+                                    }
                                     if matches!(
                                         state,
                                         PlaybackState::Paused | PlaybackState::Stopped
@@ -1749,7 +1889,16 @@ impl OpenMusicAppInner {
                 let cfg: source_youtube::YouTubeConfig =
                     serde_json::from_str(&record.config_json).unwrap_or_default();
                 let yt = Arc::new(source_youtube::YouTubeSource::new(record.id.clone(), cfg)?);
-                Ok(Arc::new(youtube::YouTubeRangeSource::new(yt)))
+                let pref = youtube::quality_tier_to_youtube_preference(
+                    self.network_policy.effective_quality(),
+                );
+                Ok(Arc::new(
+                    youtube::YouTubeRangeSource::with_quality_and_policy(
+                        yt,
+                        pref,
+                        Some(self.network_policy.clone()),
+                    ),
+                ))
             }
             #[cfg(not(feature = "youtube-source"))]
             SourceKind::YouTube => Err(AppError::InvalidConfig(
@@ -1759,11 +1908,23 @@ impl OpenMusicAppInner {
     }
 
     async fn open_track_reader(
-        &self,
+        self: &Arc<Self>,
         track_id: &TrackId,
     ) -> Result<(CachedStreamReader, Track), AppError> {
-        #[cfg_attr(not(feature = "youtube-source"), allow(unused_mut))]
-        let mut track = self
+        #[cfg(feature = "youtube-source")]
+        let (reader, track, _yt_quality, _resolved_url) =
+            self.open_track_reader_with_quality(track_id, None).await?;
+        #[cfg(not(feature = "youtube-source"))]
+        let (reader, track) = self.open_track_reader_internal(track_id).await?;
+        Ok((reader, track))
+    }
+
+    #[cfg(not(feature = "youtube-source"))]
+    async fn open_track_reader_internal(
+        self: &Arc<Self>,
+        track_id: &TrackId,
+    ) -> Result<(CachedStreamReader, Track), AppError> {
+        let track = self
             .db
             .get_track(track_id)?
             .ok_or_else(|| AppError::NotFound(format!("track {track_id}")))?;
@@ -1772,23 +1933,51 @@ impl OpenMusicAppInner {
             .get_source(&track.source_id)?
             .ok_or_else(|| AppError::NotFound(format!("source {}", track.source_id)))?;
 
-        #[cfg(feature = "youtube-source")]
-        let (source, yt_range): (
-            Arc<dyn FileSystemSource>,
-            Option<Arc<youtube::YouTubeRangeSource>>,
-        ) = if record.kind == SourceKind::YouTube {
-            let cfg: source_youtube::YouTubeConfig =
-                serde_json::from_str(&record.config_json).unwrap_or_default();
-            let yt = Arc::new(source_youtube::YouTubeSource::new(record.id.clone(), cfg)?);
-            let range = Arc::new(youtube::YouTubeRangeSource::new(yt));
-            let dyn_src: Arc<dyn FileSystemSource> = range.clone();
-            (dyn_src, Some(range))
-        } else {
-            (self.build_fs_source(&record)?, None)
-        };
-        #[cfg(not(feature = "youtube-source"))]
-        let source = self.build_fs_source(&record)?;
+        // Trigger cache quota LRU eviction while protecting the track being opened
+        let _ = self.as_app().enforce_cache_quota_excluding(Some(&track.id));
 
+        let net_snap = self.network_policy.snapshot();
+        let cached_complete = self
+            .as_app()
+            .cached_complete_file_path(&track.id)
+            .filter(|p| p.is_file());
+
+        if let Some(cached_path) = cached_complete
+            .as_ref()
+            .filter(|_| self.network_policy.should_prefer_offline_cache())
+        {
+            if let (Some(parent), Some(file_name)) = (
+                cached_path.parent(),
+                cached_path.file_name().and_then(|n| n.to_str()),
+            ) {
+                let total_size = std::fs::metadata(cached_path)
+                    .map_err(CacheError::Io)?
+                    .len();
+                let local_src: Arc<dyn FileSystemSource> =
+                    Arc::new(LocalSource::new(track.source_id.clone(), parent));
+                let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
+                let cache_file = self
+                    .cache_dir
+                    .join(format!("{}-{seq}.session.cache", track.id.0));
+                let cache = ChunkedStreamCache::open(
+                    local_src,
+                    format!("/{file_name}"),
+                    total_size,
+                    cache_file,
+                    DEFAULT_CHUNK_SIZE,
+                    0,
+                )?;
+                return Ok((CachedStreamReader::new(cache, Handle::current()), track));
+            }
+        }
+
+        if record.kind != SourceKind::Local && net_snap.network_state == NetworkState::Offline {
+            return Err(AppError::Source(SourceError::Network(
+                "device is offline and track is not cached locally".into(),
+            )));
+        }
+
+        let source = self.build_fs_source(&record)?;
         let total_size = match track.file_size {
             Some(s) if s > 0 => s,
             _ => source
@@ -1798,33 +1987,27 @@ impl OpenMusicAppInner {
                 .ok_or_else(|| CacheError::UnknownLength(track.remote_key.clone()))?,
         };
 
-        #[cfg(feature = "youtube-source")]
-        if let Some(ref yt_r) = yt_range {
-            if track.rg_track_gain_db.is_none()
-                && yt_r.cached_track_gain_db(&track.remote_key).is_none()
-            {
-                let _ = source.stat(&track.remote_key).await;
-            }
-            if let Some(gain_db) = yt_r.cached_track_gain_db(&track.remote_key) {
-                track.rg_track_gain_db = Some(gain_db);
-                let _ =
-                    self.db
-                        .update_track_replay_gain(&track.id, Some(gain_db), None, None, None);
-            }
+        if record.kind != SourceKind::Local
+            && self.network_policy.should_warn_cellular_hires(total_size)
+        {
+            let size_mb = total_size as f64 / (1024.0 * 1024.0);
+            let _ = self.app_events_tx.send(AppPlaybackEvent::Notice {
+                code: "cellular_hires_warning".to_string(),
+                message: format!(
+                    "Streaming {:.1} MiB file over cellular data (threshold: {} MiB)",
+                    size_mb, net_snap.policy.cellular_hires_warning_mb
+                ),
+            });
         }
 
-        // Best-effort cleanup of stale closed cache files for this track before allocating a new session file.
-        let prefix = format!("{}-", track.id.0);
-        let legacy = format!("{}.cache", track.id.0);
-        if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name == legacy || (name.starts_with(&prefix) && name.ends_with(".cache")) {
-                        let _ = std::fs::remove_file(entry.path());
-                    }
-                }
-            }
-        }
+        let skip_delete = cached_complete.as_deref();
+        self.cleanup_stale_session_cache_files(&track.id, skip_delete);
+
+        let prefetch_chunks = if record.kind == SourceKind::Local {
+            DEFAULT_PREFETCH_CHUNKS
+        } else {
+            net_snap.recommended_prefetch_chunks as usize
+        };
         let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
         let cache_file = self.cache_dir.join(format!("{}-{seq}.cache", track.id.0));
         let cache = ChunkedStreamCache::open(
@@ -1833,9 +2016,313 @@ impl OpenMusicAppInner {
             total_size,
             cache_file,
             DEFAULT_CHUNK_SIZE,
-            DEFAULT_PREFETCH_CHUNKS,
+            prefetch_chunks,
         )?;
         Ok((CachedStreamReader::new(cache, Handle::current()), track))
+    }
+
+    #[cfg(feature = "youtube-source")]
+    async fn open_track_reader_with_quality(
+        self: &Arc<Self>,
+        track_id: &TrackId,
+        yt_quality_override: Option<source_youtube::AudioQualityPreference>,
+    ) -> Result<
+        (
+            CachedStreamReader,
+            Track,
+            Option<source_youtube::AudioQualityPreference>,
+            Option<String>,
+        ),
+        AppError,
+    > {
+        let mut track = self
+            .db
+            .get_track(track_id)?
+            .ok_or_else(|| AppError::NotFound(format!("track {track_id}")))?;
+        let record = self
+            .db
+            .get_source(&track.source_id)?
+            .ok_or_else(|| AppError::NotFound(format!("source {}", track.source_id)))?;
+
+        // Trigger cache quota LRU eviction while protecting the track being opened
+        let _ = self.as_app().enforce_cache_quota_excluding(Some(&track.id));
+
+        let net_snap = self.network_policy.snapshot();
+        let cached_complete = self
+            .as_app()
+            .cached_complete_file_path(&track.id)
+            .filter(|p| p.is_file());
+
+        if let Some(cached_path) = cached_complete
+            .as_ref()
+            .filter(|_| self.network_policy.should_prefer_offline_cache())
+        {
+            if let (Some(parent), Some(file_name)) = (
+                cached_path.parent(),
+                cached_path.file_name().and_then(|n| n.to_str()),
+            ) {
+                let total_size = std::fs::metadata(cached_path)
+                    .map_err(CacheError::Io)?
+                    .len();
+                let local_src: Arc<dyn FileSystemSource> =
+                    Arc::new(LocalSource::new(track.source_id.clone(), parent));
+                let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
+                let cache_file = self
+                    .cache_dir
+                    .join(format!("{}-{seq}.session.cache", track.id.0));
+                let cache = ChunkedStreamCache::open(
+                    local_src,
+                    format!("/{file_name}"),
+                    total_size,
+                    cache_file,
+                    DEFAULT_CHUNK_SIZE,
+                    0,
+                )?;
+                return Ok((
+                    CachedStreamReader::new(cache, Handle::current()),
+                    track,
+                    None,
+                    None,
+                ));
+            }
+        }
+
+        if record.kind != SourceKind::Local && net_snap.network_state == NetworkState::Offline {
+            return Err(AppError::Source(SourceError::Network(
+                "device is offline and track is not cached locally".into(),
+            )));
+        }
+
+        let (source, yt_range, chosen_yt_quality): (
+            Arc<dyn FileSystemSource>,
+            Option<Arc<youtube::YouTubeRangeSource>>,
+            Option<source_youtube::AudioQualityPreference>,
+        ) = if record.kind == SourceKind::YouTube {
+            let cfg: source_youtube::YouTubeConfig =
+                serde_json::from_str(&record.config_json).unwrap_or_default();
+            let yt = Arc::new(source_youtube::YouTubeSource::new(record.id.clone(), cfg)?);
+            let quality = yt_quality_override.unwrap_or_else(|| {
+                youtube::quality_tier_to_youtube_preference(net_snap.effective_quality)
+            });
+            let range = Arc::new(youtube::YouTubeRangeSource::with_quality_and_policy(
+                yt,
+                quality,
+                Some(self.network_policy.clone()),
+            ));
+            if let Ok(rt_handle) = Handle::try_current() {
+                let weak_inner = Arc::downgrade(self);
+                range.set_on_buffering_timeout(Arc::new(move |_vid, _streak| {
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    rt_handle.spawn(async move {
+                        if let Err(err) = inner.report_youtube_buffering_timeout(None).await {
+                            tracing::warn!("automatic YouTube quality downgrade failed: {err}");
+                        }
+                    });
+                }));
+            }
+            let dyn_src: Arc<dyn FileSystemSource> = range.clone();
+            (dyn_src, Some(range), Some(quality))
+        } else {
+            (self.build_fs_source(&record)?, None, None)
+        };
+
+        let total_size = match track.file_size {
+            Some(s) if s > 0 && record.kind != SourceKind::YouTube => s,
+            _ => source
+                .stat(&track.remote_key)
+                .await?
+                .size
+                .ok_or_else(|| CacheError::UnknownLength(track.remote_key.clone()))?,
+        };
+
+        let mut resolved_url = None;
+        if let Some(ref yt_r) = yt_range {
+            if yt_r.get_cached_stream(&track.remote_key).is_none() {
+                let _ = source.stat(&track.remote_key).await;
+            }
+            if let Some(stream) = yt_r.get_cached_stream(&track.remote_key) {
+                resolved_url = Some(stream.url);
+                if let Some(gain_db) = stream.rg_track_gain_db {
+                    track.rg_track_gain_db = Some(gain_db);
+                    let _ = self.db.update_track_replay_gain(
+                        &track.id,
+                        Some(gain_db),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+
+        if record.kind != SourceKind::Local
+            && self.network_policy.should_warn_cellular_hires(total_size)
+        {
+            let size_mb = total_size as f64 / (1024.0 * 1024.0);
+            let _ = self.app_events_tx.send(AppPlaybackEvent::Notice {
+                code: "cellular_hires_warning".to_string(),
+                message: format!(
+                    "Streaming {:.1} MiB file over cellular data (threshold: {} MiB)",
+                    size_mb, net_snap.policy.cellular_hires_warning_mb
+                ),
+            });
+        }
+
+        let skip_delete = cached_complete.as_deref();
+        self.cleanup_stale_session_cache_files(&track.id, skip_delete);
+
+        let prefetch_chunks = if record.kind == SourceKind::Local {
+            DEFAULT_PREFETCH_CHUNKS
+        } else {
+            net_snap.recommended_prefetch_chunks as usize
+        };
+        let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
+        let cache_file = self.cache_dir.join(format!("{}-{seq}.cache", track.id.0));
+        let cache = ChunkedStreamCache::open(
+            source,
+            track.remote_key.clone(),
+            total_size,
+            cache_file,
+            DEFAULT_CHUNK_SIZE,
+            prefetch_chunks,
+        )?;
+        Ok((
+            CachedStreamReader::new(cache, Handle::current()),
+            track,
+            chosen_yt_quality,
+            resolved_url,
+        ))
+    }
+
+    fn cleanup_stale_session_cache_files(&self, track_id: &TrackId, skip_path: Option<&Path>) {
+        let prefix = format!("{}-", track_id.0);
+        let legacy = format!("{}.cache", track_id.0);
+        if let Ok(entries) = std::fs::read_dir(&self.cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if skip_path == Some(path.as_path()) {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if name == legacy || (name.starts_with(&prefix) && name.ends_with(".cache")) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "youtube-source")]
+    async fn report_youtube_buffering_timeout(
+        self: &Arc<Self>,
+        position_ms_override: Option<u64>,
+    ) -> Result<Option<youtube::YouTubeDowngradeResult>, AppError> {
+        let decision = {
+            let mut guard = self.active_youtube.lock();
+            let Some(active) = guard.as_mut() else {
+                return Ok(None);
+            };
+            active.consecutive_timeouts = active.consecutive_timeouts.saturating_add(1);
+            if active.consecutive_timeouts < active.timeout_threshold {
+                None
+            } else if let Some(next_q) = source_youtube::downgrade_quality(active.current_quality) {
+                Some((active.track_id.clone(), active.current_quality, next_q))
+            } else {
+                None
+            }
+        };
+
+        let Some((track_id, from_quality, to_quality)) = decision else {
+            return Ok(None);
+        };
+
+        let resume_pos =
+            position_ms_override.unwrap_or_else(|| self.last_position_ms.load(Ordering::Relaxed));
+        self.execute_youtube_downgrade(&track_id, from_quality, to_quality, resume_pos)
+            .await
+            .map(Some)
+    }
+
+    #[cfg(feature = "youtube-source")]
+    fn execute_youtube_downgrade<'a>(
+        self: &'a Arc<Self>,
+        track_id: &'a TrackId,
+        from_quality: source_youtube::AudioQualityPreference,
+        to_quality: source_youtube::AudioQualityPreference,
+        resume_position_ms: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<youtube::YouTubeDowngradeResult, AppError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if self
+                .youtube_downgrade_in_progress
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(AppError::Source(SourceError::Other(
+                    "YouTube quality downgrade already in progress".into(),
+                )));
+            }
+
+            let res = async {
+                let (reader, track, _chosen, resolved_url) = self
+                    .open_track_reader_with_quality(track_id, Some(to_quality))
+                    .await?;
+                let ext = resolve_extension_hint(&track.remote_key, track.codec.as_deref());
+                let meta = TrackPlaybackMeta {
+                    track_id: track.id.clone(),
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    duration_ms: track.duration_ms,
+                    extension_hint: ext,
+                    rg_track_gain_db: track.rg_track_gain_db,
+                    rg_track_peak: track.rg_track_peak,
+                    rg_album_gain_db: track.rg_album_gain_db,
+                    rg_album_peak: track.rg_album_peak,
+                };
+
+                *self.active_track_id.lock() = Some(track.id.clone());
+                *self.active_youtube.lock() = Some(ActiveYouTubePlayback {
+                    track_id: track.id.clone(),
+                    current_quality: to_quality,
+                    consecutive_timeouts: 0,
+                    timeout_threshold: source_youtube::DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD,
+                });
+                self.last_position_ms
+                    .store(resume_position_ms, Ordering::Relaxed);
+                let _ = self.persist_position_only(Some(resume_position_ms));
+
+                self.audio
+                    .play_stream_from(reader, meta, Some(resume_position_ms))?;
+
+                let _ = self.app_events_tx.send(AppPlaybackEvent::Notice {
+                    code: "youtube_quality_downgraded".to_string(),
+                    message: format!(
+                        "YouTube audio quality downgraded from {from_quality:?} to {to_quality:?} and resumed at {resume_position_ms}ms"
+                    ),
+                });
+
+                Ok(youtube::YouTubeDowngradeResult {
+                    track_id: track.id,
+                    from_quality,
+                    to_quality,
+                    resume_position_ms,
+                    resolved_url: resolved_url.unwrap_or_default(),
+                })
+            }
+            .await;
+
+            self.youtube_downgrade_in_progress
+                .store(false, Ordering::SeqCst);
+            res
+        })
     }
 
     async fn play_track_internal(
@@ -1848,7 +2335,14 @@ impl OpenMusicAppInner {
             self.ensure_auto_advance_started(&handle);
         }
 
-        let (reader, track) = self.open_track_reader(track_id).await?;
+        #[cfg(feature = "youtube-source")]
+        let (reader, track, chosen_yt_quality) = {
+            let (r, t, q, _url) = self.open_track_reader_with_quality(track_id, None).await?;
+            (r, t, q)
+        };
+        #[cfg(not(feature = "youtube-source"))]
+        let (reader, track) = self.open_track_reader_internal(track_id).await?;
+
         let ext = resolve_extension_hint(&track.remote_key, track.codec.as_deref());
         let meta = TrackPlaybackMeta {
             track_id: track.id.clone(),
@@ -1901,6 +2395,18 @@ impl OpenMusicAppInner {
                 .app_events_tx
                 .send(AppPlaybackEvent::QueueUpdated(snap));
         }
+
+        *self.active_track_id.lock() = Some(track.id.clone());
+        #[cfg(feature = "youtube-source")]
+        {
+            *self.active_youtube.lock() = chosen_yt_quality.map(|q| ActiveYouTubePlayback {
+                track_id: track.id.clone(),
+                current_quality: q,
+                consecutive_timeouts: 0,
+                timeout_threshold: source_youtube::DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD,
+            });
+        }
+        let _ = self.as_app().enforce_cache_quota_excluding(Some(&track.id));
 
         let start_ms = start_position_ms.unwrap_or(0);
         self.last_position_ms.store(start_ms, Ordering::Relaxed);
@@ -2420,5 +2926,295 @@ mod tests {
                 .unwrap(),
             "rotated-access"
         );
+    }
+
+    #[tokio::test]
+    async fn test_wifi_only_metadata_scan_and_cellular_hires_warning_and_active_track() {
+        let data_dir = tempdir().unwrap();
+        let music_dir = tempdir().unwrap();
+        let wav = build_demo_wav();
+        std::fs::write(music_dir.path().join("local_song.wav"), &wav).unwrap();
+
+        let app = OpenMusicApp::open(data_dir.path()).unwrap();
+        let local_src = app
+            .add_local_source(
+                "Local".into(),
+                music_dir.path().to_string_lossy().into_owned(),
+            )
+            .await
+            .unwrap();
+
+        // Add a remote WebDAV source record in DB
+        let remote_src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::WebDav,
+            name: "Remote NAS".into(),
+            config_json: serde_json::json!({
+                "base_url": "http://127.0.0.1:9/dav",
+                "username": null,
+                "password": null
+            })
+            .to_string(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        app.db().upsert_source(&remote_src).unwrap();
+
+        // Cellular with default wifi_only_metadata_scan=true blocks remote scan, allows local scan
+        app.update_network_state(NetworkState::Cellular).unwrap();
+        let remote_err = app.scan_source(&remote_src.id, None).await.unwrap_err();
+        assert!(remote_err.to_string().contains("wifi_only_metadata_scan"));
+
+        let local_scan = app.scan_source(&local_src.id, None).await.unwrap();
+        assert_eq!(local_scan.updated_tracks, 1);
+
+        // Offline also blocks remote scan, allows local scan
+        app.update_network_state(NetworkState::Offline).unwrap();
+        assert!(app.scan_source(&remote_src.id, None).await.is_err());
+        assert!(app.scan_source(&local_src.id, None).await.is_ok());
+
+        // Cellular Hi-Res warning notice emitted when opening large remote track on Cellular
+        let big_track = Track {
+            id: TrackId::new(),
+            source_id: remote_src.id.clone(),
+            remote_key: "/hires_24_192.flac".into(),
+            title: "Hi-Res Symphony".into(),
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+            duration_ms: Some(300_000),
+            codec: Some("FLAC".into()),
+            sample_rate: Some(192_000),
+            bit_depth: Some(24),
+            channels: Some(2),
+            bitrate_kbps: None,
+            file_size: Some(65 * 1024 * 1024), // 65 MiB > 50 MiB default threshold
+            etag: None,
+            mtime: None,
+            artwork_hash: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        app.db().upsert_track(&big_track).unwrap();
+
+        let mut rx = app.subscribe_app_playback();
+        app.update_network_state(NetworkState::Cellular).unwrap();
+        let (_reader, _t) = app.open_track_reader(&big_track.id).await.unwrap();
+
+        let ev = rx
+            .try_recv()
+            .expect("expected cellular_hires_warning notice");
+        match ev {
+            AppPlaybackEvent::Notice { code, message } => {
+                assert_eq!(code, "cellular_hires_warning");
+                assert!(message.contains("65.0 MiB"));
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        // Offline blocks remote track open when not cached locally
+        app.update_network_state(NetworkState::Offline).unwrap();
+        let offline_err = app.open_track_reader(&big_track.id).await.err().unwrap();
+        assert!(offline_err.to_string().contains("offline"));
+
+        // Local track tracks active_track_id on play and clears on Stop
+        let local_tracks = app.list_tracks(10, 0).unwrap();
+        let local_tid = local_tracks
+            .iter()
+            .find(|t| t.source_id == local_src.id)
+            .unwrap()
+            .id
+            .clone();
+        app.play_track(&local_tid).await.unwrap();
+        assert_eq!(app.active_track_id(), Some(local_tid));
+        app.send_audio_command(AudioCommand::Stop);
+        assert_eq!(app.active_track_id(), None);
+    }
+
+    #[cfg(feature = "youtube-source")]
+    #[tokio::test]
+    async fn test_youtube_adaptive_quality_selection_and_downgrade_notice_flow() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use serde_json::json;
+
+        let wav = Arc::new(build_demo_wav());
+        let wav_high = wav.clone();
+        let wav_std = wav.clone();
+        let wav_low = wav.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_watch = base_url.clone();
+
+        let router = Router::new()
+            .route(
+                "/watch",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let base = base_for_watch.clone();
+                    let len = wav_high.len().to_string();
+                    async move {
+                        let vid = params.get("v").cloned().unwrap_or_default();
+                        let expire = Utc::now().timestamp() + 3600;
+                        let player = json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "streamingData": {
+                                "adaptiveFormats": [
+                                    {
+                                        "itag": 141,
+                                        "url": format!("{base}/cdn/{vid}_high_256.m4a?expire={expire}"),
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 256000,
+                                        "contentLength": len
+                                    },
+                                    {
+                                        "itag": 140,
+                                        "url": format!("{base}/cdn/{vid}_std_128.m4a?expire={expire}"),
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 128000,
+                                        "contentLength": len
+                                    },
+                                    {
+                                        "itag": 139,
+                                        "url": format!("{base}/cdn/{vid}_low_48.m4a?expire={expire}"),
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                                        "bitrate": 48000,
+                                        "contentLength": len
+                                    }
+                                ]
+                            }
+                        });
+                        format!("<html><script>var ytInitialPlayerResponse = {player};</script></html>")
+                    }
+                }),
+            )
+            .route(
+                "/cdn/{file}",
+                get(move |req: Request| {
+                    let data = if req.uri().path().contains("_low_") {
+                        wav_low.clone()
+                    } else {
+                        wav_std.clone()
+                    };
+                    async move {
+                        Response::builder()
+                            .status(AxumStatus::OK)
+                            .body(axum::body::Body::from((*data).clone()))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let data_dir = tempdir().unwrap();
+        let app = OpenMusicApp::open(data_dir.path()).unwrap();
+
+        let yt_src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::YouTube,
+            name: "YT ABR".into(),
+            config_json: serde_json::to_string(&source_youtube::YouTubeConfig {
+                base_url: Some(base_url),
+                user_agent: Some("OpenMusicYTTest/1.0".into()),
+            })
+            .unwrap(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        app.db().upsert_source(&yt_src).unwrap();
+
+        let yt_track = Track {
+            id: TrackId::new(),
+            source_id: yt_src.id.clone(),
+            remote_key: "yt_abr_01".into(),
+            title: "ABR Track".into(),
+            artist: Some("Artist".into()),
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+            duration_ms: Some(120_000),
+            codec: Some("WAV".into()),
+            sample_rate: None,
+            bit_depth: None,
+            channels: None,
+            bitrate_kbps: None,
+            file_size: None,
+            etag: None,
+            mtime: None,
+            artwork_hash: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        app.db().upsert_track(&yt_track).unwrap();
+
+        // On Wifi -> selects High (256k)
+        app.update_network_state(NetworkState::Wifi).unwrap();
+        app.play_track(&yt_track.id).await.unwrap();
+        assert_eq!(
+            app.active_youtube_quality(),
+            Some(source_youtube::AudioQualityPreference::High)
+        );
+
+        let mut rx = app.subscribe_app_playback();
+
+        // 1st buffering timeout does not downgrade yet
+        assert!(app
+            .report_youtube_buffering_timeout(Some(33_500))
+            .await
+            .unwrap()
+            .is_none());
+
+        // 2nd consecutive buffering timeout downgrades High -> Standard and resumes at 34_000ms
+        let downgraded = app
+            .report_youtube_buffering_timeout(Some(34_000))
+            .await
+            .unwrap()
+            .expect("2nd timeout must downgrade quality");
+        assert_eq!(
+            downgraded.from_quality,
+            source_youtube::AudioQualityPreference::High
+        );
+        assert_eq!(
+            downgraded.to_quality,
+            source_youtube::AudioQualityPreference::Standard
+        );
+        assert_eq!(downgraded.resume_position_ms, 34_000);
+        assert!(downgraded.resolved_url.contains("_std_128.m4a"));
+        assert_eq!(
+            app.active_youtube_quality(),
+            Some(source_youtube::AudioQualityPreference::Standard)
+        );
+
+        let mut saw_notice = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AppPlaybackEvent::Notice { code, message } = ev {
+                if code == "youtube_quality_downgraded" {
+                    assert!(message.contains("34000ms"));
+                    saw_notice = true;
+                }
+            }
+        }
+        assert!(saw_notice, "expected youtube_quality_downgraded Notice");
+
+        app.send_audio_command(AudioCommand::Stop);
     }
 }

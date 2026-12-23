@@ -1,24 +1,32 @@
 //! Optional YouTube `CatalogSource` bridge helpers (gated by `youtube-source`).
 //!
 //! Provides `YouTubeRangeSource` (a `FileSystemSource` adapter over `YouTubeSource`
-//! with automatic stream URL expiry detection and 403/410/404 refresh-and-retry)
-//! and `import_youtube_playlist` for persisting YouTube playlists into `LibraryDb`.
+//! with adaptive bitrate selection, EWMA throughput reporting, automatic stream URL
+//! expiry detection, 403/410/404 refresh-and-retry, and consecutive buffering timeout
+//! downgrade support) and `import_youtube_playlist` for persisting YouTube playlists
+//! into `LibraryDb`.
 
+use crate::network_policy::{NetworkPolicyManager, QualityTier};
 use chrono::Utc;
 use core_model::{
     CatalogSource, FileSystemSource, Playlist, PlaylistId, RemoteEntry, ResolvedStream,
     SourceError, SourceId, SourceKind, SourceRecord, Track, TrackId,
 };
-use parking_lot::RwLock;
-use source_youtube::{is_stream_expired, Bytes, YouTubeSource};
+use parking_lot::{Mutex, RwLock};
+use source_youtube::{
+    is_stream_expired, AdaptiveQualityController, AudioQualityPreference, Bytes, DowngradeAction,
+    YouTubeSource, DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use storage_db::{LibraryDb, StorageError};
 use thiserror::Error;
 
 const STREAM_EXPIRY_SAFETY_MARGIN_SECS: i64 = 30;
+const DEFAULT_SLOW_FETCH_THRESHOLD: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Error)]
 pub enum YouTubeBridgeError {
@@ -30,24 +38,93 @@ pub enum YouTubeBridgeError {
     InvalidConfig(String),
 }
 
+/// Summary returned when a YouTube track is automatically downgraded to a lower bitrate tier
+/// and resumed at `resume_position_ms`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YouTubeDowngradeResult {
+    pub track_id: TrackId,
+    pub from_quality: AudioQualityPreference,
+    pub to_quality: AudioQualityPreference,
+    pub resume_position_ms: u64,
+    pub resolved_url: String,
+}
+
+/// Callback invoked when a range fetch times out or exceeds the slow-fetch threshold.
+pub type BufferingTimeoutCallback = Arc<dyn Fn(String, u32) + Send + Sync>;
+
+/// Map an effective `QualityTier` from `NetworkPolicyManager` to a YouTube
+/// `AudioQualityPreference`.
+pub fn quality_tier_to_youtube_preference(tier: QualityTier) -> AudioQualityPreference {
+    match tier {
+        QualityTier::Lossless | QualityTier::High => AudioQualityPreference::High,
+        QualityTier::Standard | QualityTier::Auto => AudioQualityPreference::Standard,
+        QualityTier::Low => AudioQualityPreference::Low,
+    }
+}
+
 /// `FileSystemSource` adapter over a `YouTubeSource` (`CatalogSource`) with
-/// per-video `ResolvedStream` caching, proactive expiration refresh, and
-/// transparent 403/410/404 retry.
+/// quality-aware `ResolvedStream` caching, proactive expiration refresh,
+/// transparent 403/410/404 retry, EWMA throughput reporting, and consecutive
+/// buffering timeout tracking for adaptive downgrade.
 pub struct YouTubeRangeSource {
     youtube: Arc<YouTubeSource>,
     cache: RwLock<HashMap<String, ResolvedStream>>,
+    adaptive: Mutex<AdaptiveQualityController>,
+    network_policy: Option<Arc<NetworkPolicyManager>>,
+    slow_fetch_threshold: RwLock<Duration>,
+    on_buffering_timeout: RwLock<Option<BufferingTimeoutCallback>>,
 }
 
 impl YouTubeRangeSource {
     pub fn new(youtube: Arc<YouTubeSource>) -> Self {
+        Self::with_quality_and_policy(youtube, AudioQualityPreference::High, None)
+    }
+
+    pub fn with_quality(youtube: Arc<YouTubeSource>, quality: AudioQualityPreference) -> Self {
+        Self::with_quality_and_policy(youtube, quality, None)
+    }
+
+    pub fn with_quality_and_policy(
+        youtube: Arc<YouTubeSource>,
+        quality: AudioQualityPreference,
+        network_policy: Option<Arc<NetworkPolicyManager>>,
+    ) -> Self {
         Self {
             youtube,
             cache: RwLock::new(HashMap::new()),
+            adaptive: Mutex::new(AdaptiveQualityController::with_threshold(
+                quality,
+                DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD,
+            )),
+            network_policy,
+            slow_fetch_threshold: RwLock::new(DEFAULT_SLOW_FETCH_THRESHOLD),
+            on_buffering_timeout: RwLock::new(None),
         }
     }
 
     pub fn youtube(&self) -> &Arc<YouTubeSource> {
         &self.youtube
+    }
+
+    pub fn current_quality(&self) -> AudioQualityPreference {
+        self.adaptive.lock().current_quality()
+    }
+
+    pub fn set_quality(&self, quality: AudioQualityPreference) {
+        self.adaptive.lock().set_quality(quality);
+        self.cache.write().clear();
+    }
+
+    pub fn consecutive_timeouts(&self) -> u32 {
+        self.adaptive.lock().consecutive_timeouts()
+    }
+
+    pub fn set_slow_fetch_threshold(&self, threshold: Duration) {
+        *self.slow_fetch_threshold.write() = threshold;
+    }
+
+    pub fn set_on_buffering_timeout(&self, callback: BufferingTimeoutCallback) {
+        *self.on_buffering_timeout.write() = Some(callback);
     }
 
     pub fn get_cached_stream(&self, video_id: &str) -> Option<ResolvedStream> {
@@ -65,6 +142,69 @@ impl YouTubeRangeSource {
             .and_then(|s| s.rg_track_gain_db)
     }
 
+    /// Record a buffering timeout / slow fetch and, if the threshold is reached and a lower
+    /// tier exists, re-resolve the lower-bitrate stream and update the internal stream cache.
+    pub async fn handle_buffering_timeout(
+        &self,
+        video_id: &str,
+        current_position_ms: u64,
+    ) -> Result<Option<DowngradeAction>, SourceError> {
+        let key = normalize_video_key(video_id);
+        let candidate = {
+            let mut ctrl = self.adaptive.lock();
+            let next_count = ctrl.consecutive_timeouts().saturating_add(1);
+            if next_count < ctrl.timeout_threshold() {
+                let _ = ctrl.record_timeout();
+                None
+            } else {
+                let from = ctrl.current_quality();
+                source_youtube::downgrade_quality(from).map(|to| (from, to))
+            }
+        };
+
+        let Some((from_quality, to_quality)) = candidate else {
+            return Ok(None);
+        };
+
+        let stream = self
+            .youtube
+            .resolve_stream_with_quality(key, to_quality)
+            .await?;
+        self.adaptive.lock().set_quality(to_quality);
+        self.cache.write().insert(key.to_string(), stream.clone());
+
+        Ok(Some(DowngradeAction {
+            from_quality,
+            to_quality,
+            resume_position_ms: current_position_ms,
+            stream,
+        }))
+    }
+
+    fn note_fetch_outcome(&self, video_id: &str, is_slow_or_timeout: bool) {
+        let streak = {
+            let mut ctrl = self.adaptive.lock();
+            if is_slow_or_timeout {
+                let next = ctrl.consecutive_timeouts().saturating_add(1);
+                // Keep controller count synchronized without mutating quality here;
+                // actual downgrade + seek is coordinated by the callback / OpenMusicApp.
+                if next < ctrl.timeout_threshold() {
+                    let _ = ctrl.record_timeout();
+                }
+                next
+            } else {
+                ctrl.record_success();
+                0
+            }
+        };
+
+        if is_slow_or_timeout {
+            if let Some(cb) = self.on_buffering_timeout.read().clone() {
+                cb(video_id.to_string(), streak);
+            }
+        }
+    }
+
     async fn get_or_refresh_stream(
         &self,
         video_id: &str,
@@ -78,7 +218,11 @@ impl YouTubeRangeSource {
             }
         }
 
-        let resolved = self.youtube.resolve_stream(video_id).await?;
+        let quality = self.current_quality();
+        let resolved = self
+            .youtube
+            .resolve_stream_with_quality(video_id, quality)
+            .await?;
         self.cache
             .write()
             .insert(video_id.to_string(), resolved.clone());
@@ -191,8 +335,9 @@ impl FileSystemSource for YouTubeRangeSource {
             }
             let video_id = normalize_video_key(path);
             let stream = self.get_or_refresh_stream(video_id, false).await?;
+            let started = Instant::now();
 
-            match self.youtube.fetch_stream_range(&stream, offset, len).await {
+            let result = match self.youtube.fetch_stream_range(&stream, offset, len).await {
                 Ok(bytes) => Ok(bytes),
                 Err(err) if is_refreshable_http_error(&err) => {
                     let refreshed = self.get_or_refresh_stream(video_id, true).await?;
@@ -201,6 +346,25 @@ impl FileSystemSource for YouTubeRangeSource {
                         .await
                 }
                 Err(err) => Err(err),
+            };
+
+            let elapsed = started.elapsed();
+            match result {
+                Ok(bytes) => {
+                    if let Some(ref policy) = self.network_policy {
+                        policy.record_throughput(bytes.len() as u64, elapsed);
+                    }
+                    let slow_threshold = *self.slow_fetch_threshold.read();
+                    let is_slow = !slow_threshold.is_zero() && elapsed >= slow_threshold;
+                    self.note_fetch_outcome(video_id, is_slow);
+                    Ok(bytes)
+                }
+                Err(err) => {
+                    if matches!(err, SourceError::Network(_) | SourceError::Io(_)) {
+                        self.note_fetch_outcome(video_id, true);
+                    }
+                    Err(err)
+                }
             }
         })
     }

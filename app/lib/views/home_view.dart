@@ -194,6 +194,15 @@ class HomeView extends ConsumerWidget {
                           }
                         },
                       ),
+                      IconButton(
+                        key: const Key('home_settings_button'),
+                        tooltip: '设置',
+                        icon: const Icon(
+                          Icons.settings_outlined,
+                          color: AppColors.textPrimary,
+                        ),
+                        onPressed: () => context.push('/settings'),
+                      ),
                     ],
                   ),
                 ),

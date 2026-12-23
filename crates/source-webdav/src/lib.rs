@@ -185,6 +185,92 @@ impl WebDavSource {
 
         parse_multistatus(&xml, |href| self.href_to_logical_path(href))
     }
+
+    async fn ensure_parent_collections(&self, logical_path: &str) {
+        let rel = logical_path.trim_start_matches('/');
+        let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() <= 1 {
+            return;
+        }
+        let Ok(mkcol) = Method::from_bytes(b"MKCOL") else {
+            return;
+        };
+        let mut prefix = String::new();
+        for dir in &parts[..parts.len() - 1] {
+            prefix.push('/');
+            prefix.push_str(dir);
+            if let Ok(url) = self.build_url(&prefix) {
+                let _ = self
+                    .apply_auth(self.client.request(mkcol.clone(), url))
+                    .send()
+                    .await;
+            }
+        }
+    }
+
+    /// Upload raw bytes to `path` via HTTP PUT (best-effort MKCOL for parent collections).
+    pub async fn put_bytes(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<(), SourceError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "/" {
+            return Err(SourceError::InvalidConfig(
+                "WebDAV PUT path must specify a file path".into(),
+            ));
+        }
+        self.ensure_parent_collections(trimmed).await;
+        let url = self.build_url(trimmed)?;
+        let ct = content_type.unwrap_or("application/octet-stream");
+        let resp = self
+            .apply_auth(self.client.put(url))
+            .header("Content-Type", ct)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        match resp.status() {
+            s if s.is_success() => Ok(()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                Err(SourceError::Auth(format!("HTTP {}", resp.status())))
+            }
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
+                Err(SourceError::NotFound(trimmed.to_string()))
+            }
+            s => Err(SourceError::Network(format!("PUT failed: HTTP {s}"))),
+        }
+    }
+
+    /// Download the complete content of `path` via HTTP GET.
+    pub async fn get_bytes(&self, path: &str) -> Result<Bytes, SourceError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == "/" {
+            return Err(SourceError::InvalidConfig(
+                "WebDAV GET path must specify a file path".into(),
+            ));
+        }
+        let url = self.build_url(trimmed)?;
+        let resp = self
+            .apply_auth(self.client.get(url))
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        match resp.status() {
+            s if s.is_success() => resp
+                .bytes()
+                .await
+                .map_err(|e| SourceError::Network(e.to_string())),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                Err(SourceError::Auth(format!("HTTP {}", resp.status())))
+            }
+            StatusCode::NOT_FOUND => Err(SourceError::NotFound(trimmed.to_string())),
+            s => Err(SourceError::Network(format!("GET failed: HTTP {s}"))),
+        }
+    }
 }
 
 #[async_trait]
@@ -503,5 +589,96 @@ mod tests {
 
         let chunk = src.read_range("/01 Demo.flac", 100, 256).await.unwrap();
         assert_eq!(&chunk[..], &flac_bytes[100..356]);
+    }
+
+    #[tokio::test]
+    async fn test_webdav_put_and_get_bytes_with_basic_auth() {
+        use axum::body::to_bytes;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let store_clone = store.clone();
+        // base64("alice:s3cret") == "YWxpY2U6czNjcmV0"
+        let expected_auth = "Basic YWxpY2U6czNjcmV0";
+
+        let app = Router::new().fallback(move |req: Request| {
+            let store = store_clone.clone();
+            async move {
+                let auth_ok = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected_auth);
+                if !auth_ok {
+                    return Response::builder()
+                        .status(AxumStatus::UNAUTHORIZED)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+
+                let method = req.method().as_str().to_string();
+                let path = req.uri().path().to_string();
+                match method.as_str() {
+                    "MKCOL" => Response::builder()
+                        .status(AxumStatus::CREATED)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                    "PUT" => {
+                        let body = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                        store.lock().unwrap().insert(path, body.to_vec());
+                        Response::builder()
+                            .status(AxumStatus::CREATED)
+                            .body(axum::body::Body::empty())
+                            .unwrap()
+                    }
+                    "GET" => {
+                        if let Some(bytes) = store.lock().unwrap().get(&path).cloned() {
+                            Response::builder()
+                                .status(AxumStatus::OK)
+                                .header("Content-Type", "application/json")
+                                .body(axum::body::Body::from(bytes))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(AxumStatus::NOT_FOUND)
+                                .body(axum::body::Body::empty())
+                                .unwrap()
+                        }
+                    }
+                    _ => Response::builder()
+                        .status(AxumStatus::METHOD_NOT_ALLOWED)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                }
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let src = WebDavSource::new(
+            SourceId::new(),
+            WebDavConfig {
+                base_url: format!("http://{addr}/dav"),
+                username: Some("alice".into()),
+                password: Some("s3cret".into()),
+            },
+        )
+        .unwrap();
+
+        let payload = br#"{"version":1,"settings":{"dsp.speed":1.25}}"#;
+        src.put_bytes("/backups/openmusic.json", payload, Some("application/json"))
+            .await
+            .unwrap();
+
+        let fetched = src.get_bytes("/backups/openmusic.json").await.unwrap();
+        assert_eq!(&fetched[..], payload);
+
+        let missing = src.get_bytes("/backups/missing.json").await.unwrap_err();
+        assert!(matches!(missing, SourceError::NotFound(_)));
     }
 }
