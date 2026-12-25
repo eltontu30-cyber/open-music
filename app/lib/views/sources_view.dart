@@ -75,18 +75,20 @@ class SourcesView extends ConsumerWidget {
         final activeScan = engine.activeScan;
         final sources = engine.sources;
         final trackTotal = engine.tracks.length;
+        final topInset = MediaQuery.paddingOf(context).top;
 
-        return CustomScrollView(
-          slivers: [
-            // Header
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  hPad,
-                  isWide ? 18 : 10,
-                  hPad,
-                  12,
-                ),
+        return AgTopSafeScrollFrame(
+          child: CustomScrollView(
+            slivers: [
+              // Header
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    hPad,
+                    topInset + (isWide ? 18 : 8),
+                    hPad,
+                    12,
+                  ),
                 child: Row(
                   children: [
                     Expanded(
@@ -214,7 +216,17 @@ class SourcesView extends ConsumerWidget {
                           }
                         }
                       },
-                      onDelete: () => engine.deleteSource(src.id),
+                      onDelete: () async {
+                        final confirmed = await showConfirmDeleteDialog(
+                          context,
+                          title: '删除音源',
+                          message:
+                              '确定要删除音源「${src.name}」吗？这将移除该音源下已索引的 ${src.trackCount} 首曲目记录（不会删除原始音频文件）。',
+                        );
+                        if (confirmed) {
+                          await engine.deleteSource(src.id);
+                        }
+                      },
                     );
                   },
                 ),
@@ -258,7 +270,8 @@ class SourcesView extends ConsumerWidget {
                 ),
               ),
             ),
-          ],
+            ],
+          ),
         );
       },
     );

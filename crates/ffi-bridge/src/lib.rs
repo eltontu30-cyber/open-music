@@ -1002,6 +1002,32 @@ impl OpenMusicApp {
         Ok(self.inner.db.delete_playlist(playlist_id)?)
     }
 
+    pub fn update_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        name: String,
+        description: Option<String>,
+    ) -> Result<Playlist, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidConfig(
+                "playlist name cannot be empty".into(),
+            ));
+        }
+        let cleaned_desc = description.and_then(|d| {
+            let t = d.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+        self.inner
+            .db
+            .update_playlist(playlist_id, trimmed, cleaned_desc.as_deref())?
+            .ok_or_else(|| AppError::NotFound(format!("playlist {}", playlist_id.0)))
+    }
+
     pub fn list_playlist_tracks(&self, playlist_id: &PlaylistId) -> Result<Vec<Track>, AppError> {
         Ok(self.inner.db.list_playlist_tracks(playlist_id)?)
     }
@@ -1014,6 +1040,17 @@ impl OpenMusicApp {
         Ok(self.inner.db.add_track_to_playlist(playlist_id, track_id)?)
     }
 
+    pub fn add_tracks_to_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        track_ids: &[TrackId],
+    ) -> Result<usize, AppError> {
+        Ok(self
+            .inner
+            .db
+            .add_tracks_to_playlist(playlist_id, track_ids)?)
+    }
+
     pub fn remove_track_from_playlist(
         &self,
         playlist_id: &PlaylistId,
@@ -1023,6 +1060,28 @@ impl OpenMusicApp {
             .inner
             .db
             .remove_track_from_playlist(playlist_id, position)?)
+    }
+
+    pub fn remove_tracks_from_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        positions: &[i64],
+    ) -> Result<usize, AppError> {
+        Ok(self
+            .inner
+            .db
+            .remove_tracks_from_playlist(playlist_id, positions)?)
+    }
+
+    pub fn reorder_playlist_tracks(
+        &self,
+        playlist_id: &PlaylistId,
+        track_ids: &[TrackId],
+    ) -> Result<(), AppError> {
+        Ok(self
+            .inner
+            .db
+            .replace_playlist_tracks(playlist_id, track_ids)?)
     }
 
     pub fn artwork_file_path(&self, artwork_hash: &str) -> Option<PathBuf> {

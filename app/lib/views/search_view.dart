@@ -85,11 +85,11 @@ class _SearchViewState extends ConsumerState<SearchView> {
   @override
   Widget build(BuildContext context) {
     final engine = ref.watch(engineClientProvider);
+    final topInset = MediaQuery.paddingOf(context).top;
 
     return Scaffold(
       backgroundColor: AppColors.canvas,
-      body: SafeArea(
-        bottom: false,
+      body: AgTopSafeScrollFrame(
         child: ListenableBuilder(
           listenable: engine,
           builder: (context, _) {
@@ -137,7 +137,7 @@ class _SearchViewState extends ConsumerState<SearchView> {
               children: [
                 // Top Search Bar
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(6, 8, 14, 6),
+                  padding: EdgeInsets.fromLTRB(6, topInset + 8, 14, 6),
                   child: Row(
                     children: [
                       IconButton(

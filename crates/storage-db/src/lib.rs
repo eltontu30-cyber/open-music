@@ -4,6 +4,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use core_model::{Playlist, PlaylistId, SourceId, SourceKind, SourceRecord, Track, TrackId};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -561,7 +562,7 @@ impl LibraryDb {
                     rg_track_gain_db, rg_track_peak, rg_album_gain_db, rg_album_peak,
                     created_at, updated_at
              FROM tracks
-             ORDER BY COALESCE(album_artist, artist, ''), COALESCE(album, ''), COALESCE(disc_no, 0), COALESCE(track_no, 0), title
+             ORDER BY COALESCE(album_artist, artist, ''), COALESCE(album, ''), COALESCE(disc_no, 0), COALESCE(track_no, 0), title, id
              LIMIT ?1 OFFSET ?2",
         )?;
         let rows = stmt.query_map(params![limit, offset], row_to_track)?;
@@ -686,6 +687,49 @@ impl LibraryDb {
         Ok(())
     }
 
+    /// Updates a playlist's name and description atomically, returning the
+    /// updated record if the playlist exists.
+    pub fn update_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<Option<Playlist>, StorageError> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE playlists SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
+            params![name, description, now_str, playlist_id.0],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let playlist = conn
+            .query_row(
+                "SELECT id, name, description, source_id, external_id, artwork_hash, created_at, updated_at
+                 FROM playlists WHERE id = ?1",
+                params![playlist_id.0],
+                |row| {
+                    let sid: Option<String> = row.get(3)?;
+                    let created_str: String = row.get(6)?;
+                    let updated_str: String = row.get(7)?;
+                    Ok(Playlist {
+                        id: PlaylistId(row.get(0)?),
+                        name: row.get(1)?,
+                        description: row.get(2)?,
+                        source_id: sid.map(SourceId),
+                        external_id: row.get(4)?,
+                        artwork_hash: row.get(5)?,
+                        created_at: parse_dt(&created_str),
+                        updated_at: parse_dt(&updated_str),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(playlist)
+    }
+
     pub fn replace_playlist_tracks(
         &self,
         playlist_id: &PlaylistId,
@@ -707,6 +751,10 @@ impl LibraryDb {
                 stmt.execute(params![playlist_id.0, track_id.0, pos as i64, now])?;
             }
         }
+        tx.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![now, playlist_id.0],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -730,6 +778,64 @@ impl LibraryDb {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically appends multiple tracks to a playlist in a single SQLite
+    /// transaction, skipping tracks already present in the playlist (and
+    /// duplicates within `track_ids`). Returns the number of newly inserted rows.
+    pub fn add_tracks_to_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        track_ids: &[TrackId],
+    ) -> Result<usize, StorageError> {
+        if track_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let mut existing: HashSet<String> = {
+            let mut stmt =
+                tx.prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?1")?;
+            let rows = stmt.query_map(params![playlist_id.0], |row| row.get::<_, String>(0))?;
+            let mut set = HashSet::new();
+            for r in rows {
+                set.insert(r?);
+            }
+            set
+        };
+
+        let mut next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id.0],
+            |row| row.get(0),
+        )?;
+
+        let now = Utc::now().to_rfc3339();
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for track_id in track_ids {
+                if existing.insert(track_id.0.clone()) {
+                    stmt.execute(params![playlist_id.0, track_id.0, next_pos, now])?;
+                    next_pos += 1;
+                    inserted += 1;
+                }
+            }
+        }
+
+        if inserted > 0 {
+            tx.execute(
+                "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                params![now, playlist_id.0],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(inserted)
     }
 
     pub fn remove_track_from_playlist(
@@ -780,6 +886,76 @@ impl LibraryDb {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically removes multiple track positions from a playlist in a single
+    /// SQLite transaction and compacts remaining positions to `0..N-1`.
+    pub fn remove_tracks_from_playlist(
+        &self,
+        playlist_id: &PlaylistId,
+        positions: &[i64],
+    ) -> Result<usize, StorageError> {
+        if positions.is_empty() {
+            return Ok(0);
+        }
+        let remove_set: HashSet<i64> = positions.iter().copied().collect();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let all_rows: Vec<(i64, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT position, track_id, added_at FROM playlist_tracks
+                 WHERE playlist_id = ?1
+                 ORDER BY position ASC",
+            )?;
+            let rows = stmt.query_map(params![playlist_id.0], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut items = Vec::new();
+            for r in rows {
+                items.push(r?);
+            }
+            items
+        };
+
+        let mut remaining = Vec::with_capacity(all_rows.len());
+        let mut removed = 0usize;
+        for (pos, track_id, added_at) in all_rows {
+            if remove_set.contains(&pos) {
+                removed += 1;
+            } else {
+                remaining.push((track_id, added_at));
+            }
+        }
+
+        if removed == 0 {
+            return Ok(0);
+        }
+
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id.0],
+        )?;
+        {
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (new_pos, (track_id, added_at)) in remaining.into_iter().enumerate() {
+                insert_stmt.execute(params![playlist_id.0, track_id, new_pos as i64, added_at])?;
+            }
+        }
+
+        tx.execute(
+            "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), playlist_id.0],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn list_playlist_tracks(
@@ -1985,5 +2161,150 @@ mod tests {
         assert_eq!(final_summary.total_bytes, 3500);
         assert_eq!(final_summary.unpinned_track_count, 1);
         assert_eq!(final_summary.pinned_track_count, 1);
+    }
+
+    #[test]
+    fn test_add_tracks_to_playlist_atomic_dedup() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        let src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::Local,
+            name: "Playlist Src".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        db.upsert_source(&src).unwrap();
+
+        let t1 = make_test_track(&src.id, "/01.flac", "One");
+        let t2 = make_test_track(&src.id, "/02.flac", "Two");
+        let t3 = make_test_track(&src.id, "/03.flac", "Three");
+        db.upsert_tracks_batch(&[t1.clone(), t2.clone(), t3.clone()])
+            .unwrap();
+
+        let now = Utc::now();
+        let pl = Playlist {
+            id: PlaylistId::new(),
+            name: "Batch Mix".into(),
+            description: None,
+            source_id: None,
+            external_id: None,
+            artwork_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_playlist(&pl).unwrap();
+
+        // Empty batch is a no-op
+        assert_eq!(db.add_tracks_to_playlist(&pl.id, &[]).unwrap(), 0);
+
+        // Seed t1 first
+        db.add_track_to_playlist(&pl.id, &t1.id).unwrap();
+
+        // Batch includes already-existing t1, duplicate t2, and new t3
+        let inserted = db
+            .add_tracks_to_playlist(
+                &pl.id,
+                &[t1.id.clone(), t2.id.clone(), t2.id.clone(), t3.id.clone()],
+            )
+            .unwrap();
+        assert_eq!(inserted, 2);
+
+        let listed = db.list_playlist_tracks(&pl.id).unwrap();
+        let listed_ids: Vec<TrackId> = listed.into_iter().map(|t| t.id).collect();
+        assert_eq!(
+            listed_ids,
+            vec![t1.id.clone(), t2.id.clone(), t3.id.clone()]
+        );
+
+        // Re-adding all existing tracks inserts 0
+        let inserted_again = db
+            .add_tracks_to_playlist(&pl.id, &[t1.id, t2.id, t3.id])
+            .unwrap();
+        assert_eq!(inserted_again, 0);
+    }
+
+    #[test]
+    fn test_playlist_update_batch_remove_and_deterministic_pagination() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        let src = SourceRecord {
+            id: SourceId::new(),
+            kind: SourceKind::Local,
+            name: "Edit Src".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        };
+        db.upsert_source(&src).unwrap();
+
+        // Create 5 tracks (including two sharing the exact same title) to test deterministic pagination.
+        let t1 = make_test_track(&src.id, "/01.flac", "Same Title");
+        let t2 = make_test_track(&src.id, "/02.flac", "Same Title");
+        let t3 = make_test_track(&src.id, "/03.flac", "Gamma");
+        let t4 = make_test_track(&src.id, "/04.flac", "Delta");
+        let t5 = make_test_track(&src.id, "/05.flac", "Epsilon");
+        db.upsert_tracks_batch(&[t1.clone(), t2.clone(), t3.clone(), t4.clone(), t5.clone()])
+            .unwrap();
+
+        let p1 = db.list_tracks(2, 0).unwrap();
+        let p2 = db.list_tracks(2, 2).unwrap();
+        let p3 = db.list_tracks(2, 4).unwrap();
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p2.len(), 2);
+        assert_eq!(p3.len(), 1);
+        let paginated_ids: HashSet<TrackId> =
+            p1.into_iter().chain(p2).chain(p3).map(|t| t.id).collect();
+        assert_eq!(paginated_ids.len(), 5);
+
+        // Playlist rename & description update
+        let now = Utc::now();
+        let pl = Playlist {
+            id: PlaylistId::new(),
+            name: "Original".into(),
+            description: Some("Old desc".into()),
+            source_id: None,
+            external_id: None,
+            artwork_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_playlist(&pl).unwrap();
+
+        let updated = db
+            .update_playlist(&pl.id, "Renamed Mix", Some("New desc"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.name, "Renamed Mix");
+        assert_eq!(updated.description.as_deref(), Some("New desc"));
+        assert!(db
+            .update_playlist(&PlaylistId::new(), "Ghost", None)
+            .unwrap()
+            .is_none());
+
+        // Batch add 4 tracks, reorder, then batch remove indices 0 and 2
+        db.add_tracks_to_playlist(
+            &pl.id,
+            &[t1.id.clone(), t2.id.clone(), t3.id.clone(), t4.id.clone()],
+        )
+        .unwrap();
+        db.replace_playlist_tracks(
+            &pl.id,
+            &[t4.id.clone(), t3.id.clone(), t2.id.clone(), t1.id.clone()],
+        )
+        .unwrap();
+        let removed = db.remove_tracks_from_playlist(&pl.id, &[0, 2, 99]).unwrap();
+        assert_eq!(removed, 2);
+
+        let remaining: Vec<TrackId> = db
+            .list_playlist_tracks(&pl.id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(remaining, vec![t3.id, t1.id]);
     }
 }

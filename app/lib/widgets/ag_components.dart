@@ -240,6 +240,176 @@ class AgGlassSurface extends StatelessWidget {
   }
 }
 
+/// Edge-to-edge wrapper that paints a smooth, scroll-aware frosted scrim over
+/// the iOS status bar / Dynamic Island region so content glides gracefully
+/// beneath the island instead of hard-clipping at a sharp seam.
+///
+/// At rest (`scrollOffset == 0`), the scrim is completely transparent so top
+/// ambient gradients extend seamlessly behind the Dynamic Island.
+class AgTopSafeScrollFrame extends StatefulWidget {
+  const AgTopSafeScrollFrame({
+    super.key,
+    required this.child,
+    this.resetKey,
+    this.transitionDistance = 48.0,
+    this.fadeExtent = 20.0,
+    this.scrimColor = AppColors.canvas,
+  });
+
+  final Widget child;
+
+  /// Optional value whose changes reset the scroll scrim back to `0` (e.g.
+  /// switching Library category pills).
+  final Object? resetKey;
+
+  /// Scroll distance (in logical px) over which the Dynamic Island scrim
+  /// interpolates from transparent to frosted obsidian.
+  final double transitionDistance;
+
+  /// Soft feathering height below `MediaQuery.paddingOf(context).top`.
+  final double fadeExtent;
+
+  final Color scrimColor;
+
+  @override
+  State<AgTopSafeScrollFrame> createState() => _AgTopSafeScrollFrameState();
+}
+
+class _AgTopSafeScrollFrameState extends State<AgTopSafeScrollFrame> {
+  final ValueNotifier<double> _scrollOffset = ValueNotifier<double>(0.0);
+
+  @override
+  void didUpdateWidget(covariant AgTopSafeScrollFrame oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.resetKey != widget.resetKey && _scrollOffset.value != 0.0) {
+      _scrollOffset.value = 0.0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollOffset.dispose();
+    super.dispose();
+  }
+
+  bool _onScrollNotification(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    final next = notification.metrics.pixels.clamp(0.0, 200.0);
+    if ((next - _scrollOffset.value).abs() >= 0.5 ||
+        (next == 0.0 && _scrollOffset.value != 0.0)) {
+      _scrollOffset.value = next;
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final topInset = MediaQuery.paddingOf(context).top;
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onScrollNotification,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          widget.child,
+          if (topInset > 0)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: ValueListenableBuilder<double>(
+                  valueListenable: _scrollOffset,
+                  builder: (_, offset, _) => AgDynamicIslandStatusScrim(
+                    topInset: topInset,
+                    scrollOffset: offset,
+                    transitionDistance: widget.transitionDistance,
+                    fadeExtent: widget.fadeExtent,
+                    scrimColor: widget.scrimColor,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Visual status-bar & Dynamic Island transition overlay driven by [scrollOffset].
+class AgDynamicIslandStatusScrim extends StatelessWidget {
+  const AgDynamicIslandStatusScrim({
+    super.key,
+    required this.topInset,
+    required this.scrollOffset,
+    this.transitionDistance = 48.0,
+    this.fadeExtent = 20.0,
+    this.scrimColor = AppColors.canvas,
+  });
+
+  final double topInset;
+  final double scrollOffset;
+  final double transitionDistance;
+  final double fadeExtent;
+  final Color scrimColor;
+
+  @override
+  Widget build(BuildContext context) {
+    if (topInset <= 0) return const SizedBox.shrink();
+    final rawT = transitionDistance <= 0
+        ? 1.0
+        : (scrollOffset / transitionDistance).clamp(0.0, 1.0);
+    final t = Curves.easeOut.transform(rawT);
+    if (t <= 0.005) {
+      return SizedBox(height: topInset + fadeExtent);
+    }
+
+    final totalHeight = topInset + fadeExtent;
+    final blurHeight = topInset + (fadeExtent * 0.35);
+    final sigma = 18.0 * t;
+
+    return SizedBox(
+      height: totalHeight,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: blurHeight,
+            child: ClipRect(
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+                child: ColoredBox(
+                  color: scrimColor.withValues(alpha: 0.42 * t),
+                ),
+              ),
+            ),
+          ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: [
+                  0.0,
+                  (topInset / totalHeight).clamp(0.0, 0.95),
+                  1.0,
+                ],
+                colors: [
+                  scrimColor.withValues(alpha: 0.88 * t),
+                  scrimColor.withValues(alpha: 0.64 * t),
+                  scrimColor.withValues(alpha: 0.0),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// Sleek YouTube Music × Antigravity filter pill.
 class AgFilterPill extends StatelessWidget {
   const AgFilterPill({
@@ -518,8 +688,11 @@ class AgTrackTile extends StatelessWidget {
     required this.track,
     required this.engine,
     required this.onTap,
+    this.onLongPress,
     this.isCurrent = false,
     this.isPlaying = false,
+    this.selectionMode = false,
+    this.isSelected = false,
     this.trackIndex,
     this.playlistExternalId,
     this.onRemove,
@@ -529,8 +702,11 @@ class AgTrackTile extends StatelessWidget {
   final MusicTrack track;
   final OpenMusicEngineClient engine;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final bool isCurrent;
   final bool isPlaying;
+  final bool selectionMode;
+  final bool isSelected;
   final int? trackIndex;
   final String? playlistExternalId;
   final VoidCallback? onRemove;
@@ -547,9 +723,12 @@ class AgTrackTile extends StatelessWidget {
     final durText = track.formattedDuration;
 
     return Material(
-      color: isCurrent ? AppColors.accentSoft : Colors.transparent,
+      color: (selectionMode && isSelected) || (!selectionMode && isCurrent)
+          ? AppColors.accentSoft
+          : Colors.transparent,
       child: InkWell(
         onTap: onTap,
+        onLongPress: onLongPress,
         child: Padding(
           padding: EdgeInsets.symmetric(
             horizontal: 16,
@@ -557,6 +736,10 @@ class AgTrackTile extends StatelessWidget {
           ),
           child: Row(
             children: [
+              if (selectionMode) ...[
+                AgSelectionCheck(selected: isSelected),
+                const SizedBox(width: 12),
+              ],
               if (trackIndex != null)
                 SizedBox(
                   width: 30,
@@ -687,7 +870,7 @@ class AgTrackTile extends StatelessWidget {
                   ],
                 ),
               ),
-              if (isYt)
+              if (!selectionMode && isYt)
                 IconButton(
                   tooltip: '在 YouTube Music 中打开',
                   visualDensity: VisualDensity.compact,
@@ -704,7 +887,7 @@ class AgTrackTile extends StatelessWidget {
                     }
                   },
                 ),
-              if (onRemove != null)
+              if (!selectionMode && onRemove != null)
                 IconButton(
                   tooltip: '从歌单移除',
                   visualDensity: VisualDensity.compact,
@@ -714,7 +897,7 @@ class AgTrackTile extends StatelessWidget {
                   ),
                   onPressed: onRemove,
                 )
-              else
+              else if (!selectionMode)
                 IconButton(
                   tooltip: '更多操作',
                   visualDensity: VisualDensity.compact,
@@ -904,66 +1087,218 @@ Future<void> showTrackActionSheet(
   );
 }
 
+/// Circular Antigravity selection indicator supporting unchecked, checked,
+/// partial (indeterminate), and disabled states.
+class AgSelectionCheck extends StatelessWidget {
+  const AgSelectionCheck({
+    super.key,
+    required this.selected,
+    this.indeterminate = false,
+    this.disabled = false,
+    this.size = 22,
+  });
+
+  final bool selected;
+  final bool indeterminate;
+  final bool disabled;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final isFilled = selected || indeterminate;
+    final bgColor = disabled
+        ? AppColors.surfaceHover
+        : (isFilled ? AppColors.accent : Colors.transparent);
+    final borderColor = disabled
+        ? AppColors.borderSubtle
+        : (isFilled ? AppColors.accent : AppColors.borderStrong);
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
+      curve: Curves.easeOut,
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: bgColor,
+        shape: BoxShape.circle,
+        border: Border.all(color: borderColor, width: 1.5),
+      ),
+      child: disabled
+          ? Icon(
+              Icons.check_rounded,
+              size: size * 0.62,
+              color: AppColors.textTertiary,
+            )
+          : isFilled
+              ? Icon(
+                  indeterminate ? Icons.remove_rounded : Icons.check_rounded,
+                  size: size * 0.66,
+                  color: AppColors.canvas,
+                )
+              : null,
+    );
+  }
+}
+
 /// Bottom sheet allowing the user to pick a local playlist for [track].
 Future<void> showAddTrackToPlaylistSheet(
   BuildContext context,
   OpenMusicEngineClient engine,
   MusicTrack track,
 ) async {
+  await showAddTracksToPlaylistSheet(
+    context,
+    engine,
+    [track],
+    singleTrackTitle: track.title,
+  );
+}
+
+/// Bottom sheet allowing the user to pick a local playlist to batch-add
+/// [tracks] into via a single SQLite transaction.
+///
+/// Returns the number of newly added tracks, or `null` if dismissed.
+Future<int?> showAddTracksToPlaylistSheet(
+  BuildContext context,
+  OpenMusicEngineClient engine,
+  List<MusicTrack> tracks, {
+  String? singleTrackTitle,
+  Future<MusicPlaylist?> Function()? onCreatePlaylist,
+}) async {
+  if (tracks.isEmpty) return null;
+
   final playlists = engine.playlists
       .where((p) => p.externalId == null || p.externalId!.trim().isEmpty)
       .toList();
   if (playlists.isEmpty) {
+    if (onCreatePlaylist != null) {
+      final created = await onCreatePlaylist();
+      if (created == null || !context.mounted) return null;
+      final added = await engine.addTracksToPlaylist(
+        created.id,
+        tracks.map((t) => t.id).toList(),
+      );
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已添加 $added 首曲目到新歌单「${created.name}」')),
+        );
+      }
+      return added;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('请先在“曲库 → 歌单”中创建一个本地歌单')),
     );
-    return;
+    return null;
   }
 
+  final subtitle = singleTrackTitle ?? '已选 ${tracks.length} 首曲目';
   final selected = await showModalBottomSheet<MusicPlaylist>(
     context: context,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
-    builder: (ctx) => AgBottomSheetShell(
-      title: '添加到歌单',
-      subtitle: track.title,
-      child: ListView.separated(
-        shrinkWrap: true,
-        itemCount: playlists.length,
-        separatorBuilder: (_, _) => const Divider(height: 1),
-        itemBuilder: (_, index) {
-          final pl = playlists[index];
-          return ListTile(
-            leading: ArtworkBox(
-              artworkPath: engine.artworkPathForHash(pl.artworkHash),
-              seed: pl.name,
-              size: 40,
-              borderRadius: AppRadii.sm,
-              icon: Icons.queue_music_rounded,
-            ),
-            title: Text(pl.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-            subtitle: pl.description != null
-                ? Text(
-                    pl.description!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  )
-                : null,
-            onTap: () => Navigator.pop(ctx, pl),
-          );
-        },
+    isScrollControlled: true,
+    builder: (ctx) => ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.of(ctx).size.height * 0.68,
+      ),
+      child: AgBottomSheetShell(
+        title: '添加到歌单',
+        subtitle: subtitle,
+        trailing: IconButton(
+          tooltip: '关闭',
+          icon: const Icon(Icons.close_rounded, size: 20),
+          onPressed: () => Navigator.pop(ctx),
+        ),
+        child: ListView.separated(
+          shrinkWrap: true,
+          itemCount: playlists.length + (onCreatePlaylist != null ? 1 : 0),
+          separatorBuilder: (_, _) => const Divider(height: 1),
+          itemBuilder: (_, index) {
+            if (onCreatePlaylist != null && index == 0) {
+              return ListTile(
+                key: const Key('batch_playlist_sheet_create_new'),
+                leading: Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(AppRadii.sm),
+                    border: Border.all(color: AppColors.borderStrong),
+                  ),
+                  child: const Icon(
+                    Icons.add_rounded,
+                    size: 20,
+                    color: AppColors.accent,
+                  ),
+                ),
+                title: const Text(
+                  '新建歌单并加入',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.accent,
+                  ),
+                ),
+                onTap: () async {
+                  final created = await onCreatePlaylist();
+                  if (created != null && ctx.mounted) {
+                    Navigator.pop(ctx, created);
+                  }
+                },
+              );
+            }
+            final pl = playlists[index - (onCreatePlaylist != null ? 1 : 0)];
+            final cachedCount = engine.playlistTracks(pl.id).length;
+            final desc = pl.description;
+            final subText = desc != null && desc.trim().isNotEmpty
+                ? (cachedCount > 0 ? '$cachedCount 首 · $desc' : desc)
+                : (cachedCount > 0 ? '$cachedCount 首曲目' : '本地无损歌单');
+            return ListTile(
+              leading: ArtworkBox(
+                artworkPath: engine.artworkPathForHash(pl.artworkHash),
+                seed: pl.name,
+                size: 40,
+                borderRadius: AppRadii.sm,
+                icon: Icons.queue_music_rounded,
+              ),
+              title: Text(
+                pl.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                subText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              onTap: () => Navigator.pop(ctx, pl),
+            );
+          },
+        ),
       ),
     ),
   );
 
-  if (selected != null) {
-    await engine.addTrackToPlaylist(selected.id, track.id);
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已添加到歌单「${selected.name}」')),
-      );
+  if (selected == null) return null;
+  final trackIds = tracks.map((t) => t.id).toList();
+  final added = await engine.addTracksToPlaylist(selected.id, trackIds);
+  final skipped = trackIds.toSet().length - added;
+
+  if (context.mounted) {
+    final String msg;
+    if (added == 0) {
+      msg = singleTrackTitle != null
+          ? '「$singleTrackTitle」已在歌单「${selected.name}」中'
+          : '所选曲目均已在歌单「${selected.name}」中';
+    } else if (singleTrackTitle != null && trackIds.length == 1) {
+      msg = '已添加到歌单「${selected.name}」';
+    } else if (skipped > 0) {
+      msg = '已添加 $added 首曲目到「${selected.name}」（跳过 $skipped 首已在歌单）';
+    } else {
+      msg = '已添加 $added 首曲目到「${selected.name}」';
     }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
+  return added;
 }
 
 /// Bottom sheet displaying full lossless audio stream specs for [track].
@@ -1047,6 +1382,49 @@ Future<void> showAudioSpecSheet(
       ),
     ),
   );
+}
+
+/// Antigravity-styled destructive action confirmation dialog.
+Future<bool> showConfirmDeleteDialog(
+  BuildContext context, {
+  required String title,
+  required String message,
+  String confirmLabel = '删除',
+}) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 360),
+        child: Text(
+          message,
+          style: const TextStyle(
+            fontSize: 13.5,
+            height: 1.45,
+            color: AppColors.textSecondary,
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('confirm_delete_dialog_cancel'),
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('confirm_delete_dialog_confirm'),
+          style: FilledButton.styleFrom(
+            backgroundColor: AppColors.danger,
+            foregroundColor: AppColors.canvas,
+          ),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: Text(confirmLabel),
+        ),
+      ],
+    ),
+  );
+  return confirmed == true;
 }
 
 /// Refined obsidian empty-state container.

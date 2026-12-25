@@ -1018,6 +1018,17 @@ pub async fn delete_playlist(playlist_id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+pub async fn update_playlist(
+    playlist_id: String,
+    name: String,
+    description: Option<String>,
+) -> Result<PlaylistDto, String> {
+    let app = require_app()?;
+    app.update_playlist(&PlaylistId(playlist_id), name, description)
+        .map(PlaylistDto::from)
+        .map_err(|e| e.to_string())
+}
+
 pub async fn list_playlist_tracks(playlist_id: String) -> Result<Vec<TrackDto>, String> {
     let app = require_app()?;
     app.list_playlist_tracks(&PlaylistId(playlist_id))
@@ -1031,9 +1042,40 @@ pub async fn add_track_to_playlist(playlist_id: String, track_id: String) -> Res
         .map_err(|e| e.to_string())
 }
 
+pub async fn add_tracks_to_playlist(
+    playlist_id: String,
+    track_ids: Vec<String>,
+) -> Result<u32, String> {
+    let app = require_app()?;
+    let ids: Vec<TrackId> = track_ids.into_iter().map(TrackId).collect();
+    app.add_tracks_to_playlist(&PlaylistId(playlist_id), &ids)
+        .map(|n| n as u32)
+        .map_err(|e| e.to_string())
+}
+
 pub async fn remove_track_from_playlist(playlist_id: String, position: i64) -> Result<(), String> {
     let app = require_app()?;
     app.remove_track_from_playlist(&PlaylistId(playlist_id), position)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn remove_tracks_from_playlist(
+    playlist_id: String,
+    positions: Vec<i64>,
+) -> Result<u32, String> {
+    let app = require_app()?;
+    app.remove_tracks_from_playlist(&PlaylistId(playlist_id), &positions)
+        .map(|n| n as u32)
+        .map_err(|e| e.to_string())
+}
+
+pub async fn reorder_playlist_tracks(
+    playlist_id: String,
+    track_ids: Vec<String>,
+) -> Result<(), String> {
+    let app = require_app()?;
+    let ids: Vec<TrackId> = track_ids.into_iter().map(TrackId).collect();
+    app.reorder_playlist_tracks(&PlaylistId(playlist_id), &ids)
         .map_err(|e| e.to_string())
 }
 

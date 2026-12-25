@@ -141,6 +141,63 @@ async fn test_api_lifecycle_sources_playlists_cloud_and_youtube() {
         .unwrap();
     assert!(pl_tracks_after_second.is_empty());
 
+    // Batch atomic add with deduplication
+    let batch_added = api::add_tracks_to_playlist(
+        playlist.id.clone(),
+        vec![
+            tracks[0].id.clone(),
+            tracks[1].id.clone(),
+            tracks[0].id.clone(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_added, 2);
+    let batch_added_dup = api::add_tracks_to_playlist(
+        playlist.id.clone(),
+        vec![tracks[0].id.clone(), tracks[1].id.clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_added_dup, 0);
+    let pl_tracks_after_batch = api::list_playlist_tracks(playlist.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(pl_tracks_after_batch.len(), 2);
+
+    // Rename playlist, reorder tracks, and batch remove positions
+    let renamed = api::update_playlist(
+        playlist.id.clone(),
+        "Favorites Renamed".into(),
+        Some("Updated desc".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(renamed.name, "Favorites Renamed");
+    assert_eq!(renamed.description.as_deref(), Some("Updated desc"));
+
+    api::reorder_playlist_tracks(
+        playlist.id.clone(),
+        vec![tracks[1].id.clone(), tracks[0].id.clone()],
+    )
+    .await
+    .unwrap();
+    let reordered = api::list_playlist_tracks(playlist.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(reordered[0].id, tracks[1].id);
+    assert_eq!(reordered[1].id, tracks[0].id);
+
+    let batch_removed = api::remove_tracks_from_playlist(playlist.id.clone(), vec![0])
+        .await
+        .unwrap();
+    assert_eq!(batch_removed, 1);
+    let after_batch_remove = api::list_playlist_tracks(playlist.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(after_batch_remove.len(), 1);
+    assert_eq!(after_batch_remove[0].id, tracks[0].id);
+
     api::delete_playlist(playlist.id.clone()).await.unwrap();
     assert!(api::list_playlists().await.unwrap().is_empty());
 

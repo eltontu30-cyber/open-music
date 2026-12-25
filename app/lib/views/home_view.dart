@@ -71,28 +71,31 @@ class HomeView extends ConsumerWidget {
         final singers = singersMap.entries.toList();
         final playlists = engine.playlists;
 
-        return DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: RadialGradient(
-              center: const Alignment(0, -1.1),
-              radius: 1.15,
-              colors: [
-                AppColors.accent.withValues(alpha: 0.10),
-                AppColors.canvas,
-              ],
+        final topInset = MediaQuery.paddingOf(context).top;
+
+        return AgTopSafeScrollFrame(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(0, -1.0),
+                radius: 1.2,
+                colors: [
+                  AppColors.accent.withValues(alpha: 0.13),
+                  AppColors.canvas,
+                ],
+              ),
             ),
-          ),
-          child: CustomScrollView(
-            slivers: [
-              // Minimalist Obsidian Top Bar
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    isWide ? 24 : 16,
-                    isWide ? 18 : 10,
-                    isWide ? 20 : 10,
-                    8,
-                  ),
+            child: CustomScrollView(
+              slivers: [
+                // Minimalist Obsidian Top Bar
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      isWide ? 24 : 16,
+                      topInset + (isWide ? 18 : 8),
+                      isWide ? 20 : 10,
+                      8,
+                    ),
                   child: Row(
                     children: [
                       if (!isWide) ...[
@@ -712,6 +715,7 @@ class HomeView extends ConsumerWidget {
                 const SliverToBoxAdapter(child: SizedBox(height: 28)),
               ],
             ],
+          ),
           ),
         );
       },

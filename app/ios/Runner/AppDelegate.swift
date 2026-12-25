@@ -22,7 +22,8 @@ import UIKit
   private var hiddenRoutePickerView: AVRoutePickerView?
   private var pathMonitor: NWPathMonitor?
   private let pathMonitorQueue = DispatchQueue(label: "dev.openmusic.network_monitor")
-  private var currentNetworkState: String = "wifi"
+  private let networkStateLock = NSLock()
+  private var _currentNetworkState: String = "wifi"
 
   override func application(
     _ application: UIApplication,
@@ -149,7 +150,7 @@ import UIKit
       }
 
     case "getNetworkState":
-      result(currentNetworkState)
+      result(readNetworkState())
 
     default:
       result(FlutterMethodNotImplemented)
@@ -511,6 +512,20 @@ import UIKit
 
   // MARK: - Network Connectivity Monitor (NWPathMonitor)
 
+  private func readNetworkState() -> String {
+    networkStateLock.lock()
+    defer { networkStateLock.unlock() }
+    return _currentNetworkState
+  }
+
+  private func updateNetworkStateIfChanged(_ nextState: String) -> Bool {
+    networkStateLock.lock()
+    defer { networkStateLock.unlock() }
+    guard nextState != _currentNetworkState else { return false }
+    _currentNetworkState = nextState
+    return true
+  }
+
   private func startNetworkMonitor() {
     guard pathMonitor == nil else { return }
     let monitor = NWPathMonitor()
@@ -526,8 +541,7 @@ import UIKit
       } else {
         nextState = "wifi"
       }
-      if nextState != self.currentNetworkState {
-        self.currentNetworkState = nextState
+      if self.updateNetworkStateIfChanged(nextState) {
         DispatchQueue.main.async { [weak self] in
           self?.nativeChannel?.invokeMethod("onNetworkStateChanged", arguments: nextState)
         }

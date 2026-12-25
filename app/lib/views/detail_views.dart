@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -58,54 +60,48 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
             playlist.externalId!.trim().isNotEmpty;
         final tint = ArtworkPalette.ambientTint(playlist.name, isYouTube: isYt);
 
-        return Scaffold(
-          backgroundColor: AppColors.canvas,
-          body: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(0, -0.95),
-                radius: 1.05,
-                colors: [tint, AppColors.canvas],
-              ),
+        return _DetailScrollScaffold(
+          ambientTint: tint,
+          title: playlist.name,
+          onBack: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go('/library');
+            }
+          },
+          actions: [
+            IconButton(
+              tooltip: '编辑歌单',
+              icon: const Icon(Icons.edit_outlined),
+              onPressed: () =>
+                  showEditPlaylistDialog(context, engine, playlist),
             ),
-            child: SafeArea(
-              bottom: false,
-              child: Column(
-                children: [
-                  _DetailTopBar(
-                    onBack: () {
-                      if (context.canPop()) {
-                        context.pop();
-                      } else {
-                        context.go('/library');
-                      }
-                    },
-                    actions: [
-                      IconButton(
-                        tooltip: '删除歌单',
-                        icon: const Icon(Icons.delete_outline_rounded),
-                        onPressed: () async {
-                          await engine.deletePlaylist(playlist.id);
-                          if (context.mounted) {
-                            if (context.canPop()) {
-                              context.pop();
-                            } else {
-                              context.go('/library');
-                            }
-                          }
-                        },
-                      ),
-                    ],
-                  ),
-                  Expanded(
-                    child: PlaylistDetailBody(
-                      engine: engine,
-                      playlist: playlist,
-                    ),
-                  ),
-                ],
-              ),
+            IconButton(
+              tooltip: '删除歌单',
+              icon: const Icon(Icons.delete_outline_rounded),
+              onPressed: () async {
+                final confirmed = await showConfirmDeleteDialog(
+                  context,
+                  title: '删除歌单',
+                  message: '确定要删除歌单「${playlist.name}」吗？这不会删除原始音频文件，但歌单列表无法恢复。',
+                );
+                if (!confirmed) return;
+                await engine.deletePlaylist(playlist.id);
+                if (context.mounted) {
+                  if (context.canPop()) {
+                    context.pop();
+                  } else {
+                    context.go('/library');
+                  }
+                }
+              },
             ),
+          ],
+          bodyBuilder: (context, topBarHeight) => PlaylistDetailBody(
+            engine: engine,
+            playlist: playlist,
+            topPadding: topBarHeight,
           ),
         );
       },
@@ -114,20 +110,166 @@ class _PlaylistDetailPageState extends ConsumerState<PlaylistDetailPage> {
 }
 
 /// Shared body used by both [PlaylistDetailPage] and desktop master-detail.
-class PlaylistDetailBody extends StatelessWidget {
+///
+/// Supports inline Manage Mode for local playlists: drag-to-reorder tracks and
+/// multi-select / select-all batch removal in a single SQLite transaction.
+class PlaylistDetailBody extends StatefulWidget {
   const PlaylistDetailBody({
     super.key,
     required this.engine,
     required this.playlist,
     this.embedded = false,
+    this.topPadding = 0,
   });
 
   final OpenMusicEngineClient engine;
   final MusicPlaylist playlist;
   final bool embedded;
+  final double topPadding;
+
+  @override
+  State<PlaylistDetailBody> createState() => _PlaylistDetailBodyState();
+}
+
+class _PlaylistDetailBodyState extends State<PlaylistDetailBody> {
+  bool _manageMode = false;
+  final Set<int> _selectedIndices = <int>{};
+  bool _busy = false;
+
+  @override
+  void didUpdateWidget(covariant PlaylistDetailBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.playlist.id != widget.playlist.id) {
+      _manageMode = false;
+      _selectedIndices.clear();
+      _busy = false;
+    }
+  }
+
+  void _toggleManageMode() {
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+    setState(() {
+      _manageMode = !_manageMode;
+      _selectedIndices.clear();
+    });
+  }
+
+  void _toggleIndex(int index) {
+    if (_busy) return;
+    setState(() {
+      if (!_selectedIndices.remove(index)) {
+        _selectedIndices.add(index);
+      }
+    });
+  }
+
+  void _toggleSelectAll(int trackCount) {
+    if (_busy || trackCount == 0) return;
+    setState(() {
+      if (_selectedIndices.length == trackCount) {
+        _selectedIndices.clear();
+      } else {
+        _selectedIndices
+          ..clear()
+          ..addAll(List.generate(trackCount, (i) => i));
+      }
+    });
+  }
+
+  Future<void> _onReorder(
+    List<MusicTrack> tracks,
+    int oldIndex,
+    int newIndex,
+  ) async {
+    if (_busy) return;
+    if (oldIndex == newIndex ||
+        oldIndex < 0 ||
+        oldIndex >= tracks.length ||
+        newIndex < 0 ||
+        newIndex >= tracks.length) {
+      return;
+    }
+
+    final reordered = List<MusicTrack>.from(tracks);
+    final moved = reordered.removeAt(oldIndex);
+    reordered.insert(newIndex, moved);
+
+    // Remap selected indices to follow moved track smoothly.
+    final remappedSelection = <int>{};
+    for (final idx in _selectedIndices) {
+      if (idx == oldIndex) {
+        remappedSelection.add(newIndex);
+      } else if (oldIndex < newIndex && idx > oldIndex && idx <= newIndex) {
+        remappedSelection.add(idx - 1);
+      } else if (newIndex < oldIndex && idx >= newIndex && idx < oldIndex) {
+        remappedSelection.add(idx + 1);
+      } else {
+        remappedSelection.add(idx);
+      }
+    }
+
+    setState(() {
+      _busy = true;
+      _selectedIndices
+        ..clear()
+        ..addAll(remappedSelection);
+    });
+    try {
+      await widget.engine.reorderPlaylistTracks(
+        widget.playlist.id,
+        reordered.map((t) => t.id).toList(),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<void> _batchRemoveSelected() async {
+    if (_busy || _selectedIndices.isEmpty) return;
+    final count = _selectedIndices.length;
+    final confirmed = await showConfirmDeleteDialog(
+      context,
+      title: '移除曲目',
+      message: '确定从歌单「${widget.playlist.name}」中移除选中的 $count 首曲目吗？（不会删除原始音频文件）',
+      confirmLabel: '移除',
+    );
+    if (!confirmed || !mounted) return;
+
+    setState(() => _busy = true);
+    try {
+      final removed = await widget.engine.removeTracksFromPlaylist(
+        widget.playlist.id,
+        _selectedIndices.toList()..sort(),
+      );
+      if (mounted) {
+        final remaining = widget.engine.playlistTracks(widget.playlist.id);
+        setState(() {
+          _selectedIndices.clear();
+          if (remaining.isEmpty) {
+            _manageMode = false;
+          }
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已从「${widget.playlist.name}」移除 $removed 首曲目'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final engine = widget.engine;
+    final playlist = widget.playlist;
+    final embedded = widget.embedded;
+    final topPadding = widget.topPadding;
     final tracks = engine.playlistTracks(playlist.id);
     final isYt = playlist.externalId != null &&
         playlist.externalId!.trim().isNotEmpty;
@@ -137,180 +279,466 @@ class PlaylistDetailBody extends StatelessWidget {
     final isPlaying = engine.playback.state == PlaybackState.playing;
     final artPath = engine.artworkPathForHash(playlist.artworkHash);
 
+    // Prune out-of-range selected indices if tracks shrank externally.
+    _selectedIndices.removeWhere((i) => i < 0 || i >= tracks.length);
+    if (isYt || tracks.isEmpty) {
+      _manageMode = false;
+    }
+
+    final allSelected =
+        tracks.isNotEmpty && _selectedIndices.length == tracks.length;
+    final someSelected = _selectedIndices.isNotEmpty && !allSelected;
+
     final subtitle = playlist.description ??
         (useYouTubeHandoff
             ? '点击曲目或按钮将交由本机 YouTube Music 播放（使用你的 Premium，不报 403）'
             : '本地无损歌单');
 
-    return CustomScrollView(
-      slivers: [
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              24,
-              embedded ? 20 : 6,
-              24,
-              22,
-            ),
-            child: Column(
-              children: [
-                ArtworkBox(
-                  artworkPath: artPath,
-                  seed: playlist.name,
-                  size: embedded ? 156 : 184,
-                  borderRadius: AppRadii.lg,
-                  icon: isYt
-                      ? Icons.smart_display_rounded
-                      : Icons.queue_music_rounded,
-                  isYouTube: isYt,
-                  showShadow: true,
-                ),
-                const SizedBox(height: 18),
-                Text(
-                  playlist.name,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.45,
-                    color: AppColors.textPrimary,
+    return Column(
+      children: [
+        Expanded(
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    24,
+                    embedded ? 20 : topPadding + 6,
+                    24,
+                    22,
                   ),
-                ),
-                const SizedBox(height: 6),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 340),
-                  child: Text(
-                    subtitle,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      color: AppColors.textSecondary,
-                      height: 1.4,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '${isYt ? "YouTube 歌单" : "无损歌单"} · ${tracks.length} 首曲目',
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: AppColors.textTertiary,
-                    fontFeatures: AppTheme.tabularFigures,
-                  ),
-                ),
-                const SizedBox(height: 18),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
-                  child: useYouTubeHandoff
-                      ? SizedBox(
-                          width: double.infinity,
-                          child: FilledButton.icon(
-                            onPressed: () async {
-                              final res = await engine
-                                  .openYouTubePlaylistInApp(playlist);
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text(res.userNotice)),
-                                );
-                              }
-                            },
-                            icon: const Icon(
-                              Icons.open_in_new_rounded,
-                              size: 18,
-                            ),
-                            label: const Text('在 YouTube Music 中播放'),
-                          ),
-                        )
-                      : Row(
-                          children: [
-                            Expanded(
-                              child: FilledButton.icon(
-                                onPressed: tracks.isEmpty
-                                    ? null
-                                    : () => engine.playTrack(
-                                          tracks.first,
-                                          queue: tracks,
-                                          playlistExternalId:
-                                              playlist.externalId,
-                                          playbackContext: PlaybackContext(
-                                            type: 'playlist',
-                                            id: playlist.id,
-                                            label: playlist.name,
-                                          ),
-                                        ),
-                                icon: const Icon(
-                                  Icons.play_arrow_rounded,
-                                  size: 20,
-                                ),
-                                label: const Text('播放全部'),
+                  child: Column(
+                    children: [
+                      ArtworkBox(
+                        artworkPath: artPath,
+                        seed: playlist.name,
+                        size: embedded ? 156 : 184,
+                        borderRadius: AppRadii.lg,
+                        icon: isYt
+                            ? Icons.smart_display_rounded
+                            : Icons.queue_music_rounded,
+                        isYouTube: isYt,
+                        showShadow: true,
+                      ),
+                      const SizedBox(height: 18),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              playlist.name,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.45,
+                                color: AppColors.textPrimary,
                               ),
                             ),
-                            if (!isYt) ...[
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: () => showAddTrackToPlaylistPicker(
-                                    context,
-                                    engine,
-                                    playlist,
-                                  ),
+                          ),
+                          if (embedded) ...[
+                            const SizedBox(width: 4),
+                            IconButton(
+                              tooltip: '编辑歌单',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(
+                                Icons.edit_outlined,
+                                size: 18,
+                                color: AppColors.textSecondary,
+                              ),
+                              onPressed: () => showEditPlaylistDialog(
+                                context,
+                                engine,
+                                playlist,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 340),
+                        child: Text(
+                          subtitle,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            color: AppColors.textSecondary,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '${isYt ? "YouTube 歌单" : "无损歌单"} · ${tracks.length} 首曲目',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textTertiary,
+                          fontFeatures: AppTheme.tabularFigures,
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 420),
+                        child: useYouTubeHandoff
+                            ? SizedBox(
+                                width: double.infinity,
+                                child: FilledButton.icon(
+                                  onPressed: () async {
+                                    final res = await engine
+                                        .openYouTubePlaylistInApp(playlist);
+                                    if (context.mounted) {
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        SnackBar(content: Text(res.userNotice)),
+                                      );
+                                    }
+                                  },
                                   icon: const Icon(
-                                    Icons.add_rounded,
+                                    Icons.open_in_new_rounded,
                                     size: 18,
                                   ),
-                                  label: const Text('添加曲目'),
+                                  label: const Text('在 YouTube Music 中播放'),
+                                ),
+                              )
+                            : Row(
+                                children: [
+                                  Expanded(
+                                    child: FilledButton.icon(
+                                      onPressed: tracks.isEmpty
+                                          ? null
+                                          : () => engine.playTrack(
+                                                tracks.first,
+                                                queue: tracks,
+                                                playlistExternalId:
+                                                    playlist.externalId,
+                                                playbackContext:
+                                                    PlaybackContext(
+                                                  type: 'playlist',
+                                                  id: playlist.id,
+                                                  label: playlist.name,
+                                                ),
+                                              ),
+                                      icon: const Icon(
+                                        Icons.play_arrow_rounded,
+                                        size: 20,
+                                      ),
+                                      label: const Text('播放全部'),
+                                    ),
+                                  ),
+                                  if (!isYt) ...[
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        onPressed: () =>
+                                            showAddTrackToPlaylistPicker(
+                                          context,
+                                          engine,
+                                          playlist,
+                                        ),
+                                        icon: const Icon(
+                                          Icons.add_rounded,
+                                          size: 18,
+                                        ),
+                                        label: const Text('添加曲目'),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (!isYt && tracks.isNotEmpty)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 12, 8),
+                    child: _manageMode
+                        ? Row(
+                            children: [
+                              InkWell(
+                                key: const Key('playlist_manage_select_all'),
+                                onTap: () => _toggleSelectAll(tracks.length),
+                                borderRadius: BorderRadius.circular(AppRadii.sm),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 4,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      AgSelectionCheck(
+                                        selected: allSelected,
+                                        indeterminate: someSelected,
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        allSelected
+                                            ? '取消全选'
+                                            : '全选 (${tracks.length})',
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppColors.textPrimary,
+                                          fontFeatures: AppTheme.tabularFigures,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              const Expanded(
+                                child: Text(
+                                  '拖动右侧排序',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: AppColors.textTertiary,
+                                  ),
+                                ),
+                              ),
+                              TextButton(
+                                key: const Key('playlist_manage_done_button'),
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                                onPressed: _toggleManageMode,
+                                child: const Text(
+                                  '完成',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.textPrimary,
+                                  ),
                                 ),
                               ),
                             ],
-                          ],
-                        ),
+                          )
+                        : Row(
+                            children: [
+                              Text(
+                                '共 ${tracks.length} 首曲目',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppColors.textSecondary,
+                                  fontFeatures: AppTheme.tabularFigures,
+                                ),
+                              ),
+                              const Spacer(),
+                              OutlinedButton.icon(
+                                key: const Key('playlist_manage_toggle_button'),
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  minimumSize: const Size(0, 30),
+                                ),
+                                onPressed: _toggleManageMode,
+                                icon: const Icon(
+                                  Icons.reorder_rounded,
+                                  size: 15,
+                                ),
+                                label: const Text(
+                                  '管理与排序',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                  ),
                 ),
-              ],
-            ),
-          ),
-        ),
-        const SliverToBoxAdapter(child: Divider(height: 1)),
-        if (tracks.isEmpty)
-          const SliverToBoxAdapter(
-            child: Padding(
-              padding: EdgeInsets.symmetric(vertical: 28),
-              child: AgEmptyState(
-                icon: Icons.music_note_rounded,
-                title: '歌单内暂无曲目',
-                message: '点击上方“添加曲目”从曲库挑选无损歌曲加入歌单。',
-              ),
-            ),
-          )
-        else
-          SliverPadding(
-            padding: const EdgeInsets.only(top: 6, bottom: 32),
-            sliver: SliverList.separated(
-              itemCount: tracks.length,
-              separatorBuilder: (_, _) =>
-                  const Divider(height: 1, indent: 58),
-              itemBuilder: (context, index) {
-                final track = tracks[index];
-                return AgTrackTile(
-                  track: track,
-                  engine: engine,
-                  trackIndex: index + 1,
-                  isCurrent: track.id == currentId,
-                  isPlaying: isPlaying,
-                  playlistExternalId: playlist.externalId,
-                  onTap: () => engine.playTrack(
-                    track,
-                    queue: tracks,
-                    playlistExternalId: playlist.externalId,
-                    playbackContext: PlaybackContext(
-                      type: 'playlist',
-                      id: playlist.id,
-                      label: playlist.name,
+              const SliverToBoxAdapter(child: Divider(height: 1)),
+              if (tracks.isEmpty)
+                const SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(vertical: 28),
+                    child: AgEmptyState(
+                      icon: Icons.music_note_rounded,
+                      title: '歌单内暂无曲目',
+                      message: '点击上方“添加曲目”从曲库挑选无损歌曲加入歌单。',
                     ),
                   ),
-                  onRemove: () =>
-                      engine.removeTrackFromPlaylist(playlist.id, index),
-                );
-              },
+                )
+              else if (_manageMode)
+                SliverPadding(
+                  padding: const EdgeInsets.only(top: 6, bottom: 24),
+                  sliver: SliverReorderableList(
+                    itemCount: tracks.length,
+                    onReorderItem: (oldIndex, newIndex) =>
+                        _onReorder(tracks, oldIndex, newIndex),
+                    itemBuilder: (context, index) {
+                      final track = tracks[index];
+                      final isSelected = _selectedIndices.contains(index);
+                      return Material(
+                        key: ValueKey('pl_manage_${track.id}_$index'),
+                        color: isSelected
+                            ? AppColors.accentSoft
+                            : Colors.transparent,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            InkWell(
+                              onTap: () => _toggleIndex(index),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 9,
+                                ),
+                                child: Row(
+                                  children: [
+                                    AgSelectionCheck(selected: isSelected),
+                                    const SizedBox(width: 12),
+                                    ArtworkBox(
+                                      artworkPath: engine.artworkPathForHash(
+                                        track.artworkHash,
+                                      ),
+                                      seed: track.album ?? track.title,
+                                      size: 40,
+                                      borderRadius: AppRadii.sm,
+                                      isYouTube: engine.isYouTubeTrack(track),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            track.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 14,
+                                              fontWeight: FontWeight.w500,
+                                              color: isSelected
+                                                  ? AppColors.accent
+                                                  : AppColors.textPrimary,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '${track.artist ?? "未知歌手"} · ${track.compactQualityLabel}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              color: AppColors.textSecondary,
+                                              fontFeatures:
+                                                  AppTheme.tabularFigures,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    ReorderableDragStartListener(
+                                      index: index,
+                                      child: const Padding(
+                                        padding: EdgeInsets.all(8),
+                                        child: Icon(
+                                          Icons.drag_handle_rounded,
+                                          size: 20,
+                                          color: AppColors.textTertiary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            if (index < tracks.length - 1)
+                              const Divider(height: 1, indent: 56),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.only(top: 6, bottom: 32),
+                  sliver: SliverList.separated(
+                    itemCount: tracks.length,
+                    separatorBuilder: (_, _) =>
+                        const Divider(height: 1, indent: 58),
+                    itemBuilder: (context, index) {
+                      final track = tracks[index];
+                      return AgTrackTile(
+                        track: track,
+                        engine: engine,
+                        trackIndex: index + 1,
+                        isCurrent: track.id == currentId,
+                        isPlaying: isPlaying,
+                        playlistExternalId: playlist.externalId,
+                        onTap: () => engine.playTrack(
+                          track,
+                          queue: tracks,
+                          playlistExternalId: playlist.externalId,
+                          playbackContext: PlaybackContext(
+                            type: 'playlist',
+                            id: playlist.id,
+                            label: playlist.name,
+                          ),
+                        ),
+                        onRemove: isYt
+                            ? null
+                            : () => engine.removeTrackFromPlaylist(
+                                  playlist.id,
+                                  index,
+                                ),
+                      );
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (_manageMode)
+          Container(
+            decoration: const BoxDecoration(
+              color: AppColors.surfaceElevated,
+              border: Border(top: BorderSide(color: AppColors.borderStrong)),
+            ),
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    key: const Key('playlist_manage_batch_remove'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppColors.danger,
+                      foregroundColor: AppColors.canvas,
+                    ),
+                    onPressed:
+                        _selectedIndices.isEmpty || _busy
+                            ? null
+                            : _batchRemoveSelected,
+                    icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                    label: Text(
+                      _selectedIndices.isEmpty
+                          ? '选择要移除的曲目'
+                          : '从歌单移除 (${_selectedIndices.length} 首)',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: AppTheme.tabularFigures,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
       ],
@@ -357,46 +785,35 @@ class AlbumDetailPage extends ConsumerWidget {
         final currentId = engine.playback.currentTrack?.id;
         final isPlaying = engine.playback.state == PlaybackState.playing;
 
-        return Scaffold(
-          backgroundColor: AppColors.canvas,
-          body: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(0, -0.95),
-                radius: 1.05,
-                colors: [tint, AppColors.canvas],
-              ),
-            ),
-            child: SafeArea(
-              bottom: false,
-              child: Column(
-                children: [
-                  _DetailTopBar(
-                    onBack: () {
-                      if (context.canPop()) {
-                        context.pop();
-                      } else {
-                        context.go('/library');
-                      }
-                    },
+        return _DetailScrollScaffold(
+          ambientTint: tint,
+          title: albumName,
+          onBack: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go('/library');
+            }
+          },
+          bodyBuilder: (context, topBarHeight) => tracks.isEmpty
+              ? Padding(
+                  padding: EdgeInsets.only(top: topBarHeight),
+                  child: const AgEmptyState(
+                    icon: Icons.album_rounded,
+                    title: '未找到该专辑曲目',
+                    message: '可能已被移除或所属音源已断开。',
                   ),
-                  Expanded(
-                    child: tracks.isEmpty
-                        ? const AgEmptyState(
-                            icon: Icons.album_rounded,
-                            title: '未找到该专辑曲目',
-                            message: '可能已被移除或所属音源已断开。',
-                          )
-                        : CustomScrollView(
-                            slivers: [
-                              SliverToBoxAdapter(
-                                child: Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    24,
-                                    6,
-                                    24,
-                                    22,
-                                  ),
+                )
+              : CustomScrollView(
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          24,
+                          topBarHeight + 6,
+                          24,
+                          22,
+                        ),
                                   child: Column(
                                     children: [
                                       ArtworkBox(
@@ -542,11 +959,6 @@ class AlbumDetailPage extends ConsumerWidget {
                               ),
                             ],
                           ),
-                  ),
-                ],
-              ),
-            ),
-          ),
         );
       },
     );
@@ -589,46 +1001,35 @@ class SingerDetailPage extends ConsumerWidget {
         final currentId = engine.playback.currentTrack?.id;
         final isPlaying = engine.playback.state == PlaybackState.playing;
 
-        return Scaffold(
-          backgroundColor: AppColors.canvas,
-          body: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(0, -0.95),
-                radius: 1.05,
-                colors: [tint, AppColors.canvas],
-              ),
-            ),
-            child: SafeArea(
-              bottom: false,
-              child: Column(
-                children: [
-                  _DetailTopBar(
-                    onBack: () {
-                      if (context.canPop()) {
-                        context.pop();
-                      } else {
-                        context.go('/library');
-                      }
-                    },
+        return _DetailScrollScaffold(
+          ambientTint: tint,
+          title: singerName,
+          onBack: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go('/library');
+            }
+          },
+          bodyBuilder: (context, topBarHeight) => tracks.isEmpty
+              ? Padding(
+                  padding: EdgeInsets.only(top: topBarHeight),
+                  child: const AgEmptyState(
+                    icon: Icons.person_rounded,
+                    title: '暂无该歌手曲目',
+                    message: '返回曲库查看其他歌手。',
                   ),
-                  Expanded(
-                    child: tracks.isEmpty
-                        ? const AgEmptyState(
-                            icon: Icons.person_rounded,
-                            title: '暂无该歌手曲目',
-                            message: '返回曲库查看其他歌手。',
-                          )
-                        : CustomScrollView(
-                            slivers: [
-                              SliverToBoxAdapter(
-                                child: Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    24,
-                                    6,
-                                    24,
-                                    22,
-                                  ),
+                )
+              : CustomScrollView(
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          24,
+                          topBarHeight + 6,
+                          24,
+                          22,
+                        ),
                                   child: Column(
                                     children: [
                                       ArtworkBox(
@@ -830,11 +1231,6 @@ class SingerDetailPage extends ConsumerWidget {
                               ),
                             ],
                           ),
-                  ),
-                ],
-              ),
-            ),
-          ),
         );
       },
     );
@@ -871,46 +1267,35 @@ class SourceFolderDetailPage extends ConsumerWidget {
         );
         final tint = ArtworkPalette.ambientTint(title);
 
-        return Scaffold(
-          backgroundColor: AppColors.canvas,
-          body: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: const Alignment(0, -0.95),
-                radius: 1.05,
-                colors: [tint, AppColors.canvas],
-              ),
-            ),
-            child: SafeArea(
-              bottom: false,
-              child: Column(
-                children: [
-                  _DetailTopBar(
-                    onBack: () {
-                      if (context.canPop()) {
-                        context.pop();
-                      } else {
-                        context.go('/sources');
-                      }
-                    },
+        return _DetailScrollScaffold(
+          ambientTint: tint,
+          title: title,
+          onBack: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go('/sources');
+            }
+          },
+          bodyBuilder: (context, topBarHeight) => source == null
+              ? Padding(
+                  padding: EdgeInsets.only(top: topBarHeight),
+                  child: const AgEmptyState(
+                    icon: Icons.folder_off_rounded,
+                    title: '音源不存在或已删除',
+                    message: '返回音源管理查看其他可用音源。',
                   ),
-                  Expanded(
-                    child: source == null
-                        ? const AgEmptyState(
-                            icon: Icons.folder_off_rounded,
-                            title: '音源不存在或已删除',
-                            message: '返回音源管理查看其他可用音源。',
-                          )
-                        : CustomScrollView(
-                            slivers: [
-                              SliverToBoxAdapter(
-                                child: Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    24,
-                                    6,
-                                    24,
-                                    22,
-                                  ),
+                )
+              : CustomScrollView(
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          24,
+                          topBarHeight + 6,
+                          24,
+                          22,
+                        ),
                                   child: Column(
                                     children: [
                                       Container(
@@ -1054,41 +1439,168 @@ class SourceFolderDetailPage extends ConsumerWidget {
                                 ),
                             ],
                           ),
-                  ),
-                ],
-              ),
-            ),
-          ),
         );
       },
     );
   }
 }
 
-class _DetailTopBar extends StatelessWidget {
-  const _DetailTopBar({required this.onBack, this.actions = const []});
+/// Edge-to-edge detail scaffold whose ambient gradient extends behind the iOS
+/// Dynamic Island and transitions smoothly into a frosted top bar with title
+/// reveal as the user scrolls past the hero section.
+class _DetailScrollScaffold extends StatefulWidget {
+  const _DetailScrollScaffold({
+    required this.ambientTint,
+    required this.title,
+    required this.onBack,
+    required this.bodyBuilder,
+    this.actions = const [],
+  });
 
+  final Color ambientTint;
+  final String title;
   final VoidCallback onBack;
   final List<Widget> actions;
+  final Widget Function(BuildContext context, double topBarHeight) bodyBuilder;
+
+  @override
+  State<_DetailScrollScaffold> createState() => _DetailScrollScaffoldState();
+}
+
+class _DetailScrollScaffoldState extends State<_DetailScrollScaffold> {
+  static const double _toolbarHeight = 52.0;
+  final ValueNotifier<double> _scrollOffset = ValueNotifier<double>(0.0);
+
+  @override
+  void dispose() {
+    _scrollOffset.dispose();
+    super.dispose();
+  }
+
+  bool _onScrollNotification(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    final next = notification.metrics.pixels.clamp(0.0, 320.0);
+    if ((next - _scrollOffset.value).abs() >= 0.5 ||
+        (next == 0.0 && _scrollOffset.value != 0.0)) {
+      _scrollOffset.value = next;
+    }
+    return false;
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      child: Row(
-        children: [
-          IconButton(
-            tooltip: '返回',
-            icon: const Icon(
-              Icons.arrow_back_ios_new_rounded,
-              size: 20,
-              color: AppColors.textPrimary,
-            ),
-            onPressed: onBack,
+    final topInset = MediaQuery.paddingOf(context).top;
+    final topBarHeight = topInset + _toolbarHeight;
+
+    return Scaffold(
+      backgroundColor: AppColors.canvas,
+      body: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: RadialGradient(
+            center: const Alignment(0, -1.0),
+            radius: 1.15,
+            colors: [widget.ambientTint, AppColors.canvas],
           ),
-          const Spacer(),
-          ...actions,
-        ],
+        ),
+        child: NotificationListener<ScrollNotification>(
+          onNotification: _onScrollNotification,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              widget.bodyBuilder(context, topBarHeight),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: ValueListenableBuilder<double>(
+                  valueListenable: _scrollOffset,
+                  builder: (_, offset, _) {
+                    final chromeT = Curves.easeOut.transform(
+                      (offset / 96.0).clamp(0.0, 1.0),
+                    );
+                    final titleT = Curves.easeOut.transform(
+                      ((offset - 160.0) / 80.0).clamp(0.0, 1.0),
+                    );
+                    final barContent = Padding(
+                      padding: EdgeInsets.only(top: topInset),
+                      child: SizedBox(
+                        height: _toolbarHeight,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          child: Row(
+                            children: [
+                              IconButton(
+                                tooltip: '返回',
+                                icon: const Icon(
+                                  Icons.arrow_back_ios_new_rounded,
+                                  size: 20,
+                                  color: AppColors.textPrimary,
+                                ),
+                                onPressed: widget.onBack,
+                              ),
+                              Expanded(
+                                child: Opacity(
+                                  opacity: titleT,
+                                  child: Text(
+                                    widget.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.25,
+                                      color: AppColors.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (widget.actions.isEmpty)
+                                const SizedBox(width: 48)
+                              else
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: widget.actions,
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+
+                    if (chromeT <= 0.005) {
+                      return barContent;
+                    }
+
+                    return ClipRect(
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(
+                          sigmaX: 20.0 * chromeT,
+                          sigmaY: 20.0 * chromeT,
+                        ),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: AppColors.canvas.withValues(
+                              alpha: 0.78 * chromeT,
+                            ),
+                            border: Border(
+                              bottom: BorderSide(
+                                color: AppColors.borderSubtle.withValues(
+                                  alpha: chromeT,
+                                ),
+                              ),
+                            ),
+                          ),
+                          child: barContent,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

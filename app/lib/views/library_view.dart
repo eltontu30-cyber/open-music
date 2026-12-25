@@ -101,18 +101,32 @@ class _LibraryViewState extends ConsumerState<LibraryView> {
                 : engine.searchTracks(query));
         final currentId = engine.playback.currentTrack?.id;
         final isPlaying = engine.playback.state == PlaybackState.playing;
+        final topInset = MediaQuery.paddingOf(context).top;
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Header
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                isWide ? 24 : 16,
-                isWide ? 18 : 10,
-                isWide ? 20 : 10,
-                8,
+        return AgTopSafeScrollFrame(
+          resetKey: category,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: const Alignment(0, -1.05),
+                radius: 1.1,
+                colors: [
+                  AppColors.accent.withValues(alpha: 0.08),
+                  AppColors.canvas,
+                ],
               ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Header
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    isWide ? 24 : 16,
+                    topInset + (isWide ? 18 : 8),
+                    isWide ? 20 : 10,
+                    8,
+                  ),
               child: Row(
                 children: [
                   const Text(
@@ -230,13 +244,15 @@ class _LibraryViewState extends ConsumerState<LibraryView> {
               },
             ),
           ],
+            ),
+          ),
         );
       },
     );
   }
 }
 
-class _SongsList extends StatelessWidget {
+class _SongsList extends StatefulWidget {
   const _SongsList({
     required this.engine,
     required this.tracks,
@@ -252,7 +268,103 @@ class _SongsList extends StatelessWidget {
   final bool isWide;
 
   @override
+  State<_SongsList> createState() => _SongsListState();
+}
+
+class _SongsListState extends State<_SongsList> {
+  bool _selectionMode = false;
+  final Set<String> _selectedIds = <String>{};
+
+  void _enterSelectionMode([String? initialTrackId]) {
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+    setState(() {
+      _selectionMode = true;
+      if (initialTrackId != null) {
+        _selectedIds.add(initialTrackId);
+      }
+    });
+  }
+
+  void _exitSelectionMode() {
+    setState(() {
+      _selectionMode = false;
+      _selectedIds.clear();
+    });
+  }
+
+  void _toggleTrack(String trackId) {
+    setState(() {
+      if (!_selectedIds.remove(trackId)) {
+        _selectedIds.add(trackId);
+      }
+    });
+  }
+
+  void _toggleSelectAllVisible(List<MusicTrack> visibleTracks) {
+    if (visibleTracks.isEmpty) return;
+    final allSelected =
+        visibleTracks.every((t) => _selectedIds.contains(t.id));
+    setState(() {
+      if (allSelected) {
+        for (final t in visibleTracks) {
+          _selectedIds.remove(t.id);
+        }
+      } else {
+        for (final t in visibleTracks) {
+          _selectedIds.add(t.id);
+        }
+      }
+    });
+  }
+
+  List<MusicTrack> _resolveSelectedTracks() {
+    final byId = {for (final t in widget.engine.tracks) t.id: t};
+    return [
+      for (final id in _selectedIds)
+        if (byId[id] != null) byId[id]!,
+    ];
+  }
+
+  Future<void> _batchAddToPlaylist() async {
+    final selectedTracks = _resolveSelectedTracks();
+    if (selectedTracks.isEmpty) return;
+    final added = await showAddTracksToPlaylistSheet(
+      context,
+      widget.engine,
+      selectedTracks,
+      onCreatePlaylist: () => showCreatePlaylistDialog(context, widget.engine),
+    );
+    if (added != null && mounted) {
+      _exitSelectionMode();
+    }
+  }
+
+  Future<void> _batchEnqueue() async {
+    final selectedTracks = _resolveSelectedTracks();
+    if (selectedTracks.isEmpty) return;
+    await widget.engine.enqueueTracks(selectedTracks);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已将 ${selectedTracks.length} 首曲目添加到播放队列'),
+        ),
+      );
+      _exitSelectionMode();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final tracks = widget.tracks;
+    final engine = widget.engine;
+    final isWide = widget.isWide;
+
+    // Prune stale IDs if tracks were removed from the library.
+    if (_selectedIds.isNotEmpty) {
+      final validIds = engine.tracks.map((t) => t.id).toSet();
+      _selectedIds.removeWhere((id) => !validIds.contains(id));
+    }
+
     if (tracks.isEmpty) {
       return AgEmptyState(
         icon: Icons.music_note_rounded,
@@ -263,6 +375,13 @@ class _SongsList extends StatelessWidget {
       );
     }
 
+    final selectedVisibleCount =
+        tracks.where((t) => _selectedIds.contains(t.id)).length;
+    final allVisibleSelected =
+        tracks.isNotEmpty && selectedVisibleCount == tracks.length;
+    final someVisibleSelected =
+        selectedVisibleCount > 0 && !allVisibleSelected;
+
     return Column(
       children: [
         Padding(
@@ -272,69 +391,175 @@ class _SongsList extends StatelessWidget {
             isWide ? 24 : 16,
             8,
           ),
-          child: Row(
-            children: [
-              Text(
-                '共 ${tracks.length} 首歌曲',
-                style: const TextStyle(
-                  fontSize: 12,
-                  color: AppColors.textSecondary,
-                  fontFeatures: AppTheme.tabularFigures,
-                ),
-              ),
-              const Spacer(),
-              FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  minimumSize: const Size(0, 30),
-                ),
-                onPressed: () => engine.playTrack(
-                  tracks.first,
-                  queue: tracks,
-                  playbackContext: const PlaybackContext(
-                    type: 'library',
-                    id: 'all',
-                    label: '全部曲库',
-                  ),
-                ),
-                icon: const Icon(Icons.play_arrow_rounded, size: 16),
-                label: const Text(
-                  '播放全部',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                ),
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  minimumSize: const Size(0, 30),
-                ),
-                onPressed: () async {
-                  await engine.setPlaybackMode(shuffle: true);
-                  await engine.playTrack(
-                    tracks.first,
-                    queue: tracks,
-                    playbackContext: const PlaybackContext(
-                      type: 'library',
-                      id: 'all',
-                      label: '全部曲库',
+          child: _selectionMode
+              ? Row(
+                  children: [
+                    InkWell(
+                      key: const Key('library_songs_select_all'),
+                      onTap: () => _toggleSelectAllVisible(tracks),
+                      borderRadius: BorderRadius.circular(AppRadii.sm),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 4,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            AgSelectionCheck(
+                              selected: allVisibleSelected,
+                              indeterminate: someVisibleSelected,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              allVisibleSelected
+                                  ? '取消全选'
+                                  : '全选 (${tracks.length})',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: AppColors.textPrimary,
+                                fontFeatures: AppTheme.tabularFigures,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                  );
-                },
-                icon: const Icon(Icons.shuffle_rounded, size: 15),
-                label: const Text(
-                  '随机',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                    const Spacer(),
+                    if (_selectedIds.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppColors.accentSoft,
+                          borderRadius: BorderRadius.circular(AppRadii.pill),
+                        ),
+                        child: Text(
+                          '已选 ${_selectedIds.length}',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.accent,
+                            fontFeatures: AppTheme.tabularFigures,
+                          ),
+                        ),
+                      ),
+                    const SizedBox(width: 6),
+                    TextButton(
+                      key: const Key('library_songs_done_selection'),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      onPressed: _exitSelectionMode,
+                      child: const Text(
+                        '完成',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              : Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '共 ${tracks.length} 首歌曲',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textSecondary,
+                          fontFeatures: AppTheme.tabularFigures,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        minimumSize: const Size(0, 30),
+                      ),
+                      onPressed: () => engine.playTrack(
+                        tracks.first,
+                        queue: tracks,
+                        playbackContext: const PlaybackContext(
+                          type: 'library',
+                          id: 'all',
+                          label: '全部曲库',
+                        ),
+                      ),
+                      icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                      label: const Text(
+                        '播放全部',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: const Size(0, 30),
+                      ),
+                      onPressed: () async {
+                        await engine.setPlaybackMode(shuffle: true);
+                        await engine.playTrack(
+                          tracks.first,
+                          queue: tracks,
+                          playbackContext: const PlaybackContext(
+                            type: 'library',
+                            id: 'all',
+                            label: '全部曲库',
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.shuffle_rounded, size: 15),
+                      label: const Text(
+                        '随机',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    OutlinedButton.icon(
+                      key: const Key('library_songs_multiselect_button'),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: const Size(0, 30),
+                      ),
+                      onPressed: () => _enterSelectionMode(),
+                      icon: const Icon(Icons.checklist_rounded, size: 15),
+                      label: const Text(
+                        '多选',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-            ],
-          ),
         ),
         const Divider(height: 1),
         Expanded(
@@ -345,24 +570,73 @@ class _SongsList extends StatelessWidget {
                 const Divider(height: 1, indent: 74),
             itemBuilder: (context, index) {
               final track = tracks[index];
+              final isSelected = _selectedIds.contains(track.id);
               return AgTrackTile(
                 track: track,
                 engine: engine,
-                isCurrent: track.id == currentId,
-                isPlaying: isPlaying,
-                onTap: () => engine.playTrack(
-                  track,
-                  queue: tracks,
-                  playbackContext: const PlaybackContext(
-                    type: 'library',
-                    id: 'all',
-                    label: '全部曲库',
-                  ),
-                ),
+                isCurrent: track.id == widget.currentId,
+                isPlaying: widget.isPlaying,
+                selectionMode: _selectionMode,
+                isSelected: isSelected,
+                onLongPress: _selectionMode
+                    ? null
+                    : () => _enterSelectionMode(track.id),
+                onTap: _selectionMode
+                    ? () => _toggleTrack(track.id)
+                    : () => engine.playTrack(
+                          track,
+                          queue: tracks,
+                          playbackContext: const PlaybackContext(
+                            type: 'library',
+                            id: 'all',
+                            label: '全部曲库',
+                          ),
+                        ),
               );
             },
           ),
         ),
+        if (_selectionMode)
+          Container(
+            decoration: const BoxDecoration(
+              color: AppColors.surfaceElevated,
+              border: Border(top: BorderSide(color: AppColors.borderStrong)),
+            ),
+            padding: EdgeInsets.fromLTRB(
+              isWide ? 24 : 16,
+              10,
+              isWide ? 24 : 16,
+              10,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    key: const Key('library_songs_batch_add_playlist'),
+                    onPressed:
+                        _selectedIds.isEmpty ? null : _batchAddToPlaylist,
+                    icon: const Icon(Icons.playlist_add_rounded, size: 18),
+                    label: Text(
+                      _selectedIds.isEmpty
+                          ? '加入歌单'
+                          : '加入歌单 (${_selectedIds.length})',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: AppTheme.tabularFigures,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  key: const Key('library_songs_batch_enqueue'),
+                  onPressed: _selectedIds.isEmpty ? null : _batchEnqueue,
+                  icon: const Icon(Icons.add_to_queue_rounded, size: 17),
+                  label: const Text('加入队列'),
+                ),
+              ],
+            ),
+          ),
       ],
     );
   }

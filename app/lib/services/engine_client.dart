@@ -185,10 +185,18 @@ abstract class OpenMusicEngineClient extends ChangeNotifier {
   Future<ScanProgressModel> scanSource(String sourceId);
 
   Future<MusicPlaylist> createPlaylist(String name, {String? description});
+  Future<MusicPlaylist> updatePlaylist(
+    String playlistId, {
+    required String name,
+    String? description,
+  });
   Future<void> deletePlaylist(String playlistId);
   Future<List<MusicTrack>> loadPlaylistTracks(String playlistId);
   Future<void> addTrackToPlaylist(String playlistId, String trackId);
+  Future<int> addTracksToPlaylist(String playlistId, List<String> trackIds);
   Future<void> removeTrackFromPlaylist(String playlistId, int position);
+  Future<int> removeTracksFromPlaylist(String playlistId, List<int> positions);
+  Future<void> reorderPlaylistTracks(String playlistId, List<String> trackIds);
   Future<MusicPlaylist> importYouTubePlaylist(String urlOrId, {String? name});
 
   Future<void> playTrack(
@@ -934,10 +942,23 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     return results;
   }
 
+  static const int _trackPageSize = 2000;
+
   @override
   Future<void> refreshAll() async {
     final srcs = await rust_api.listSources();
-    final trks = await rust_api.listTracks(limit: 5000, offset: 0);
+    final allTracks = <MusicTrack>[];
+    var offset = 0;
+    while (true) {
+      final page = await rust_api.listTracks(
+        limit: _trackPageSize,
+        offset: offset,
+      );
+      if (page.isEmpty) break;
+      allTracks.addAll(page.map(_mapTrack));
+      if (page.length < _trackPageSize) break;
+      offset += page.length;
+    }
     final pls = await rust_api.listPlaylists();
     final queue = await rust_api.getQueueSnapshot();
 
@@ -946,7 +967,7 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
       ..addAll(srcs.map(_mapSource));
     _tracks
       ..clear()
-      ..addAll(trks.map(_mapTrack));
+      ..addAll(allTracks);
     _playlists
       ..clear()
       ..addAll(pls.map(_mapPlaylist));
@@ -1092,6 +1113,21 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   }
 
   @override
+  Future<MusicPlaylist> updatePlaylist(
+    String playlistId, {
+    required String name,
+    String? description,
+  }) async {
+    final dto = await rust_api.updatePlaylist(
+      playlistId: playlistId,
+      name: name,
+      description: description,
+    );
+    await refreshAll();
+    return _mapPlaylist(dto);
+  }
+
+  @override
   Future<List<MusicTrack>> loadPlaylistTracks(String playlistId) async {
     final dtos = await rust_api.listPlaylistTracks(playlistId: playlistId);
     final mapped = dtos.map(_mapTrack).toList();
@@ -1107,10 +1143,50 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   }
 
   @override
+  Future<int> addTracksToPlaylist(
+    String playlistId,
+    List<String> trackIds,
+  ) async {
+    if (trackIds.isEmpty) return 0;
+    final added = await rust_api.addTracksToPlaylist(
+      playlistId: playlistId,
+      trackIds: trackIds,
+    );
+    await loadPlaylistTracks(playlistId);
+    return added;
+  }
+
+  @override
   Future<void> removeTrackFromPlaylist(String playlistId, int position) async {
     await rust_api.removeTrackFromPlaylist(
       playlistId: playlistId,
       position: position,
+    );
+    await loadPlaylistTracks(playlistId);
+  }
+
+  @override
+  Future<int> removeTracksFromPlaylist(
+    String playlistId,
+    List<int> positions,
+  ) async {
+    if (positions.isEmpty) return 0;
+    final removed = await rust_api.removeTracksFromPlaylist(
+      playlistId: playlistId,
+      positions: Int64List.fromList(positions),
+    );
+    await loadPlaylistTracks(playlistId);
+    return removed;
+  }
+
+  @override
+  Future<void> reorderPlaylistTracks(
+    String playlistId,
+    List<String> trackIds,
+  ) async {
+    await rust_api.reorderPlaylistTracks(
+      playlistId: playlistId,
+      trackIds: trackIds,
     );
     await loadPlaylistTracks(playlistId);
   }
@@ -2716,6 +2792,36 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   }
 
   @override
+  Future<MusicPlaylist> updatePlaylist(
+    String playlistId, {
+    required String name,
+    String? description,
+  }) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('Playlist name cannot be empty');
+    }
+    final cleanedDesc = description?.trim();
+    final idx = _playlists.indexWhere((p) => p.id == playlistId);
+    if (idx < 0) {
+      throw StateError('Playlist $playlistId not found');
+    }
+    final prev = _playlists[idx];
+    final updated = MusicPlaylist(
+      id: prev.id,
+      name: trimmed,
+      description:
+          cleanedDesc == null || cleanedDesc.isEmpty ? null : cleanedDesc,
+      sourceId: prev.sourceId,
+      externalId: prev.externalId,
+      artworkHash: prev.artworkHash,
+    );
+    _playlists[idx] = updated;
+    notifyListeners();
+    return updated;
+  }
+
+  @override
   Future<List<MusicTrack>> loadPlaylistTracks(String playlistId) async {
     return playlistTracks(playlistId);
   }
@@ -2732,6 +2838,32 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
   }
 
   @override
+  Future<int> addTracksToPlaylist(
+    String playlistId,
+    List<String> trackIds,
+  ) async {
+    if (trackIds.isEmpty) return 0;
+    final list = _playlistTracks.putIfAbsent(
+      playlistId,
+      () => List<MusicTrack>.from(playlistTracks(playlistId)),
+    );
+    final existing = list.map((t) => t.id).toSet();
+    final tracksById = {for (final t in _tracks) t.id: t};
+    var added = 0;
+    for (final trackId in trackIds) {
+      final track = tracksById[trackId];
+      if (track != null && existing.add(trackId)) {
+        list.add(track);
+        added++;
+      }
+    }
+    if (added > 0) {
+      notifyListeners();
+    }
+    return added;
+  }
+
+  @override
   Future<void> removeTrackFromPlaylist(String playlistId, int position) async {
     final list = _playlistTracks.putIfAbsent(
       playlistId,
@@ -2741,6 +2873,50 @@ class InMemoryEngineClient extends OpenMusicEngineClient {
       list.removeAt(position);
       notifyListeners();
     }
+  }
+
+  @override
+  Future<int> removeTracksFromPlaylist(
+    String playlistId,
+    List<int> positions,
+  ) async {
+    if (positions.isEmpty) return 0;
+    final list = _playlistTracks.putIfAbsent(
+      playlistId,
+      () => List<MusicTrack>.from(playlistTracks(playlistId)),
+    );
+    final removeSet = positions.toSet();
+    var removed = 0;
+    final kept = <MusicTrack>[];
+    for (var i = 0; i < list.length; i++) {
+      if (removeSet.contains(i)) {
+        removed++;
+      } else {
+        kept.add(list[i]);
+      }
+    }
+    if (removed > 0) {
+      _playlistTracks[playlistId] = kept;
+      notifyListeners();
+    }
+    return removed;
+  }
+
+  @override
+  Future<void> reorderPlaylistTracks(
+    String playlistId,
+    List<String> trackIds,
+  ) async {
+    final current = playlistTracks(playlistId);
+    final byId = {
+      for (final t in _tracks) t.id: t,
+      for (final t in current) t.id: t,
+    };
+    _playlistTracks[playlistId] = [
+      for (final id in trackIds)
+        if (byId[id] != null) byId[id]!,
+    ];
+    notifyListeners();
   }
 
   @override

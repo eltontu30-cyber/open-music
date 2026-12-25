@@ -121,6 +121,16 @@ Future<PlaylistDto> createPlaylist({
 Future<void> deletePlaylist({required String playlistId}) =>
     RustLib.instance.api.crateApiDeletePlaylist(playlistId: playlistId);
 
+Future<PlaylistDto> updatePlaylist({
+  required String playlistId,
+  required String name,
+  String? description,
+}) => RustLib.instance.api.crateApiUpdatePlaylist(
+  playlistId: playlistId,
+  name: name,
+  description: description,
+);
+
 Future<List<TrackDto>> listPlaylistTracks({required String playlistId}) =>
     RustLib.instance.api.crateApiListPlaylistTracks(playlistId: playlistId);
 
@@ -132,12 +142,36 @@ Future<void> addTrackToPlaylist({
   trackId: trackId,
 );
 
+Future<int> addTracksToPlaylist({
+  required String playlistId,
+  required List<String> trackIds,
+}) => RustLib.instance.api.crateApiAddTracksToPlaylist(
+  playlistId: playlistId,
+  trackIds: trackIds,
+);
+
 Future<void> removeTrackFromPlaylist({
   required String playlistId,
   required PlatformInt64 position,
 }) => RustLib.instance.api.crateApiRemoveTrackFromPlaylist(
   playlistId: playlistId,
   position: position,
+);
+
+Future<int> removeTracksFromPlaylist({
+  required String playlistId,
+  required Int64List positions,
+}) => RustLib.instance.api.crateApiRemoveTracksFromPlaylist(
+  playlistId: playlistId,
+  positions: positions,
+);
+
+Future<void> reorderPlaylistTracks({
+  required String playlistId,
+  required List<String> trackIds,
+}) => RustLib.instance.api.crateApiReorderPlaylistTracks(
+  playlistId: playlistId,
+  trackIds: trackIds,
 );
 
 Future<String?> artworkFilePath({required String artworkHash}) =>

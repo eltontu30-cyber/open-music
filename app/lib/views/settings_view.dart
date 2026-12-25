@@ -12,6 +12,7 @@ import '../models/music_models.dart';
 import '../providers/app_providers.dart';
 import '../services/engine_client.dart';
 import '../theme/app_theme.dart';
+import '../widgets/ag_components.dart';
 import '../widgets/equalizer_sheet.dart';
 
 /// Stable widget keys exposed for integration & widget tests.
@@ -334,6 +335,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
     return Scaffold(
       backgroundColor: AppColors.canvas,
       appBar: AppBar(
+        flexibleSpace: const AgGlassSurface(
+          borderBottom: true,
+          child: SizedBox.expand(),
+        ),
         title: const Text(
           '全局设置',
           style: TextStyle(

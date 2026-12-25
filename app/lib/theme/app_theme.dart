@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Antigravity-inspired Obsidian Dark design tokens.
@@ -45,6 +46,14 @@ abstract final class AppTheme {
     FontFeature.tabularFigures(),
   ];
 
+  static const SystemUiOverlayStyle systemOverlayStyle = SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    statusBarBrightness: Brightness.dark,
+    systemNavigationBarColor: AppColors.canvas,
+    systemNavigationBarIconBrightness: Brightness.light,
+  );
+
   static ThemeData dark() {
     const scheme = ColorScheme(
       brightness: Brightness.dark,
@@ -90,6 +99,7 @@ abstract final class AppTheme {
         backgroundColor: Colors.transparent,
         foregroundColor: AppColors.textPrimary,
         surfaceTintColor: Colors.transparent,
+        systemOverlayStyle: systemOverlayStyle,
         elevation: 0,
         scrolledUnderElevation: 0,
         centerTitle: true,

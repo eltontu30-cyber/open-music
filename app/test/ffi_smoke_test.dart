@@ -6,12 +6,17 @@ import 'package:open_music/models/music_models.dart';
 import 'package:open_music/services/engine_client.dart';
 import 'package:path/path.dart' as p;
 
-String? _findFfiBridgeDll() {
+String? _findFfiBridgeLib() {
+  final libName = Platform.isWindows
+      ? 'ffi_bridge.dll'
+      : (Platform.isMacOS ? 'libffi_bridge.dylib' : 'libffi_bridge.so');
   final candidates = [
-    p.normalize(p.join(Directory.current.path, '..', 'target', 'release', 'ffi_bridge.dll')),
-    p.normalize(p.join(Directory.current.path, '..', 'target', 'debug', 'ffi_bridge.dll')),
-    p.normalize(p.join(Directory.current.path, 'build', 'windows', 'x64', 'runner', 'Release', 'ffi_bridge.dll')),
-    p.normalize(p.join(Directory.current.path, 'build', 'windows', 'x64', 'runner', 'Debug', 'ffi_bridge.dll')),
+    p.normalize(p.join(Directory.current.path, '..', 'target', 'release', libName)),
+    p.normalize(p.join(Directory.current.path, '..', 'target', 'debug', libName)),
+    if (Platform.isWindows) ...[
+      p.normalize(p.join(Directory.current.path, 'build', 'windows', 'x64', 'runner', 'Release', libName)),
+      p.normalize(p.join(Directory.current.path, 'build', 'windows', 'x64', 'runner', 'Debug', libName)),
+    ],
   ];
   File? newest;
   DateTime? newestMtime;
@@ -61,10 +66,10 @@ void main() {
     expect(await store.read(), '[{"source_id":"s1","token_json":"{}"}]');
   });
 
-  test('RustFfiEngineClient smoke test against native ffi_bridge.dll', () async {
-    final dllPath = _findFfiBridgeDll();
-    if (dllPath == null) {
-      // Skipped cleanly when native DLL has not been built yet in pure Dart test runs.
+  test('RustFfiEngineClient smoke test against native ffi_bridge library', () async {
+    final libPath = _findFfiBridgeLib();
+    if (libPath == null) {
+      // Skipped cleanly when native library has not been built yet in pure Dart test runs.
       return;
     }
 
@@ -72,24 +77,52 @@ void main() {
     final dataDir = Directory(p.join(tmpRoot.path, 'data'))..createSync();
     final musicDir = Directory(p.join(tmpRoot.path, 'music'))..createSync();
     _writeDemoWav(p.join(musicDir.path, 'smoke_tone.wav'));
+    _writeDemoWav(p.join(musicDir.path, 'smoke_second.wav'));
 
     try {
       final client = await RustFfiEngineClient.create(
         dataDir: dataDir.path,
-        externalLibrary: ExternalLibrary.open(dllPath),
+        externalLibrary: ExternalLibrary.open(libPath),
       );
 
       await client.addLocalSource('Smoke Local', musicDir.path);
       expect(client.sources.length, 1);
-      expect(client.tracks.length, 1);
-      expect(client.tracks.first.title, 'smoke_tone');
+      expect(client.tracks.length, 2);
 
+      // Playlist batch add (with dedup), rename, reorder, and batch remove
       final pl = await client.createPlaylist('Smoke Playlist');
-      await client.addTrackToPlaylist(pl.id, client.tracks.first.id);
+      final trackIds = client.tracks.map((t) => t.id).toList();
+      final batchAdded = await client.addTracksToPlaylist(
+        pl.id,
+        [trackIds[0], trackIds[1], trackIds[0]],
+      );
+      expect(batchAdded, 2);
       final plTracks = await client.loadPlaylistTracks(pl.id);
-      expect(plTracks.length, 1);
+      expect(plTracks.map((t) => t.id).toList(), trackIds);
 
-      await client.setQueue(client.tracks, startIndex: 0);
+      final updatedPl = await client.updatePlaylist(
+        pl.id,
+        name: 'Smoke Playlist Renamed',
+        description: 'Lossless smoke desc',
+      );
+      expect(updatedPl.name, 'Smoke Playlist Renamed');
+      expect(updatedPl.description, 'Lossless smoke desc');
+
+      final reversedIds = trackIds.reversed.toList();
+      await client.reorderPlaylistTracks(pl.id, reversedIds);
+      expect(
+        client.playlistTracks(pl.id).map((t) => t.id).toList(),
+        reversedIds,
+      );
+
+      final removedCount = await client.removeTracksFromPlaylist(pl.id, [0]);
+      expect(removedCount, 1);
+      expect(
+        client.playlistTracks(pl.id).map((t) => t.id).toList(),
+        [reversedIds[1]],
+      );
+
+      await client.setQueue([client.tracks.first], startIndex: 0);
       expect(client.playback.queue.tracks.length, 1);
 
       // Phase 3A native FFI DSP, queue & context persistence smoke checks
@@ -134,7 +167,7 @@ void main() {
       client.dispose();
       final reopened = await RustFfiEngineClient.create(
         dataDir: dataDir.path,
-        externalLibrary: ExternalLibrary.open(dllPath),
+        externalLibrary: ExternalLibrary.open(libPath),
       );
       expect(reopened.playback.queue.tracks.length, 3);
       expect(reopened.playback.context?.label, 'Smoke Playlist');

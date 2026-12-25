@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -198,12 +199,15 @@ class _OpenMusicRootAppState extends State<OpenMusicRootApp>
         engineClientProvider.overrideWithValue(widget.engine),
         audioHandlerProvider.overrideWithValue(widget.audioHandler),
       ],
-      child: MaterialApp.router(
-        title: 'Open Music',
-        debugShowCheckedModeBanner: false,
-        themeMode: ThemeMode.dark,
-        darkTheme: AppTheme.dark(),
-        routerConfig: _router,
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: AppTheme.systemOverlayStyle,
+        child: MaterialApp.router(
+          title: 'Open Music',
+          debugShowCheckedModeBanner: false,
+          themeMode: ThemeMode.dark,
+          darkTheme: AppTheme.dark(),
+          routerConfig: _router,
+        ),
       ),
     );
   }
@@ -251,10 +255,7 @@ class OpenMusicShell extends StatelessWidget {
                     onSelect: _onSelectIndex,
                   ),
                 Expanded(
-                  child: SafeArea(
-                    bottom: false,
-                    child: navigationShell,
-                  ),
+                  child: navigationShell,
                 ),
               ],
             ),
