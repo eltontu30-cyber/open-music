@@ -45,7 +45,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use storage_db::{LibraryDb, StorageError, StoredPlaybackSession};
 use stream_cache::{
-    CacheError, CachedStreamReader, ChunkedStreamCache, DEFAULT_CHUNK_SIZE, DEFAULT_PREFETCH_CHUNKS,
+    CacheError, CachedStreamReader, ChunkedStreamCache, NetworkRecoveryGate, RetryPolicy,
+    DEFAULT_PREFETCH_CHUNKS, DEFAULT_STREAM_CHUNK_SIZE,
 };
 use thiserror::Error;
 use tokio::runtime::Handle;
@@ -223,6 +224,8 @@ pub struct OpenMusicApp {
     inner: Arc<OpenMusicAppInner>,
 }
 
+type CachedSourceMap = HashMap<SourceId, (String, Arc<dyn FileSystemSource>)>;
+
 struct OpenMusicAppInner {
     db: Arc<LibraryDb>,
     scanner: MetadataScanner,
@@ -248,6 +251,11 @@ struct OpenMusicAppInner {
     token_provider: Arc<cloud::InMemoryTokenProvider>,
     cloud_auth: Arc<cloud::CloudAuthManager>,
     pending_oauth_meta: Mutex<HashMap<String, PendingCloudMeta>>,
+    /// Long-lived `FileSystemSource` cache keyed by `SourceId` (preserving HTTP/2 connection pools
+    /// and Google Drive `path -> file_id` caches across tracks). Value is `(config_json, source)`.
+    source_cache: parking_lot::RwLock<CachedSourceMap>,
+    /// Shared network recovery gate notified whenever connectivity transitions back online.
+    network_gate: Arc<NetworkRecoveryGate>,
 }
 
 /// Resolve a Symphonia probe extension hint from `remote_key` (only if in
@@ -324,6 +332,8 @@ impl OpenMusicApp {
                 token_provider,
                 cloud_auth,
                 pending_oauth_meta: Mutex::new(HashMap::new()),
+                source_cache: parking_lot::RwLock::new(HashMap::new()),
+                network_gate: Arc::new(NetworkRecoveryGate::new()),
             }),
         };
 
@@ -510,6 +520,11 @@ impl OpenMusicApp {
     pub fn delete_source(&self, source_id: &SourceId) -> Result<(), AppError> {
         self.inner.db.delete_source(source_id)?;
         self.inner.token_provider.remove_tokens(source_id);
+        self.inner.source_cache.write().remove(source_id);
+        let _ = self
+            .inner
+            .db
+            .delete_setting(&gdrive_path_cache_setting_key(source_id));
 
         // Prune any queued tracks belonging to the deleted source and stop active playback if affected.
         let (stop_active, updated_snap) = {
@@ -1866,24 +1881,54 @@ impl OpenMusicAppInner {
         &self,
         record: &SourceRecord,
     ) -> Result<Arc<dyn FileSystemSource>, AppError> {
-        match record.kind {
+        // Reuse cached long-lived source (keeps HTTP/2 TLS pool & Google Drive path_cache warm)
+        if record.kind != SourceKind::YouTube {
+            if let Some((cached_cfg, cached_src)) = self.source_cache.read().get(&record.id) {
+                if cached_cfg == &record.config_json {
+                    return Ok(Arc::clone(cached_src));
+                }
+            }
+        }
+
+        let built: Arc<dyn FileSystemSource> = match record.kind {
             SourceKind::Local => {
                 let cfg: LocalConfig = serde_json::from_str(&record.config_json)
                     .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
-                Ok(Arc::new(LocalSource::new(record.id.clone(), cfg.root_path)))
+                Arc::new(LocalSource::new(record.id.clone(), cfg.root_path))
             }
             SourceKind::WebDav => {
                 let cfg: WebDavConfig = serde_json::from_str(&record.config_json)
                     .map_err(|e| AppError::InvalidConfig(e.to_string()))?;
-                Ok(Arc::new(WebDavSource::new(record.id.clone(), cfg)?))
+                Arc::new(WebDavSource::new(record.id.clone(), cfg)?)
             }
-            SourceKind::GoogleDrive
-            | SourceKind::OneDrive
-            | SourceKind::Dropbox
-            | SourceKind::S3 => Ok(cloud::build_cloud_fs_source(
-                record,
-                self.token_provider.clone(),
-            )?),
+            SourceKind::GoogleDrive => {
+                let cfg: source_cloud::GoogleDriveConfig =
+                    serde_json::from_str(&record.config_json).map_err(|e| {
+                        AppError::InvalidConfig(format!("invalid GoogleDriveConfig: {e}"))
+                    })?;
+                let gdrive = Arc::new(source_cloud::GoogleDriveSource::new(
+                    record.id.clone(),
+                    cfg,
+                    self.token_provider.clone(),
+                )?);
+                let setting_key = gdrive_path_cache_setting_key(&record.id);
+                if let Ok(Some(raw)) = self.db.get_setting(&setting_key) {
+                    if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                        gdrive.seed_path_cache(map);
+                    }
+                }
+                let db_ref = Arc::clone(&self.db);
+                let persist_key = setting_key.clone();
+                gdrive.set_on_path_cache_changed(Arc::new(move |map| {
+                    if let Ok(json) = serde_json::to_string(&map) {
+                        let _ = db_ref.set_setting(&persist_key, &json);
+                    }
+                }));
+                gdrive
+            }
+            SourceKind::OneDrive | SourceKind::Dropbox | SourceKind::S3 => {
+                cloud::build_cloud_fs_source(record, self.token_provider.clone())?
+            }
             #[cfg(feature = "youtube-source")]
             SourceKind::YouTube => {
                 let cfg: source_youtube::YouTubeConfig =
@@ -1892,18 +1937,88 @@ impl OpenMusicAppInner {
                 let pref = youtube::quality_tier_to_youtube_preference(
                     self.network_policy.effective_quality(),
                 );
-                Ok(Arc::new(
-                    youtube::YouTubeRangeSource::with_quality_and_policy(
-                        yt,
-                        pref,
-                        Some(self.network_policy.clone()),
-                    ),
+                Arc::new(youtube::YouTubeRangeSource::with_quality_and_policy(
+                    yt,
+                    pref,
+                    Some(self.network_policy.clone()),
                 ))
             }
             #[cfg(not(feature = "youtube-source"))]
-            SourceKind::YouTube => Err(AppError::InvalidConfig(
-                "youtube-source feature is disabled".to_string(),
-            )),
+            SourceKind::YouTube => {
+                return Err(AppError::InvalidConfig(
+                    "youtube-source feature is disabled".to_string(),
+                ));
+            }
+        };
+
+        if record.kind != SourceKind::YouTube {
+            self.source_cache.write().insert(
+                record.id.clone(),
+                (record.config_json.clone(), Arc::clone(&built)),
+            );
+        }
+        Ok(built)
+    }
+
+    fn resolve_direct_local_path(
+        &self,
+        record: &SourceRecord,
+        remote_key: &str,
+    ) -> Option<PathBuf> {
+        if record.kind != SourceKind::Local {
+            return None;
+        }
+        let cfg: LocalConfig = serde_json::from_str(&record.config_json).ok()?;
+        let rel = remote_key.trim_start_matches(['/', '\\']);
+        let candidate = PathBuf::from(cfg.root_path).join(rel);
+        if candidate.is_file() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    fn configure_remote_stream_cache(
+        self: &Arc<Self>,
+        cache: &Arc<ChunkedStreamCache>,
+        track_id: &TrackId,
+        total_size: u64,
+        persist_complete_for_replay: bool,
+    ) {
+        let policy = Arc::clone(&self.network_policy);
+        cache.set_on_chunk_fetched(Arc::new(move |bytes, elapsed| {
+            policy.record_throughput(bytes, elapsed);
+        }));
+
+        if persist_complete_for_replay {
+            let weak_inner = Arc::downgrade(self);
+            let tid = track_id.clone();
+            cache.set_on_complete(Arc::new(move |completed_cache| {
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                if let Ok(handle) = Handle::try_current() {
+                    let tid = tid.clone();
+                    handle.spawn(async move {
+                        let dest = inner.complete_cache_file_path(&tid);
+                        if dest.is_file() {
+                            return;
+                        }
+                        if let Ok(written) = completed_cache.export_sequential_file(&dest).await {
+                            let app = OpenMusicApp {
+                                inner: Arc::clone(&inner),
+                            };
+                            let _ = app.record_cache_entry(
+                                &tid,
+                                &dest,
+                                Some(total_size),
+                                written,
+                                true,
+                            );
+                        }
+                    });
+                }
+            }));
         }
     }
 
@@ -1933,8 +2048,9 @@ impl OpenMusicAppInner {
             .get_source(&track.source_id)?
             .ok_or_else(|| AppError::NotFound(format!("source {}", track.source_id)))?;
 
-        // Trigger cache quota LRU eviction while protecting the track being opened
-        let _ = self.as_app().enforce_cache_quota_excluding(Some(&track.id));
+        // Run cache quota LRU eviction asynchronously so it never stalls playback startup
+        self.as_app()
+            .spawn_cache_quota_enforcement(Some(track.id.clone()));
 
         let net_snap = self.network_policy.snapshot();
         let cached_complete = self
@@ -1942,33 +2058,25 @@ impl OpenMusicAppInner {
             .cached_complete_file_path(&track.id)
             .filter(|p| p.is_file());
 
+        // Zero-copy direct read for already-cached / pinned complete offline tracks
         if let Some(cached_path) = cached_complete
             .as_ref()
             .filter(|_| self.network_policy.should_prefer_offline_cache())
         {
-            if let (Some(parent), Some(file_name)) = (
-                cached_path.parent(),
-                cached_path.file_name().and_then(|n| n.to_str()),
-            ) {
-                let total_size = std::fs::metadata(cached_path)
-                    .map_err(CacheError::Io)?
-                    .len();
-                let local_src: Arc<dyn FileSystemSource> =
-                    Arc::new(LocalSource::new(track.source_id.clone(), parent));
-                let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
-                let cache_file = self
-                    .cache_dir
-                    .join(format!("{}-{seq}.session.cache", track.id.0));
-                let cache = ChunkedStreamCache::open(
-                    local_src,
-                    format!("/{file_name}"),
-                    total_size,
-                    cache_file,
-                    DEFAULT_CHUNK_SIZE,
-                    0,
-                )?;
-                return Ok((CachedStreamReader::new(cache, Handle::current()), track));
-            }
+            let total_size = std::fs::metadata(cached_path)
+                .map_err(CacheError::Io)?
+                .len();
+            let cache = ChunkedStreamCache::open_local_readonly(cached_path, total_size)?;
+            return Ok((CachedStreamReader::new(cache, Handle::current()), track));
+        }
+
+        // Zero-copy direct read for local filesystem tracks
+        if let Some(local_path) = self.resolve_direct_local_path(&record, &track.remote_key) {
+            let total_size = std::fs::metadata(&local_path)
+                .map_err(CacheError::Io)?
+                .len();
+            let cache = ChunkedStreamCache::open_local_readonly(&local_path, total_size)?;
+            return Ok((CachedStreamReader::new(cache, Handle::current()), track));
         }
 
         if record.kind != SourceKind::Local && net_snap.network_state == NetworkState::Offline {
@@ -2003,22 +2111,38 @@ impl OpenMusicAppInner {
         let skip_delete = cached_complete.as_deref();
         self.cleanup_stale_session_cache_files(&track.id, skip_delete);
 
-        let prefetch_chunks = if record.kind == SourceKind::Local {
-            DEFAULT_PREFETCH_CHUNKS
+        let (prefetch_chunks, prefetch_concurrency) = if record.kind == SourceKind::Local {
+            (DEFAULT_PREFETCH_CHUNKS, 1)
+        } else if net_snap.recommended_prefetch_chunks >= 3 {
+            // Wi-Fi healthy: 6 × 512 KiB = 3 MiB lookahead across 3 concurrent HTTP/2 streams
+            (6, 3)
         } else {
-            net_snap.recommended_prefetch_chunks as usize
+            (net_snap.recommended_prefetch_chunks as usize, 1)
         };
         let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
         let cache_file = self.cache_dir.join(format!("{}-{seq}.cache", track.id.0));
-        let cache = ChunkedStreamCache::open(
+        let cache = ChunkedStreamCache::open_with_options(
             source,
             track.remote_key.clone(),
             total_size,
             cache_file,
-            DEFAULT_CHUNK_SIZE,
+            DEFAULT_STREAM_CHUNK_SIZE,
             prefetch_chunks,
+            prefetch_concurrency,
+            RetryPolicy::production(),
+            Arc::clone(&self.network_gate),
         )?;
-        Ok((CachedStreamReader::new(cache, Handle::current()), track))
+        self.configure_remote_stream_cache(
+            &cache,
+            &track.id,
+            total_size,
+            record.kind != SourceKind::Local,
+        );
+        let rt = Handle::current();
+        if record.kind != SourceKind::Local {
+            cache.trigger_prefetch(0, &rt);
+        }
+        Ok((CachedStreamReader::new(cache, rt), track))
     }
 
     #[cfg(feature = "youtube-source")]
@@ -2044,8 +2168,9 @@ impl OpenMusicAppInner {
             .get_source(&track.source_id)?
             .ok_or_else(|| AppError::NotFound(format!("source {}", track.source_id)))?;
 
-        // Trigger cache quota LRU eviction while protecting the track being opened
-        let _ = self.as_app().enforce_cache_quota_excluding(Some(&track.id));
+        // Run cache quota LRU eviction asynchronously so it never stalls playback startup
+        self.as_app()
+            .spawn_cache_quota_enforcement(Some(track.id.clone()));
 
         let net_snap = self.network_policy.snapshot();
         let cached_complete = self
@@ -2053,38 +2178,35 @@ impl OpenMusicAppInner {
             .cached_complete_file_path(&track.id)
             .filter(|p| p.is_file());
 
+        // Zero-copy direct read for already-cached / pinned complete offline tracks
         if let Some(cached_path) = cached_complete
             .as_ref()
             .filter(|_| self.network_policy.should_prefer_offline_cache())
         {
-            if let (Some(parent), Some(file_name)) = (
-                cached_path.parent(),
-                cached_path.file_name().and_then(|n| n.to_str()),
-            ) {
-                let total_size = std::fs::metadata(cached_path)
-                    .map_err(CacheError::Io)?
-                    .len();
-                let local_src: Arc<dyn FileSystemSource> =
-                    Arc::new(LocalSource::new(track.source_id.clone(), parent));
-                let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
-                let cache_file = self
-                    .cache_dir
-                    .join(format!("{}-{seq}.session.cache", track.id.0));
-                let cache = ChunkedStreamCache::open(
-                    local_src,
-                    format!("/{file_name}"),
-                    total_size,
-                    cache_file,
-                    DEFAULT_CHUNK_SIZE,
-                    0,
-                )?;
-                return Ok((
-                    CachedStreamReader::new(cache, Handle::current()),
-                    track,
-                    None,
-                    None,
-                ));
-            }
+            let total_size = std::fs::metadata(cached_path)
+                .map_err(CacheError::Io)?
+                .len();
+            let cache = ChunkedStreamCache::open_local_readonly(cached_path, total_size)?;
+            return Ok((
+                CachedStreamReader::new(cache, Handle::current()),
+                track,
+                None,
+                None,
+            ));
+        }
+
+        // Zero-copy direct read for local filesystem tracks
+        if let Some(local_path) = self.resolve_direct_local_path(&record, &track.remote_key) {
+            let total_size = std::fs::metadata(&local_path)
+                .map_err(CacheError::Io)?
+                .len();
+            let cache = ChunkedStreamCache::open_local_readonly(&local_path, total_size)?;
+            return Ok((
+                CachedStreamReader::new(cache, Handle::current()),
+                track,
+                None,
+                None,
+            ));
         }
 
         if record.kind != SourceKind::Local && net_snap.network_state == NetworkState::Offline {
@@ -2173,23 +2295,39 @@ impl OpenMusicAppInner {
         let skip_delete = cached_complete.as_deref();
         self.cleanup_stale_session_cache_files(&track.id, skip_delete);
 
-        let prefetch_chunks = if record.kind == SourceKind::Local {
-            DEFAULT_PREFETCH_CHUNKS
+        let (prefetch_chunks, prefetch_concurrency) = if record.kind == SourceKind::Local {
+            (DEFAULT_PREFETCH_CHUNKS, 1)
+        } else if net_snap.recommended_prefetch_chunks >= 3 {
+            // Wi-Fi healthy: 6 × 512 KiB = 3 MiB lookahead across 3 concurrent HTTP/2 streams
+            (6, 3)
         } else {
-            net_snap.recommended_prefetch_chunks as usize
+            (net_snap.recommended_prefetch_chunks as usize, 1)
         };
         let seq = self.cache_session_seq.fetch_add(1, Ordering::Relaxed);
         let cache_file = self.cache_dir.join(format!("{}-{seq}.cache", track.id.0));
-        let cache = ChunkedStreamCache::open(
+        let cache = ChunkedStreamCache::open_with_options(
             source,
             track.remote_key.clone(),
             total_size,
             cache_file,
-            DEFAULT_CHUNK_SIZE,
+            DEFAULT_STREAM_CHUNK_SIZE,
             prefetch_chunks,
+            prefetch_concurrency,
+            RetryPolicy::production(),
+            Arc::clone(&self.network_gate),
         )?;
+        self.configure_remote_stream_cache(
+            &cache,
+            &track.id,
+            total_size,
+            record.kind != SourceKind::Local && record.kind != SourceKind::YouTube,
+        );
+        let rt = Handle::current();
+        if record.kind != SourceKind::Local {
+            cache.trigger_prefetch(0, &rt);
+        }
         Ok((
-            CachedStreamReader::new(cache, Handle::current()),
+            CachedStreamReader::new(cache, rt),
             track,
             chosen_yt_quality,
             resolved_url,
@@ -2373,11 +2511,16 @@ impl OpenMusicAppInner {
             let _ = self.app_events_tx.send(AppPlaybackEvent::SpeedChanged(1.0));
         }
 
+        let mut queue_changed = false;
         if sync_queue_on_direct_play {
-            let snap = {
+            let (changed, snap) = {
                 let mut q = self.queue.lock();
+                let mut mutated = false;
                 if let Some(idx) = q.tracks.iter().position(|t| t.id == track.id) {
-                    q.current_index = Some(idx);
+                    if q.current_index != Some(idx) {
+                        q.current_index = Some(idx);
+                        mutated = true;
+                    }
                     if q.played_indices.len() >= q.tracks.len() {
                         q.played_indices.clear();
                     }
@@ -2388,12 +2531,16 @@ impl OpenMusicAppInner {
                     q.context = None;
                     q.played_indices.clear();
                     q.played_indices.insert(0);
+                    mutated = true;
                 }
-                QueueSnapshot::from(&*q)
+                (mutated, QueueSnapshot::from(&*q))
             };
-            let _ = self
-                .app_events_tx
-                .send(AppPlaybackEvent::QueueUpdated(snap));
+            queue_changed = changed;
+            if changed {
+                let _ = self
+                    .app_events_tx
+                    .send(AppPlaybackEvent::QueueUpdated(snap));
+            }
         }
 
         *self.active_track_id.lock() = Some(track.id.clone());
@@ -2406,12 +2553,15 @@ impl OpenMusicAppInner {
                 timeout_threshold: source_youtube::DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD,
             });
         }
-        let _ = self.as_app().enforce_cache_quota_excluding(Some(&track.id));
 
         let start_ms = start_position_ms.unwrap_or(0);
         self.last_position_ms.store(start_ms, Ordering::Relaxed);
         self.restored_position_ms.store(0, Ordering::Relaxed);
-        let _ = self.persist_full_session_now(Some(start_ms));
+        if queue_changed {
+            let _ = self.persist_full_session_now(Some(start_ms));
+        } else {
+            let _ = self.persist_position_only(Some(start_ms));
+        }
 
         self.audio
             .play_stream_from(reader, meta, start_position_ms)?;
@@ -2519,6 +2669,10 @@ impl OpenMusicAppInner {
             .send(AppPlaybackEvent::QueueUpdated(snap));
         Some(track)
     }
+}
+
+fn gdrive_path_cache_setting_key(source_id: &SourceId) -> String {
+    format!("gdrive.path_cache.{}", source_id.0)
 }
 
 fn export_source_tokens_with(

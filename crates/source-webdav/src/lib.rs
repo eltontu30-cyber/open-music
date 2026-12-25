@@ -9,6 +9,7 @@ use reqwest::header::{HeaderValue, RANGE};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 use url::{Host, Url};
 
 fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
@@ -73,7 +74,16 @@ impl WebDavSource {
         let base_url = Url::parse(&normalized)
             .map_err(|e| SourceError::InvalidConfig(format!("invalid WebDAV URL: {e}")))?;
 
-        let mut builder = Client::builder().user_agent("OpenMusic/0.1");
+        let mut builder = Client::builder()
+            .user_agent("OpenMusic/0.1")
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true);
         if is_local_or_private_url(&base_url) {
             builder = builder.no_proxy();
         }

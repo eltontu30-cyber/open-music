@@ -432,6 +432,9 @@ class NativeSystemAudioController implements AudioFocusSystemAudioController {
 
   @override
   Future<AppNetworkState?> getNetworkState() async {
+    if (_isIOS) {
+      return IosNativeBridge.getNetworkState();
+    }
     if (_isAndroid) {
       return AndroidAudioNativeBridge.getNetworkState();
     }
@@ -440,7 +443,9 @@ class NativeSystemAudioController implements AudioFocusSystemAudioController {
 
   @override
   void addNetworkStateListener(void Function(AppNetworkState state) listener) {
-    if (_isAndroid) {
+    if (_isIOS) {
+      IosNativeBridge.addNetworkStateListener(listener);
+    } else if (_isAndroid) {
       AndroidAudioNativeBridge.addNetworkStateListener(listener);
     }
   }
@@ -449,7 +454,9 @@ class NativeSystemAudioController implements AudioFocusSystemAudioController {
   void removeNetworkStateListener(
     void Function(AppNetworkState state) listener,
   ) {
-    if (_isAndroid) {
+    if (_isIOS) {
+      IosNativeBridge.removeNetworkStateListener(listener);
+    } else if (_isAndroid) {
       AndroidAudioNativeBridge.removeNetworkStateListener(listener);
     }
   }

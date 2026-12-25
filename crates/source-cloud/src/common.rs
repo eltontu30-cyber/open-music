@@ -6,7 +6,16 @@ use core_model::{SourceError, SourceId, TokenProvider};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::time::Duration;
 use url::{Host, Url};
+
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 8;
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
     ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
@@ -53,16 +62,27 @@ pub fn is_local_or_private_url_str(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn build_http_client() -> Result<Client, SourceError> {
+fn configured_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .user_agent("OpenMusic/0.1")
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(HTTP_POOL_MAX_IDLE_PER_HOST)
+        .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+        .http2_keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+        .http2_keep_alive_while_idle(true)
+}
+
+pub fn build_http_client() -> Result<Client, SourceError> {
+    configured_client_builder()
         .build()
         .map_err(|e| SourceError::Network(format!("failed to build HTTP client: {e}")))
 }
 
 pub fn build_direct_http_client() -> Result<Client, SourceError> {
-    Client::builder()
-        .user_agent("OpenMusic/0.1")
+    configured_client_builder()
         .no_proxy()
         .build()
         .map_err(|e| SourceError::Network(format!("failed to build direct HTTP client: {e}")))

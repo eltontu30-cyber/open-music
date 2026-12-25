@@ -136,6 +136,12 @@ impl MediaSource for StreamMediaSource {
 struct SharedControl {
     paused: AtomicBool,
     stop_flag: AtomicBool,
+    /// True while pre-filling PCM before initial playback/post-seek or refilling after a
+    /// mid-stream network underrun. The RT callback outputs silence until cleared.
+    buffering: AtomicBool,
+    /// True once the decode thread has reached container EOF so the RT callback drains the
+    /// final ring-buffer tail without entering rebuffering.
+    eof_reached: AtomicBool,
     /// Set once the decode worker thread exits (EOF or error) so stale Pause/Resume/Seek
     /// commands do not emit bogus state transitions on a dead worker.
     finished: AtomicBool,
@@ -155,6 +161,8 @@ impl SharedControl {
         Self {
             paused: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
+            buffering: AtomicBool::new(true),
+            eof_reached: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             flush_rb: AtomicBool::new(false),
             rebuild_output: AtomicBool::new(false),
@@ -420,32 +428,55 @@ fn build_typed_output_stream<T>(
 where
     T: Sample + SizedSample + FromSample<f32>,
 {
+    const FADE_SAMPLES: u32 = 64;
     let cb_control = control.clone();
     let err_control = control.clone();
+    let mut was_muted = true;
+    let mut fade_in_step: u32 = 0;
+
     device
         .build_output_stream(
             stream_cfg,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 if cb_control.flush_rb.swap(false, Ordering::Acquire) {
                     cons.clear();
+                    was_muted = true;
                 }
                 if cb_control.paused.load(Ordering::Relaxed)
                     || cb_control.stop_flag.load(Ordering::Relaxed)
+                    || cb_control.buffering.load(Ordering::Acquire)
                 {
+                    was_muted = true;
                     data.fill(T::EQUILIBRIUM);
                     return;
                 }
+
+                if was_muted {
+                    was_muted = false;
+                    fade_in_step = 0;
+                }
+
                 let vol = cb_control.volume();
-                // Unity-gain fast path (1.0 on mobile so hardware/AirPods volume is sole attenuator)
-                if (vol - 1.0).abs() < 1e-6 {
-                    for sample in data.iter_mut() {
-                        let s = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-                        *sample = T::from_sample(s);
-                    }
-                } else {
-                    for sample in data.iter_mut() {
-                        let s = (cons.try_pop().unwrap_or(0.0) * vol).clamp(-1.0, 1.0);
-                        *sample = T::from_sample(s);
+                let unity = (vol - 1.0).abs() < 1e-6;
+                let eof = cb_control.eof_reached.load(Ordering::Acquire);
+
+                for sample in data.iter_mut() {
+                    if let Some(raw) = cons.try_pop() {
+                        let mut s = if unity { raw } else { raw * vol };
+                        if fade_in_step < FADE_SAMPLES {
+                            fade_in_step += 1;
+                            let gain = (fade_in_step as f32) / (FADE_SAMPLES as f32);
+                            s *= gain;
+                        }
+                        *sample = T::from_sample(s.clamp(-1.0, 1.0));
+                    } else {
+                        *sample = T::EQUILIBRIUM;
+                        if !eof {
+                            // Mid-stream network underrun: enter buffering so decode thread
+                            // refills a clean safety margin before resuming (prevents stutter).
+                            cb_control.buffering.store(true, Ordering::Release);
+                            was_muted = true;
+                        }
                     }
                 }
             },
@@ -468,9 +499,9 @@ fn open_output_stream_with_format(
     let out_sample_rate = stream_cfg.sample_rate.0;
     let out_channels = stream_cfg.channels as usize;
 
-    // Lock-free PCM ring buffer (~400ms of audio at output sample rate)
-    let rb_capacity = ((out_sample_rate as usize) * out_channels * 2) / 5;
-    let rb = HeapRb::<f32>::new(rb_capacity.max(8192));
+    // Lock-free PCM ring buffer (~2.5s of audio at output sample rate for mobile/cloud jitter immunity)
+    let rb_capacity = ((out_sample_rate as usize) * out_channels * 5) / 2;
+    let rb = HeapRb::<f32>::new(rb_capacity.max(16_384));
     let (prod, cons) = rb.split();
     control.flush_rb.store(false, Ordering::Release);
 
@@ -637,17 +668,35 @@ fn run_playback_loop(
         return Ok(());
     }
 
+    // Start CoreAudio/WASAPI in silent pre-buffer mode; release audio once ~300ms of PCM
+    // is queued in the 2.5s ring buffer (or ~500ms after a mid-stream network underrun).
+    let initial_prebuffer_samples =
+        |sr: u32, ch: usize| -> usize { (((sr as usize) * ch * 3) / 10).max(4096) };
+    let rebuffer_target_samples =
+        |sr: u32, ch: usize| -> usize { (((sr as usize) * ch) / 2).max(8192) };
+    control.buffering.store(true, Ordering::Release);
+    control.eof_reached.store(false, Ordering::Release);
+    let mut reported_buffering = true;
+    let mut current_buffer_target = initial_prebuffer_samples(out_sample_rate, out_channels);
+
     stream
         .play()
         .map_err(|e| AudioError::Output(e.to_string()))?;
-    if !control.stop_flag.load(Ordering::SeqCst) {
-        let _ = events_tx.send(PlaybackEvent::StateChanged(PlaybackState::Playing));
-    }
 
     let mut sample_buf: Option<(SignalSpec, SampleBuffer<f32>)> = None;
     let mut stream_paused = false;
 
     'decode: while !control.stop_flag.load(Ordering::Relaxed) {
+        // Detect if the RT callback entered rebuffering due to a mid-stream network underrun
+        if control.buffering.load(Ordering::Acquire) && !reported_buffering {
+            reported_buffering = true;
+            current_buffer_target = rebuffer_target_samples(out_sample_rate, out_channels);
+            if !control.paused.load(Ordering::Relaxed) && !control.stop_flag.load(Ordering::Relaxed)
+            {
+                let _ = events_tx.send(PlaybackEvent::StateChanged(PlaybackState::Buffering));
+            }
+        }
+
         // Rebuild output stream cleanly if route changed / CoreAudio interrupted
         if control.rebuild_output.swap(false, Ordering::SeqCst) {
             tracing::warn!("cpal output stream rebuild scheduled");
@@ -659,6 +708,10 @@ fn run_playback_loop(
                     out_channels = new_ch;
                     prod = new_prod;
                     await_rb_flush = false;
+                    control.buffering.store(true, Ordering::Release);
+                    reported_buffering = true;
+                    current_buffer_target =
+                        initial_prebuffer_samples(out_sample_rate, out_channels);
                     if control.paused.load(Ordering::Relaxed) {
                         stream_paused = true;
                     } else if let Err(e) = stream.play() {
@@ -685,6 +738,10 @@ fn run_playback_loop(
             ) {
                 decoder.reset();
                 dsp_chain.reset();
+                control.eof_reached.store(false, Ordering::Release);
+                control.buffering.store(true, Ordering::Release);
+                reported_buffering = true;
+                current_buffer_target = initial_prebuffer_samples(out_sample_rate, out_channels);
                 control.flush_rb.store(true, Ordering::Release);
                 await_rb_flush = true;
                 if !stream_paused
@@ -746,6 +803,15 @@ fn run_playback_loop(
             Err(SymphoniaError::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                control.eof_reached.store(true, Ordering::Release);
+                if control.buffering.swap(false, Ordering::AcqRel) {
+                    reported_buffering = false;
+                    if !control.paused.load(Ordering::Relaxed)
+                        && !control.stop_flag.load(Ordering::Relaxed)
+                    {
+                        let _ = events_tx.send(PlaybackEvent::StateChanged(PlaybackState::Playing));
+                    }
+                }
                 let tail = dsp_chain.flush(out_channels, out_sample_rate);
                 let mut offset = 0;
                 let mut interrupted_for_seek = false;
@@ -961,6 +1027,18 @@ fn run_playback_loop(
 
             let pushed = prod.push_slice(&adapted[offset..]);
             offset += pushed;
+
+            // Release pre-buffering / rebuffering once enough PCM is queued in the ring buffer
+            if reported_buffering && prod.occupied_len() >= current_buffer_target {
+                control.buffering.store(false, Ordering::Release);
+                reported_buffering = false;
+                if !control.paused.load(Ordering::Relaxed)
+                    && !control.stop_flag.load(Ordering::Relaxed)
+                {
+                    let _ = events_tx.send(PlaybackEvent::StateChanged(PlaybackState::Playing));
+                }
+            }
+
             if offset < adapted.len() {
                 thread::sleep(Duration::from_millis(5));
             }
@@ -1842,7 +1920,15 @@ mod tests {
             "unexpected frame count: {out_frames} vs {expected_frames}"
         );
         let up_mono: Vec<f32> = up_out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
-        assert!(goertzel_mag(&up_mono[512..up_mono.len() - 512], 48_000.0, 1000.0) > 0.2);
+        // Trim steady-state window to an exact multiple of 48 samples (1000 Hz period at 48 kHz)
+        // so Goertzel integer-bin rounding has zero scalloping loss regardless of filter group delay.
+        let steady = &up_mono[512..up_mono.len() - 512];
+        let aligned_len = (steady.len() / 48) * 48;
+        let mag = goertzel_mag(&steady[..aligned_len], 48_000.0, 1000.0);
+        assert!(
+            mag > 0.2,
+            "expected strong 1kHz tone after 44.1->48kHz resample, got {mag:.4}"
+        );
     }
 
     #[test]

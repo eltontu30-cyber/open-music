@@ -268,7 +268,19 @@ impl OpenMusicApp {
         &self,
         state: NetworkState,
     ) -> Result<NetworkPolicySnapshot, AppError> {
-        Ok(self.inner.network_policy.set_network_state(state))
+        let prev = self.inner.network_policy.network_state();
+        let snap = self.inner.network_policy.set_network_state(state);
+        match state {
+            NetworkState::Offline => self.inner.network_gate.set_offline(true),
+            NetworkState::Wifi | NetworkState::Cellular => {
+                if prev == NetworkState::Offline {
+                    self.inner.network_gate.notify_network_restored();
+                } else {
+                    self.inner.network_gate.set_offline(false);
+                }
+            }
+        }
+        Ok(snap)
     }
 
     pub fn set_streaming_quality_policy(

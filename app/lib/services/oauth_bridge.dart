@@ -132,6 +132,7 @@ class IosNativeBridge {
   static final List<void Function(double volume)> _volumeListeners = [];
   static final List<void Function(AudioRouteInfo route, double? volume)>
       _routeListeners = [];
+  static final List<void Function(AppNetworkState state)> _networkListeners = [];
 
   static bool get isSupported => !kIsWeb && Platform.isIOS;
 
@@ -175,8 +176,55 @@ class IosNativeBridge {
               }
             }
           }
+        case 'onNetworkStateChanged':
+          final parsed = _parseNetworkState(call.arguments);
+          if (parsed != null) {
+            for (final listener in List.of(_networkListeners)) {
+              listener(parsed);
+            }
+          }
       }
     });
+  }
+
+  static AppNetworkState? _parseNetworkState(Object? raw) {
+    if (raw is! String) return null;
+    switch (raw.trim().toLowerCase()) {
+      case 'wifi':
+        return AppNetworkState.wifi;
+      case 'cellular':
+        return AppNetworkState.cellular;
+      case 'offline':
+        return AppNetworkState.offline;
+      default:
+        return null;
+    }
+  }
+
+  static Future<AppNetworkState?> getNetworkState() async {
+    if (!isSupported) return null;
+    _ensureHandlerRegistered();
+    try {
+      final raw = await _channel.invokeMethod<Object?>('getNetworkState');
+      return _parseNetworkState(raw);
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static void addNetworkStateListener(
+    void Function(AppNetworkState state) listener,
+  ) {
+    if (!_networkListeners.contains(listener)) {
+      _networkListeners.add(listener);
+    }
+    _ensureHandlerRegistered();
+  }
+
+  static void removeNetworkStateListener(
+    void Function(AppNetworkState state) listener,
+  ) {
+    _networkListeners.remove(listener);
   }
 
   /// Launches iOS `ASWebAuthenticationSession` and resolves with the full

@@ -278,6 +278,11 @@ impl YouTubeSource {
             .to_string();
 
         let direct_client = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(20))
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
             .no_proxy()
             .build()
             .map_err(|e| SourceError::Network(e.to_string()))?;
@@ -285,6 +290,11 @@ impl YouTubeSource {
             direct_client.clone()
         } else {
             Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(20))
+                .tcp_keepalive(std::time::Duration::from_secs(30))
+                .pool_idle_timeout(std::time::Duration::from_secs(90))
+                .pool_max_idle_per_host(8)
                 .build()
                 .map_err(|e| SourceError::Network(e.to_string()))?
         };

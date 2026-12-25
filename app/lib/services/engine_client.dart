@@ -1126,6 +1126,14 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     return _mapPlaylist(dto);
   }
 
+  bool _queueIdsMatch(List<MusicTrack> a, List<MusicTrack> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id) return false;
+    }
+    return true;
+  }
+
   @override
   Future<void> playTrack(
     MusicTrack track, {
@@ -1135,8 +1143,14 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
   }) async {
     _clearColdStartResume();
     if (playbackContext != null) {
-      await setPlaybackContext(playbackContext);
-    } else if (queue != null && queue.isNotEmpty) {
+      final cur = _playback.context;
+      if (cur == null ||
+          cur.type != playbackContext.type ||
+          cur.id != playbackContext.id ||
+          cur.label != playbackContext.label) {
+        await setPlaybackContext(playbackContext);
+      }
+    } else if (queue != null && queue.isNotEmpty && _playback.context != null) {
       final snap = await rust_api.setPlaybackContext(
         contextType: '',
         contextId: '',
@@ -1150,10 +1164,13 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     }
     if (queue != null && queue.isNotEmpty) {
       final idx = queue.indexWhere((t) => t.id == track.id);
-      await setQueue(
-        queue,
-        startIndex: idx >= 0 ? idx : 0,
-      );
+      final targetIdx = idx >= 0 ? idx : 0;
+      if (!_queueIdsMatch(_playback.queue.tracks, queue)) {
+        await setQueue(
+          queue,
+          startIndex: targetIdx,
+        );
+      }
     }
     if (isYouTubeTrack(track) &&
         _youtubePlaybackMode == YouTubePlaybackMode.handoffToYouTubeMusic) {

@@ -3,6 +3,7 @@ import AVKit
 import AuthenticationServices
 import Flutter
 import MediaPlayer
+import Network
 import Security
 import UIKit
 
@@ -19,6 +20,9 @@ import UIKit
   private var outputVolumeObserver: NSKeyValueObservation?
   private var hiddenVolumeView: MPVolumeView?
   private var hiddenRoutePickerView: AVRoutePickerView?
+  private var pathMonitor: NWPathMonitor?
+  private let pathMonitorQueue = DispatchQueue(label: "dev.openmusic.network_monitor")
+  private var currentNetworkState: String = "wifi"
 
   override func application(
     _ application: UIApplication,
@@ -26,6 +30,7 @@ import UIKit
   ) -> Bool {
     configurePlaybackAudioSession()
     registerAudioSessionObservers()
+    startNetworkMonitor()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -142,6 +147,9 @@ import UIKit
         let shown = self?.presentAudioRoutePicker() ?? false
         result(shown)
       }
+
+    case "getNetworkState":
+      result(currentNetworkState)
 
     default:
       result(FlutterMethodNotImplemented)
@@ -499,6 +507,34 @@ import UIKit
   @objc private func handleApplicationDidBecomeActive(_ notification: Notification) {
     _ = ensureHiddenVolumeView()
     emitAudioRouteChanged()
+  }
+
+  // MARK: - Network Connectivity Monitor (NWPathMonitor)
+
+  private func startNetworkMonitor() {
+    guard pathMonitor == nil else { return }
+    let monitor = NWPathMonitor()
+    monitor.pathUpdateHandler = { [weak self] path in
+      guard let self = self else { return }
+      let nextState: String
+      if path.status != .satisfied {
+        nextState = "offline"
+      } else if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) {
+        nextState = "wifi"
+      } else if path.usesInterfaceType(.cellular) {
+        nextState = "cellular"
+      } else {
+        nextState = "wifi"
+      }
+      if nextState != self.currentNetworkState {
+        self.currentNetworkState = nextState
+        DispatchQueue.main.async { [weak self] in
+          self?.nativeChannel?.invokeMethod("onNetworkStateChanged", arguments: nextState)
+        }
+      }
+    }
+    monitor.start(queue: pathMonitorQueue)
+    pathMonitor = monitor
   }
 
   // MARK: - iOS Keychain (Encrypted Token Vault)

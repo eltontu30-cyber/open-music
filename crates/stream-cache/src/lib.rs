@@ -3,21 +3,30 @@
 use bytes::Bytes;
 use core_model::{FileSystemSource, SourceError};
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
+pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024; // 256 KiB (retained for compatibility)
+pub const DEFAULT_STREAM_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB (optimized for remote cloud streaming)
 pub const DEFAULT_PREFETCH_CHUNKS: usize = 3;
+pub const DEFAULT_PREFETCH_CONCURRENCY: usize = 3;
+pub const HOT_CHUNK_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB in-memory hot chunk LRU
 pub const DEFAULT_SPARSE_PAGE_SIZE: usize = 64 * 1024; // 64 KiB
+
+/// Callback invoked whenever a remote chunk finishes downloading (`bytes`, `elapsed`).
+pub type ChunkThroughputCallback = Arc<dyn Fn(u64, Duration) + Send + Sync>;
+
+/// Callback invoked once when all chunks of a remote `ChunkedStreamCache` have completed.
+pub type CacheCompleteCallback = Arc<dyn Fn(Arc<ChunkedStreamCache>) + Send + Sync>;
 pub const MAX_RANGE_RETRIES: usize = 5;
 pub const DEFAULT_RETRY_DELAYS_MS: [u64; MAX_RANGE_RETRIES] = [250, 600, 1500, 3000, 5000];
 pub const DEFAULT_JITTER_RATIO: f64 = 0.20;
@@ -334,8 +343,50 @@ struct ChunkState {
     /// Maps logical `chunk_idx` to its physical slot index in the compact cache file.
     slots: Vec<Option<u64>>,
     in_flight: HashMap<usize, Arc<tokio::sync::Notify>>,
+    prefetch_queued: HashSet<usize>,
     prefetch_cancel: CancellationToken,
     cached_bytes: u64,
+    hot_chunks: HashMap<usize, Bytes>,
+    hot_lru: VecDeque<usize>,
+    hot_bytes: usize,
+    completed_notified: bool,
+}
+
+impl ChunkState {
+    fn insert_hot_chunk(&mut self, chunk_idx: usize, data: Bytes) {
+        if data.len() > HOT_CHUNK_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(prev) = self.hot_chunks.insert(chunk_idx, data.clone()) {
+            self.hot_bytes = self.hot_bytes.saturating_sub(prev.len());
+            self.hot_lru.retain(|&idx| idx != chunk_idx);
+        }
+        self.hot_bytes = self.hot_bytes.saturating_add(data.len());
+        self.hot_lru.push_back(chunk_idx);
+        while self.hot_bytes > HOT_CHUNK_CACHE_MAX_BYTES {
+            let Some(evict_idx) = self.hot_lru.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.hot_chunks.remove(&evict_idx) {
+                self.hot_bytes = self.hot_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+}
+
+struct PrefetchQueueGuard {
+    cache: Arc<ChunkedStreamCache>,
+    chunk_idx: usize,
+}
+
+impl Drop for PrefetchQueueGuard {
+    fn drop(&mut self) {
+        self.cache
+            .state
+            .lock()
+            .prefetch_queued
+            .remove(&self.chunk_idx);
+    }
 }
 
 struct InFlightGuard<'a> {
@@ -370,14 +421,18 @@ impl Drop for InFlightGuard<'_> {
 }
 
 pub struct ChunkedStreamCache {
-    source: Arc<dyn FileSystemSource>,
+    source: Option<Arc<dyn FileSystemSource>>,
+    direct_local: bool,
     remote_key: String,
     total_size: u64,
     chunk_size: usize,
     prefetch_count: usize,
+    prefetch_sem: Arc<Semaphore>,
     cache_path: PathBuf,
     retry_policy: RetryPolicy,
     network_gate: Arc<NetworkRecoveryGate>,
+    on_chunk_fetched: Mutex<Option<ChunkThroughputCallback>>,
+    on_complete: Mutex<Option<CacheCompleteCallback>>,
     file: Mutex<File>,
     state: Mutex<ChunkState>,
     next_slot: AtomicU64,
@@ -385,6 +440,44 @@ pub struct ChunkedStreamCache {
 }
 
 impl ChunkedStreamCache {
+    /// Open a zero-copy read-only cache directly over an existing complete local or
+    /// pinned offline file (avoids creating a second `.session.cache` copy).
+    pub fn open_local_readonly(
+        file_path: impl AsRef<Path>,
+        total_size: u64,
+    ) -> Result<Arc<Self>, CacheError> {
+        let cache_path = file_path.as_ref().to_path_buf();
+        let file = OpenOptions::new().read(true).open(&cache_path)?;
+        Ok(Arc::new(Self {
+            source: None,
+            direct_local: true,
+            remote_key: cache_path.to_string_lossy().into_owned(),
+            total_size,
+            chunk_size: DEFAULT_STREAM_CHUNK_SIZE,
+            prefetch_count: 0,
+            prefetch_sem: Arc::new(Semaphore::new(1)),
+            cache_path,
+            retry_policy: RetryPolicy::production(),
+            network_gate: Arc::new(NetworkRecoveryGate::new()),
+            on_chunk_fetched: Mutex::new(None),
+            on_complete: Mutex::new(None),
+            file: Mutex::new(file),
+            state: Mutex::new(ChunkState {
+                slots: Vec::new(),
+                in_flight: HashMap::new(),
+                prefetch_queued: HashSet::new(),
+                prefetch_cancel: CancellationToken::new(),
+                cached_bytes: total_size,
+                hot_chunks: HashMap::new(),
+                hot_lru: VecDeque::new(),
+                hot_bytes: 0,
+                completed_notified: true,
+            }),
+            next_slot: AtomicU64::new(0),
+            cached_bytes_atomic: AtomicU64::new(total_size),
+        }))
+    }
+
     pub fn open(
         source: Arc<dyn FileSystemSource>,
         remote_key: String,
@@ -436,7 +529,33 @@ impl ChunkedStreamCache {
         retry_policy: RetryPolicy,
         network_gate: Arc<NetworkRecoveryGate>,
     ) -> Result<Arc<Self>, CacheError> {
+        Self::open_with_options(
+            source,
+            remote_key,
+            total_size,
+            cache_path,
+            chunk_size,
+            prefetch_count,
+            DEFAULT_PREFETCH_CONCURRENCY,
+            retry_policy,
+            network_gate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_options(
+        source: Arc<dyn FileSystemSource>,
+        remote_key: String,
+        total_size: u64,
+        cache_path: impl AsRef<Path>,
+        chunk_size: usize,
+        prefetch_count: usize,
+        prefetch_concurrency: usize,
+        retry_policy: RetryPolicy,
+        network_gate: Arc<NetworkRecoveryGate>,
+    ) -> Result<Arc<Self>, CacheError> {
         let chunk_size = chunk_size.max(1);
+        let concurrency = prefetch_concurrency.clamp(1, 6);
         let cache_path = cache_path.as_ref().to_path_buf();
         if let Some(parent) = cache_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -455,24 +574,45 @@ impl ChunkedStreamCache {
         };
 
         Ok(Arc::new(Self {
-            source,
+            source: Some(source),
+            direct_local: false,
             remote_key,
             total_size,
             chunk_size,
             prefetch_count,
+            prefetch_sem: Arc::new(Semaphore::new(concurrency)),
             cache_path,
             retry_policy,
             network_gate,
+            on_chunk_fetched: Mutex::new(None),
+            on_complete: Mutex::new(None),
             file: Mutex::new(file),
             state: Mutex::new(ChunkState {
                 slots: vec![None; num_chunks],
                 in_flight: HashMap::new(),
+                prefetch_queued: HashSet::new(),
                 prefetch_cancel: CancellationToken::new(),
                 cached_bytes: 0,
+                hot_chunks: HashMap::new(),
+                hot_lru: VecDeque::new(),
+                hot_bytes: 0,
+                completed_notified: false,
             }),
             next_slot: AtomicU64::new(0),
             cached_bytes_atomic: AtomicU64::new(0),
         }))
+    }
+
+    pub fn set_on_chunk_fetched(&self, cb: ChunkThroughputCallback) {
+        *self.on_chunk_fetched.lock() = Some(cb);
+    }
+
+    pub fn set_on_complete(&self, cb: CacheCompleteCallback) {
+        *self.on_complete.lock() = Some(cb);
+    }
+
+    pub fn is_direct_local(&self) -> bool {
+        self.direct_local
     }
 
     pub fn total_size(&self) -> u64 {
@@ -512,11 +652,17 @@ impl ChunkedStreamCache {
     }
 
     pub fn is_complete(&self) -> bool {
+        if self.direct_local {
+            return true;
+        }
         let st = self.state.lock();
         st.slots.iter().all(Option::is_some)
     }
 
     pub fn sync_all(&self) -> Result<(), CacheError> {
+        if self.direct_local {
+            return Ok(());
+        }
         let mut f = self.file.lock();
         f.flush()?;
         f.sync_all()?;
@@ -594,10 +740,17 @@ impl ChunkedStreamCache {
         let mut st = self.state.lock();
         st.prefetch_cancel.cancel();
         st.prefetch_cancel = CancellationToken::new();
+        st.prefetch_queued.clear();
     }
 
     /// Ensure a single chunk is present on disk, deduplicating concurrent fetches.
     pub async fn ensure_chunk(&self, chunk_idx: usize) -> Result<(), CacheError> {
+        if self.direct_local {
+            return Ok(());
+        }
+        let Some(ref source) = self.source else {
+            return Ok(());
+        };
         loop {
             let notify_opt = {
                 let mut st = self.state.lock();
@@ -626,8 +779,9 @@ impl ChunkedStreamCache {
             let offset = (chunk_idx as u64) * (self.chunk_size as u64);
             let expected_len = (self.chunk_size as u64).min(self.total_size.saturating_sub(offset));
 
+            let started = Instant::now();
             let data = fetch_range_with_retry(
-                self.source.as_ref(),
+                source.as_ref(),
                 &self.remote_key,
                 offset,
                 expected_len,
@@ -635,6 +789,7 @@ impl ChunkedStreamCache {
                 Some(self.network_gate.as_ref()),
             )
             .await?;
+            let elapsed = started.elapsed();
 
             let written_len = data.len() as u64;
             if written_len != expected_len {
@@ -643,13 +798,15 @@ impl ChunkedStreamCache {
                     self.remote_key
                 ))));
             }
+            if let Some(cb) = self.on_chunk_fetched.lock().clone() {
+                cb(written_len, elapsed);
+            }
             let slot = self.next_slot.fetch_add(1, Ordering::SeqCst);
             let phys_offset = slot * (self.chunk_size as u64);
             {
                 let mut f = self.file.lock();
                 f.seek(SeekFrom::Start(phys_offset))?;
                 f.write_all(&data)?;
-                f.flush()?;
             }
             {
                 let mut st = self.state.lock();
@@ -659,6 +816,7 @@ impl ChunkedStreamCache {
                     self.cached_bytes_atomic
                         .store(st.cached_bytes, Ordering::Relaxed);
                 }
+                st.insert_hot_chunk(chunk_idx, data);
                 if let Some(notify) = st.in_flight.remove(&chunk_idx) {
                     notify.notify_waiters();
                 }
@@ -668,41 +826,99 @@ impl ChunkedStreamCache {
         }
     }
 
-    /// Spawn background prefetch for chunks `(start_chunk .. start_chunk + prefetch_count)`.
-    pub fn trigger_prefetch(self: &Arc<Self>, start_chunk: usize, rt: &Handle) {
-        if self.prefetch_count == 0 {
+    fn maybe_notify_complete(self: &Arc<Self>) {
+        if self.direct_local {
             return;
         }
-        let (cancel, total_chunks) = {
-            let st = self.state.lock();
-            (st.prefetch_cancel.clone(), st.slots.len())
+        let should_fire = {
+            let mut st = self.state.lock();
+            if !st.completed_notified
+                && !st.slots.is_empty()
+                && st.slots.iter().all(Option::is_some)
+            {
+                st.completed_notified = true;
+                true
+            } else {
+                false
+            }
         };
-        let end_chunk = (start_chunk + self.prefetch_count).min(total_chunks);
-        if start_chunk >= end_chunk {
+        if should_fire {
+            if let Some(cb) = self.on_complete.lock().clone() {
+                cb(Arc::clone(self));
+            }
+        }
+    }
+
+    /// Spawn concurrent sliding-window background prefetch for missing chunks in
+    /// `(start_chunk .. start_chunk + prefetch_count)`, deduplicating against both
+    /// already-cached and already-queued chunks to eliminate task storms.
+    pub fn trigger_prefetch(self: &Arc<Self>, start_chunk: usize, rt: &Handle) {
+        if self.direct_local || self.prefetch_count == 0 {
             return;
         }
-        let this = Arc::clone(self);
-        rt.spawn(async move {
+        let (cancel, to_spawn) = {
+            let mut st = self.state.lock();
+            let total_chunks = st.slots.len();
+            let end_chunk = (start_chunk + self.prefetch_count).min(total_chunks);
+            if start_chunk >= end_chunk {
+                return;
+            }
+            let mut missing = Vec::new();
             for idx in start_chunk..end_chunk {
+                if st.slots[idx].is_none()
+                    && !st.in_flight.contains_key(&idx)
+                    && st.prefetch_queued.insert(idx)
+                {
+                    missing.push(idx);
+                }
+            }
+            if missing.is_empty() {
+                return;
+            }
+            (st.prefetch_cancel.clone(), missing)
+        };
+
+        for idx in to_spawn {
+            let this = Arc::clone(self);
+            let cancel = cancel.clone();
+            let sem = Arc::clone(&self.prefetch_sem);
+            rt.spawn(async move {
+                let _queue_guard = PrefetchQueueGuard {
+                    cache: Arc::clone(&this),
+                    chunk_idx: idx,
+                };
                 if cancel.is_cancelled() {
-                    break;
+                    return;
+                }
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    p = sem.acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    }
+                };
+                let _permit = permit;
+                if cancel.is_cancelled() {
+                    return;
                 }
                 let already = { this.state.lock().slots[idx].is_some() };
                 if already {
-                    continue;
+                    return;
                 }
                 let fut = this.ensure_chunk(idx);
                 tokio::select! {
-                    _ = cancel.cancelled() => break,
+                    biased;
+                    _ = cancel.cancelled() => {}
                     res = fut => {
-                        if let Err(e) = res {
-                            tracing::debug!("prefetch chunk {idx} failed: {e}");
-                            break;
+                        match res {
+                            Ok(()) => this.maybe_notify_complete(),
+                            Err(e) => tracing::debug!("prefetch chunk {idx} failed: {e}"),
                         }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, CacheError> {
@@ -710,6 +926,14 @@ impl ChunkedStreamCache {
             return Ok(0);
         }
         let to_read = (buf.len() as u64).min(self.total_size - offset) as usize;
+
+        if self.direct_local {
+            let mut f = self.file.lock();
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut buf[..to_read])?;
+            return Ok(to_read);
+        }
+
         let chunk_size_u64 = self.chunk_size as u64;
         let first_chunk = (offset / chunk_size_u64) as usize;
         let last_chunk = ((offset + to_read as u64 - 1) / chunk_size_u64) as usize;
@@ -718,7 +942,13 @@ impl ChunkedStreamCache {
             self.ensure_chunk(idx).await?;
         }
 
-        let mut plan: Vec<(u64, usize)> = Vec::with_capacity(last_chunk - first_chunk + 1);
+        enum CopySource {
+            Memory(Bytes, usize, usize),
+            Disk(u64, usize),
+        }
+
+        let mut plan: Vec<CopySource> = Vec::with_capacity(last_chunk - first_chunk + 1);
+        let mut needs_disk = false;
         {
             let st = self.state.lock();
             let mut cur_offset = offset;
@@ -727,22 +957,50 @@ impl ChunkedStreamCache {
                 let chunk_idx = (cur_offset / chunk_size_u64) as usize;
                 let in_chunk = (cur_offset % chunk_size_u64) as usize;
                 let take = (self.chunk_size - in_chunk).min(remaining);
+                if let Some(mem) = st.hot_chunks.get(&chunk_idx) {
+                    if in_chunk + take <= mem.len() {
+                        plan.push(CopySource::Memory(mem.clone(), in_chunk, take));
+                        cur_offset += take as u64;
+                        remaining -= take;
+                        continue;
+                    }
+                }
                 let slot = st.slots[chunk_idx].ok_or_else(|| {
                     io::Error::other(format!("chunk {chunk_idx} missing after ensure_chunk"))
                 })?;
                 let phys_off = slot * chunk_size_u64 + (in_chunk as u64);
-                plan.push((phys_off, take));
+                plan.push(CopySource::Disk(phys_off, take));
+                needs_disk = true;
                 cur_offset += take as u64;
                 remaining -= take;
             }
         }
 
+        if !needs_disk {
+            let mut copied = 0usize;
+            for step in plan {
+                if let CopySource::Memory(mem, in_chunk, take) = step {
+                    buf[copied..copied + take].copy_from_slice(&mem[in_chunk..in_chunk + take]);
+                    copied += take;
+                }
+            }
+            return Ok(to_read);
+        }
+
         let mut f = self.file.lock();
         let mut copied = 0usize;
-        for (phys_off, take) in plan {
-            f.seek(SeekFrom::Start(phys_off))?;
-            f.read_exact(&mut buf[copied..copied + take])?;
-            copied += take;
+        for step in plan {
+            match step {
+                CopySource::Memory(mem, in_chunk, take) => {
+                    buf[copied..copied + take].copy_from_slice(&mem[in_chunk..in_chunk + take]);
+                    copied += take;
+                }
+                CopySource::Disk(phys_off, take) => {
+                    f.seek(SeekFrom::Start(phys_off))?;
+                    f.read_exact(&mut buf[copied..copied + take])?;
+                    copied += take;
+                }
+            }
         }
         Ok(to_read)
     }
@@ -881,6 +1139,7 @@ impl Read for CachedStreamReader {
         })?;
         self.pos += n as u64;
         if !self.cancel.is_cancelled() {
+            self.cache.maybe_notify_complete();
             let next_chunk = (self.pos / (self.cache.chunk_size as u64)) as usize + 1;
             self.cache.trigger_prefetch(next_chunk, &self.rt);
         }
@@ -1828,5 +2087,134 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".part."))
             .collect();
         assert!(leftover_parts.is_empty());
+    }
+
+    struct ConcurrentSlowSource {
+        id: SourceId,
+        data: Vec<u8>,
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
+        total_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FileSystemSource for ConcurrentSlowSource {
+        fn source_id(&self) -> &SourceId {
+            &self.id
+        }
+        fn kind(&self) -> SourceKind {
+            SourceKind::GoogleDrive
+        }
+        async fn test_connection(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+        async fn list_dir(&self, _path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+            Ok(vec![])
+        }
+        async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+            Ok(RemoteEntry {
+                path: path.to_string(),
+                name: "slow.flac".to_string(),
+                is_dir: false,
+                size: Some(self.data.len() as u64),
+                etag: None,
+                mtime: None,
+                content_type: None,
+            })
+        }
+        async fn read_range(
+            &self,
+            _path: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Bytes, SourceError> {
+            self.total_calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let start = offset as usize;
+            let end = (start + len as usize).min(self.data.len());
+            Ok(Bytes::copy_from_slice(&self.data[start..end]))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_sliding_window_prefetch_dedup_and_local_readonly() {
+        let dir = tempdir().unwrap();
+        let chunk_size = 16 * 1024;
+        let payload: Vec<u8> = (0..(chunk_size * 4))
+            .map(|i| ((i * 19 + 3) % 251) as u8)
+            .collect();
+        let source = Arc::new(ConcurrentSlowSource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+            total_calls: AtomicUsize::new(0),
+        });
+
+        let cache = ChunkedStreamCache::open_with_options(
+            source.clone(),
+            "/Music/concurrent.flac".into(),
+            payload.len() as u64,
+            dir.path().join("concurrent.cache"),
+            chunk_size,
+            4,
+            3,
+            RetryPolicy::fast_for_test(),
+            Arc::new(NetworkRecoveryGate::new()),
+        )
+        .unwrap();
+
+        let fetched_bytes = Arc::new(AtomicU64::new(0));
+        let fetched_clone = fetched_bytes.clone();
+        cache.set_on_chunk_fetched(Arc::new(move |bytes, _dur| {
+            fetched_clone.fetch_add(bytes, Ordering::SeqCst);
+        }));
+        let completed_flag = Arc::new(AtomicBool::new(false));
+        let completed_clone = completed_flag.clone();
+        cache.set_on_complete(Arc::new(move |_| {
+            completed_clone.store(true, Ordering::SeqCst);
+        }));
+
+        let rt = Handle::current();
+        // Rapid duplicate trigger_prefetch calls must deduplicate without spawning extra fetches.
+        for _ in 0..6 {
+            cache.trigger_prefetch(0, &rt);
+        }
+
+        // Wait until all 4 chunks complete
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cache.is_complete() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cache.is_complete());
+        assert_eq!(source.total_calls.load(Ordering::SeqCst), 4);
+        assert!(
+            source.peak_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent prefetch (>= 2 in flight), got {}",
+            source.peak_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(fetched_bytes.load(Ordering::SeqCst), payload.len() as u64);
+        assert!(completed_flag.load(Ordering::SeqCst));
+
+        // Reading back hits the 4 MiB RAM hot-chunk cache with exact bytes
+        let mut out = vec![0u8; payload.len()];
+        let n = cache.read_at(0, &mut out).await.unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(out, payload);
+
+        // Zero-copy direct local read-only mode
+        let direct_path = dir.path().join("pinned_direct.flac");
+        std::fs::write(&direct_path, &payload).unwrap();
+        let local_cache =
+            ChunkedStreamCache::open_local_readonly(&direct_path, payload.len() as u64).unwrap();
+        assert!(local_cache.is_direct_local());
+        assert!(local_cache.is_complete());
+        let mut local_out = vec![0u8; payload.len()];
+        let n2 = local_cache.read_at(0, &mut local_out).await.unwrap();
+        assert_eq!(n2, payload.len());
+        assert_eq!(local_out, payload);
     }
 }

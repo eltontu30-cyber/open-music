@@ -11,8 +11,13 @@ use reqwest::header::RANGE;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use url::Url;
+
+/// Optional callback invoked when `GoogleDriveSource` discovers new `logical_path -> file_id`
+/// mappings so callers can persist them across app restarts.
+pub type PathCachePersistCallback = Arc<dyn Fn(HashMap<String, String>) + Send + Sync>;
 
 const DEFAULT_GDRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const FOLDER_MIME_TYPE: &str = "application/vnd.google-apps.folder";
@@ -33,6 +38,8 @@ pub struct GoogleDriveSource {
     tokens: Arc<dyn TokenProvider>,
     client: Client,
     path_cache: RwLock<HashMap<String, String>>,
+    path_cache_version: AtomicU64,
+    on_path_cache_changed: RwLock<Option<PathCachePersistCallback>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,11 +135,80 @@ impl GoogleDriveSource {
             tokens,
             client,
             path_cache: RwLock::new(cache),
+            path_cache_version: AtomicU64::new(0),
+            on_path_cache_changed: RwLock::new(None),
         })
     }
 
     pub fn config(&self) -> &GoogleDriveConfig {
         &self.config
+    }
+
+    /// Pre-populate the in-memory `logical_path -> file_id` cache (e.g. hydrated from SQLite
+    /// on cold start so playback needs zero `/files?q=...` directory lookups).
+    pub fn seed_path_cache(&self, entries: HashMap<String, String>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut cache = self.path_cache.write().unwrap_or_else(|e| e.into_inner());
+        for (raw_path, id) in entries {
+            if id.trim().is_empty() {
+                continue;
+            }
+            let norm = normalize_logical_path(&raw_path);
+            if norm != "/" {
+                cache.insert(norm, id);
+            }
+        }
+    }
+
+    /// Export a snapshot of all cached `logical_path -> file_id` mappings (excluding root `/`).
+    pub fn export_path_cache(&self) -> HashMap<String, String> {
+        let cache = self.path_cache.read().unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .filter(|(k, v)| k.as_str() != "/" && !v.is_empty())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Register a callback invoked whenever new path-to-ID entries are learned.
+    pub fn set_on_path_cache_changed(&self, cb: PathCachePersistCallback) {
+        *self
+            .on_path_cache_changed
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    pub fn path_cache_version(&self) -> u64 {
+        self.path_cache_version.load(Ordering::Relaxed)
+    }
+
+    fn notify_path_cache_changed(&self) {
+        self.path_cache_version.fetch_add(1, Ordering::Relaxed);
+        let cb = self
+            .on_path_cache_changed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(callback) = cb {
+            callback(self.export_path_cache());
+        }
+    }
+
+    fn invalidate_cached_path(&self, norm: &str) {
+        if norm == "/" {
+            return;
+        }
+        let removed = self
+            .path_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(norm)
+            .is_some();
+        if removed {
+            self.notify_path_cache_changed();
+        }
     }
 
     fn escape_query_literal(value: &str) -> String {
@@ -213,10 +289,14 @@ impl GoogleDriveSource {
                 .find(|f| f.name == seg)
                 .ok_or_else(|| SourceError::NotFound(norm.clone()))?;
 
-            self.path_cache
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(next_path.clone(), found.id.clone());
+            let inserted = {
+                let mut cache = self.path_cache.write().unwrap_or_else(|e| e.into_inner());
+                cache.insert(next_path.clone(), found.id.clone()).as_deref()
+                    != Some(found.id.as_str())
+            };
+            if inserted {
+                self.notify_path_cache_changed();
+            }
             current_id = found.id;
             current_path = next_path;
         }
@@ -314,13 +394,21 @@ impl FileSystemSource for GoogleDriveSource {
             .await?;
 
             let list = Self::parse_list_response(resp, &norm).await?;
+            let mut changed = false;
             {
                 let mut cache = self.path_cache.write().unwrap_or_else(|e| e.into_inner());
                 for file in &list.files {
                     let child_path = join_logical_path(&norm, &file.name);
-                    cache.insert(child_path.clone(), file.id.clone());
+                    if cache.insert(child_path.clone(), file.id.clone()).as_deref()
+                        != Some(file.id.as_str())
+                    {
+                        changed = true;
+                    }
                     entries.push(Self::drive_file_to_entry(child_path, file));
                 }
+            }
+            if changed {
+                self.notify_path_cache_changed();
             }
 
             match list.next_page_token.filter(|t| !t.is_empty()) {
@@ -371,25 +459,35 @@ impl FileSystemSource for GoogleDriveSource {
             return Ok(Bytes::new());
         }
         let norm = normalize_logical_path(path);
-        let file_id = self.resolve_file_id(&norm).await?;
         let end = offset.saturating_add(len - 1);
         let range_header = format!("bytes={offset}-{end}");
 
-        let mut url = Url::parse(&format!("{}/files/{}", self.api_base, file_id))
-            .map_err(|e| SourceError::InvalidConfig(e.to_string()))?;
-        url.query_pairs_mut()
-            .append_pair("alt", "media")
-            .append_pair("supportsAllDrives", "true");
+        for attempt in 0..2 {
+            let file_id = self.resolve_file_id(&norm).await?;
+            let mut url = Url::parse(&format!("{}/files/{}", self.api_base, file_id))
+                .map_err(|e| SourceError::InvalidConfig(e.to_string()))?;
+            url.query_pairs_mut()
+                .append_pair("alt", "media")
+                .append_pair("supportsAllDrives", "true");
 
-        let resp = send_with_bearer_refresh(&self.tokens, &self.id, |token| {
-            Ok(self
-                .client
-                .get(url.clone())
-                .bearer_auth(token)
-                .header(RANGE, &range_header))
-        })
-        .await?;
+            let resp = send_with_bearer_refresh(&self.tokens, &self.id, |token| {
+                Ok(self
+                    .client
+                    .get(url.clone())
+                    .bearer_auth(token)
+                    .header(RANGE, &range_header))
+            })
+            .await?;
 
-        parse_range_response(resp, &norm, offset, len).await
+            // If a persisted/cached file_id went stale (file moved/re-uploaded), invalidate once and re-resolve.
+            if resp.status() == StatusCode::NOT_FOUND && attempt == 0 {
+                self.invalidate_cached_path(&norm);
+                continue;
+            }
+
+            return parse_range_response(resp, &norm, offset, len).await;
+        }
+
+        Err(SourceError::NotFound(norm))
     }
 }

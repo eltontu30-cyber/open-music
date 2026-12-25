@@ -1396,3 +1396,244 @@ async fn test_google_drive_mp4_embedded_and_sidecar_artwork_and_playback() {
     assert_eq!(ch, 2);
     assert_eq!(frames, 4 * 1024);
 }
+
+#[tokio::test]
+async fn test_google_drive_persisted_path_cache_skips_directory_queries_and_recovers_stale_id() {
+    use axum::body::Body;
+    use axum::extract::Path as AxumPath;
+    use core_model::Track;
+    use ffi_bridge::cloud::TokenBundle;
+    use ffi_bridge::{OpenMusicApp, TokenHydrationEntry};
+    use std::sync::atomic::AtomicBool;
+
+    let wav = Arc::new(build_demo_wav());
+    let wav_len = wav.len();
+    let wav_dl = wav.clone();
+    let list_queries = Arc::new(AtomicUsize::new(0));
+    let list_queries_srv = list_queries.clone();
+    let rotate_file_id = Arc::new(AtomicBool::new(false));
+    let rotate_srv_list = rotate_file_id.clone();
+    let rotate_srv_dl = rotate_file_id.clone();
+
+    let app_router = Router::new()
+        .route(
+            "/drive/v3/files",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let list_queries = list_queries_srv.clone();
+                let rotate = rotate_srv_list.clone();
+                async move {
+                    list_queries.fetch_add(1, Ordering::SeqCst);
+                    let query_str = q.get("q").cloned().unwrap_or_default();
+                    let active_file_id = if rotate.load(Ordering::SeqCst) {
+                        "file-wav-v2"
+                    } else {
+                        "file-wav-v1"
+                    };
+                    if query_str.contains("'root' in parents")
+                        && query_str.contains("name = 'Music'")
+                    {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "files": [{
+                                    "id": "folder-music",
+                                    "name": "Music",
+                                    "mimeType": "application/vnd.google-apps.folder"
+                                }]
+                            })),
+                        )
+                    } else if query_str.contains("'folder-music' in parents")
+                        && query_str.contains("name = 'Lossless'")
+                    {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "files": [{
+                                    "id": "folder-lossless",
+                                    "name": "Lossless",
+                                    "mimeType": "application/vnd.google-apps.folder"
+                                }]
+                            })),
+                        )
+                    } else if query_str.contains("'folder-lossless' in parents")
+                        && query_str.contains("name = '01_Track.wav'")
+                    {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "files": [{
+                                    "id": active_file_id,
+                                    "name": "01_Track.wav",
+                                    "mimeType": "audio/wav",
+                                    "size": wav_len.to_string(),
+                                    "md5Checksum": "etag-v1"
+                                }]
+                            })),
+                        )
+                    } else {
+                        (StatusCode::OK, Json(json!({ "files": [] })))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/drive/v3/files/:id",
+            get(move |AxumPath(id): AxumPath<String>, headers: HeaderMap| {
+                let wav = wav_dl.clone();
+                let rotate = rotate_srv_dl.clone();
+                async move {
+                    let expected_id = if rotate.load(Ordering::SeqCst) {
+                        "file-wav-v2"
+                    } else {
+                        "file-wav-v1"
+                    };
+                    if id != expected_id {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    if let Some((s, e)) = parse_range_header(&headers, wav.len()) {
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header("content-range", format!("bytes {s}-{e}/{}", wav.len()))
+                            .body(Body::from(wav[s..=e].to_vec()))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::from(wav.as_ref().clone()))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_router).await.unwrap();
+    });
+    let dir = tempdir().unwrap();
+    let source_id = SourceId::new();
+    let now = Utc::now();
+    let token_entry = TokenEntry::OAuth(TokenBundle {
+        oauth_config: Some(OAuthConfig {
+            client_id: "gd-client".into(),
+            auth_endpoint: format!("http://{addr}/oauth/authorize"),
+            token_endpoint: format!("http://{addr}/oauth/token"),
+            redirect_uri: "openmusic://oauth".into(),
+            scopes: vec!["drive.readonly".into()],
+        }),
+        tokens: OAuthTokens {
+            access_token: "gd-valid-token".into(),
+            refresh_token: Some("gd-refresh".into()),
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            token_type: "Bearer".into(),
+        },
+    });
+    let token_json = serde_json::to_string(&token_entry).unwrap();
+
+    // 1. Cold instance #1 resolves /Music/Lossless/01_Track.wav (3 directory queries) and persists IDs
+    let track_id = core_model::TrackId::new();
+    {
+        let app1 = OpenMusicApp::open(dir.path()).unwrap();
+        let rec = SourceRecord {
+            id: source_id.clone(),
+            kind: SourceKind::GoogleDrive,
+            name: "My Google Drive".into(),
+            config_json: serde_json::to_string(&GoogleDriveConfig {
+                client_id: "gd-client".into(),
+                root_folder_id: Some("root".into()),
+                api_base_url: Some(format!("http://{addr}/drive/v3")),
+            })
+            .unwrap(),
+            created_at: now,
+            last_synced_at: Some(now),
+        };
+        app1.db().upsert_source(&rec).unwrap();
+        app1.hydrate_source_tokens(vec![TokenHydrationEntry {
+            source_id: source_id.0.clone(),
+            token_json: token_json.clone(),
+        }])
+        .unwrap();
+        app1.db()
+            .upsert_track(&Track {
+                id: track_id.clone(),
+                source_id: source_id.clone(),
+                remote_key: "/Music/Lossless/01_Track.wav".into(),
+                title: "01 Track".into(),
+                artist: None,
+                album: None,
+                album_artist: None,
+                track_number: Some(1),
+                disc_number: None,
+                year: None,
+                genre: None,
+                duration_ms: Some(1000),
+                codec: Some("WAV".into()),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                bitrate_kbps: Some(1411),
+                file_size: Some(wav.len() as u64),
+                etag: Some("etag-v1".into()),
+                mtime: None,
+                artwork_hash: None,
+                rg_track_gain_db: None,
+                rg_track_peak: None,
+                rg_album_gain_db: None,
+                rg_album_peak: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let src = app1.build_fs_source(&rec).unwrap();
+        let slice = src
+            .read_range("/Music/Lossless/01_Track.wav", 0, 64)
+            .await
+            .unwrap();
+        assert_eq!(slice.as_ref(), &wav[..64]);
+        assert_eq!(
+            list_queries.load(Ordering::SeqCst),
+            3,
+            "initial cold resolution should walk 3 path segments"
+        );
+    }
+
+    // 2. Reopen brand-new OpenMusicApp #2 (simulating iOS app restart): 0 directory queries!
+    list_queries.store(0, Ordering::SeqCst);
+    {
+        let app2 = OpenMusicApp::open(dir.path()).unwrap();
+        app2.hydrate_source_tokens(vec![TokenHydrationEntry {
+            source_id: source_id.0.clone(),
+            token_json: token_json.clone(),
+        }])
+        .unwrap();
+        let rec = app2.db().get_source(&source_id).unwrap().unwrap();
+        let src = app2.build_fs_source(&rec).unwrap();
+        let slice = src
+            .read_range("/Music/Lossless/01_Track.wav", 0, 64)
+            .await
+            .unwrap();
+        assert_eq!(slice.as_ref(), &wav[..64]);
+        assert_eq!(
+            list_queries.load(Ordering::SeqCst),
+            0,
+            "persisted Google Drive path_cache must skip all /files?q=... lookups after restart"
+        );
+
+        // 3. If the cached file_id becomes stale (404), read_range invalidates and re-resolves once
+        rotate_file_id.store(true, Ordering::SeqCst);
+        let recovered = src
+            .read_range("/Music/Lossless/01_Track.wav", 64, 64)
+            .await
+            .unwrap();
+        assert_eq!(recovered.as_ref(), &wav[64..128]);
+        assert!(
+            list_queries.load(Ordering::SeqCst) >= 1,
+            "stale 404 file_id must trigger re-resolution"
+        );
+    }
+}

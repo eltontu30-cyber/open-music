@@ -98,7 +98,7 @@ impl OpenMusicAppInner {
         *self.active_track_id.lock() = track_id;
     }
 
-    fn complete_cache_file_path(&self, track_id: &TrackId) -> PathBuf {
+    pub(crate) fn complete_cache_file_path(&self, track_id: &TrackId) -> PathBuf {
         // Use a `complete_` prefix so `open_track_reader`'s stale `{id}.cache` / `{id}-*.cache`
         // session cleanup never deletes pinned/complete offline files.
         self.cache_dir.join(format!(
