@@ -179,12 +179,14 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_tracks_source ON tracks(source_id);
             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
             CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
-            CREATE INDEX IF NOT EXISTS idx_tracks_library_order ON tracks(
+            DROP INDEX IF EXISTS idx_tracks_library_order;
+            CREATE INDEX IF NOT EXISTS idx_tracks_library_order_v2 ON tracks(
                 COALESCE(album_artist, artist, ''),
                 COALESCE(album, ''),
                 COALESCE(disc_no, 0),
                 COALESCE(track_no, 0),
-                title
+                title,
+                id
             );
 
             CREATE TABLE IF NOT EXISTS playlists (
@@ -949,7 +951,7 @@ impl LibraryDb {
 
     pub fn list_tracks(&self, limit: u32, offset: u32) -> Result<Vec<Track>, StorageError> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, source_id, remote_key, title, artist, album, album_artist,
                     track_no, disc_no, year, genre, duration_ms, codec,
                     sample_rate, bit_depth, channels, bitrate_kbps,
