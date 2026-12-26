@@ -21,6 +21,8 @@ pub const DEFAULT_PREFETCH_CHUNKS: usize = 3;
 pub const DEFAULT_PREFETCH_CONCURRENCY: usize = 3;
 pub const HOT_CHUNK_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MiB in-memory hot chunk LRU
 pub const DEFAULT_SPARSE_PAGE_SIZE: usize = 64 * 1024; // 64 KiB
+pub const DEFAULT_SCAN_SPARSE_PAGE_SIZE: usize = 128 * 1024; // 128 KiB (balanced for remote tag + cover reads)
+pub const MAX_COALESCED_SPARSE_READ_BYTES: usize = 512 * 1024; // 512 KiB max contiguous multi-page fetch
 
 /// Callback invoked whenever a remote chunk finishes downloading (`bytes`, `elapsed`).
 pub type ChunkThroughputCallback = Arc<dyn Fn(u64, Duration) + Send + Sync>;
@@ -95,6 +97,17 @@ impl RetryPolicy {
             ],
             jitter_enabled: false,
             jitter_ratio: 0.0,
+        }
+    }
+
+    /// Shorter retry policy tailored for metadata scanning (2 retries: 150ms, 500ms, ±20% jitter)
+    /// so a single flaky file never stalls the scan pipeline for ~10s.
+    pub fn for_metadata_scan() -> Self {
+        Self {
+            max_retries: 2,
+            backoff_delays: vec![Duration::from_millis(150), Duration::from_millis(500)],
+            jitter_enabled: true,
+            jitter_ratio: DEFAULT_JITTER_RATIO,
         }
     }
 
@@ -1212,11 +1225,29 @@ impl SparseRangeReader {
         rt: Handle,
         retry_policy: RetryPolicy,
     ) -> Self {
+        Self::new_with_options(
+            source,
+            remote_key,
+            total_size,
+            rt,
+            DEFAULT_SPARSE_PAGE_SIZE,
+            retry_policy,
+        )
+    }
+
+    pub fn new_with_options(
+        source: Arc<dyn FileSystemSource>,
+        remote_key: String,
+        total_size: u64,
+        rt: Handle,
+        page_size: usize,
+        retry_policy: RetryPolicy,
+    ) -> Self {
         Self {
             source,
             remote_key,
             total_size,
-            page_size: DEFAULT_SPARSE_PAGE_SIZE,
+            page_size: page_size.max(4 * 1024),
             max_pages: 32,
             retry_policy,
             rt,
@@ -1235,31 +1266,72 @@ impl SparseRangeReader {
         self.bytes_fetched
     }
 
-    fn fetch_page(&mut self, page_idx: u64) -> io::Result<&[u8]> {
+    fn insert_page(&mut self, page_idx: u64, data: Vec<u8>) {
         if !self.pages.contains_key(&page_idx) {
-            let offset = page_idx * (self.page_size as u64);
-            let len = (self.page_size as u64).min(self.total_size.saturating_sub(offset));
-            let data = self
-                .rt
-                .block_on(fetch_range_with_retry(
-                    self.source.as_ref(),
-                    &self.remote_key,
-                    offset,
-                    len,
-                    &self.retry_policy,
-                    None,
-                ))
-                .map_err(io::Error::other)?;
-            self.bytes_fetched += data.len() as u64;
             if self.pages.len() >= self.max_pages {
                 if let Some(oldest) = self.lru.pop_front() {
                     self.pages.remove(&oldest);
                 }
             }
-            self.pages.insert(page_idx, data.to_vec());
             self.lru.push_back(page_idx);
         }
-        Ok(self.pages.get(&page_idx).unwrap().as_slice())
+        self.pages.insert(page_idx, data);
+    }
+
+    /// Fetch `start_page` and optionally coalesce up to `max_pages_to_fetch` contiguous missing
+    /// pages in a single HTTP Range request (e.g. when `lofty` reads a large embedded cover).
+    fn fetch_contiguous_pages(
+        &mut self,
+        start_page: u64,
+        max_pages_to_fetch: usize,
+    ) -> io::Result<()> {
+        if self.pages.contains_key(&start_page) {
+            return Ok(());
+        }
+
+        let page_size_u64 = self.page_size as u64;
+        let max_by_bytes = (MAX_COALESCED_SPARSE_READ_BYTES / self.page_size).max(1);
+        let limit = max_pages_to_fetch.clamp(1, max_by_bytes.min(self.max_pages));
+
+        let mut count = 0usize;
+        while count < limit {
+            let p = start_page + count as u64;
+            let p_off = p.saturating_mul(page_size_u64);
+            if p_off >= self.total_size || self.pages.contains_key(&p) {
+                break;
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(());
+        }
+
+        let offset = start_page * page_size_u64;
+        let requested_len =
+            ((count as u64) * page_size_u64).min(self.total_size.saturating_sub(offset));
+        let data = self
+            .rt
+            .block_on(fetch_range_with_retry(
+                self.source.as_ref(),
+                &self.remote_key,
+                offset,
+                requested_len,
+                &self.retry_policy,
+                None,
+            ))
+            .map_err(io::Error::other)?;
+        self.bytes_fetched += data.len() as u64;
+
+        let slice = data.as_ref();
+        for i in 0..count {
+            let rel_start = i * self.page_size;
+            if rel_start >= slice.len() {
+                break;
+            }
+            let rel_end = (rel_start + self.page_size).min(slice.len());
+            self.insert_page(start_page + i as u64, slice[rel_start..rel_end].to_vec());
+        }
+        Ok(())
     }
 }
 
@@ -1268,11 +1340,22 @@ impl Read for SparseRangeReader {
         if self.pos >= self.total_size || buf.is_empty() {
             return Ok(0);
         }
+        let page_size_u64 = self.page_size as u64;
         let mut total_read = 0usize;
         while total_read < buf.len() && self.pos < self.total_size {
-            let page_idx = self.pos / (self.page_size as u64);
-            let page_offset = (self.pos % (self.page_size as u64)) as usize;
-            let page = self.fetch_page(page_idx)?;
+            let page_idx = self.pos / page_size_u64;
+            let page_offset = (self.pos % page_size_u64) as usize;
+            if !self.pages.contains_key(&page_idx) {
+                let remaining_want =
+                    ((buf.len() - total_read) as u64).min(self.total_size - self.pos);
+                let end_offset = self.pos.saturating_add(remaining_want);
+                let last_needed_page = end_offset.saturating_sub(1) / page_size_u64;
+                let pages_needed = (last_needed_page - page_idx + 1) as usize;
+                self.fetch_contiguous_pages(page_idx, pages_needed)?;
+            }
+            let Some(page) = self.pages.get(&page_idx) else {
+                break;
+            };
             if page_offset >= page.len() {
                 break;
             }
@@ -2216,5 +2299,42 @@ mod tests {
         let n2 = local_cache.read_at(0, &mut local_out).await.unwrap();
         assert_eq!(n2, payload.len());
         assert_eq!(local_out, payload);
+    }
+
+    #[tokio::test]
+    async fn test_sparse_range_reader_coalesces_large_contiguous_read() {
+        let payload: Vec<u8> = (0..1_024_000u32).map(|i| (i % 251) as u8).collect();
+        let source = Arc::new(MockSource {
+            id: SourceId::new(),
+            data: payload.clone(),
+            range_calls: AtomicUsize::new(0),
+        });
+
+        let rt = Handle::current();
+        let src_clone = source.clone();
+        let total_len = payload.len() as u64;
+        let out = tokio::task::spawn_blocking(move || {
+            let mut reader = SparseRangeReader::new_with_options(
+                src_clone,
+                "/embedded_art.flac".into(),
+                total_len,
+                rt,
+                DEFAULT_SCAN_SPARSE_PAGE_SIZE,
+                RetryPolicy::for_metadata_scan(),
+            );
+            // Simulate lofty reading a 400 KiB embedded cover in a single read_exact call
+            let mut buf = vec![0u8; 400 * 1024];
+            reader.read_exact(&mut buf).unwrap();
+            buf
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(out, payload[..400 * 1024]);
+        assert_eq!(
+            source.range_calls.load(Ordering::SeqCst),
+            1,
+            "400 KiB contiguous read should coalesce into a single Range HTTP request"
+        );
     }
 }

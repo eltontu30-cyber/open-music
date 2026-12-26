@@ -1094,7 +1094,15 @@ class RustFfiEngineClient extends OpenMusicEngineClient {
     }
 
     _activeScan = latest;
-    await refreshAll();
+    if (latest.updatedTracks > 0) {
+      await refreshAll();
+    } else {
+      final srcs = await rust_api.listSources();
+      _sources
+        ..clear()
+        ..addAll(srcs.map(_mapSource));
+      notifyListeners();
+    }
     return latest;
   }
 

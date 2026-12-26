@@ -193,6 +193,27 @@ pub struct RemoteEntry {
     pub content_type: Option<String>,
 }
 
+/// Result of a native incremental/flat sync operation (e.g. Google Drive `changes.list`,
+/// OneDrive `/delta`, Dropbox `list_folder/continue`, or S3 flat `ListObjectsV2`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteSyncDelta {
+    /// Opaque cursor/token to persist after applying this sync batch.
+    pub next_cursor: String,
+    /// When `true`, `entries` is a complete flat snapshot of all in-scope non-directory files
+    /// (tracks missing from `entries` can be pruned). When `false`, `entries` contains only
+    /// added/modified items since the previous cursor, while `renamed_paths` and `removed_paths`
+    /// describe moves/renames and deletions.
+    pub is_full_snapshot: bool,
+    /// Added or updated non-directory entries (media files and relevant sidecar images).
+    pub entries: Vec<RemoteEntry>,
+    /// Logical `(old_path, new_path)` pairs for files or folder descendants renamed/moved in-place.
+    #[serde(default)]
+    pub renamed_paths: Vec<(String, String)>,
+    /// Logical paths deleted, trashed, or moved out of the configured root scope.
+    #[serde(default)]
+    pub removed_paths: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogTrack {
     pub item_key: String,
@@ -258,6 +279,17 @@ pub trait FileSystemSource: Send + Sync {
     async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError>;
     /// Read `[offset, offset + len)` bytes. May return fewer bytes at EOF.
     async fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Bytes, SourceError>;
+
+    /// Optional native incremental/flat sync hook (e.g. Google Drive `changes.list`).
+    ///
+    /// Returning `Ok(None)` indicates this source does not support native delta sync,
+    /// so `MetadataScanner` falls back to concurrent recursive `list_dir` traversal.
+    async fn list_changes(
+        &self,
+        _cursor: Option<&str>,
+    ) -> Result<Option<RemoteSyncDelta>, SourceError> {
+        Ok(None)
+    }
 }
 
 /// Trait for catalog/streaming sources: YouTube Playlists, future Subsonic/Navidrome.

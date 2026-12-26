@@ -9,7 +9,10 @@ pub mod onedrive;
 pub mod s3;
 
 pub use dropbox::{DropboxConfig, DropboxSource};
-pub use gdrive::{GoogleDriveConfig, GoogleDriveSource, PathCachePersistCallback};
+pub use gdrive::{
+    DriveFileNode, DriveFolderNode, DriveTreeIndex, GoogleDriveConfig, GoogleDriveSource,
+    PathCacheBatchGuard, PathCachePersistCallback, TreeIndexPersistCallback,
+};
 pub use manager::{
     CloudAuthManager, InMemoryTokenProvider, PendingPkceSession, PkceStartResult, TokenBundle,
     TokenEntry, TokenRefreshCallback,

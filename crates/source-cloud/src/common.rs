@@ -13,9 +13,11 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 8;
+const HTTP_POOL_MAX_IDLE_PER_HOST: usize = 16;
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RATE_LIMIT_RETRIES: usize = 2;
+const MAX_RETRY_AFTER_SECS: u64 = 10;
 
 fn is_private_or_loopback_v4(ip: Ipv4Addr) -> bool {
     ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
@@ -137,7 +139,20 @@ pub fn parse_rfc3339_timestamp(raw: Option<&str>) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
-/// Execute an HTTP request with Bearer token authentication, refreshing once on `401 Unauthorized`.
+/// Parse an HTTP `Retry-After` header (delta-seconds), falling back to short exponential backoff.
+pub fn retry_after_delay(headers: &reqwest::header::HeaderMap, attempt: usize) -> Duration {
+    if let Some(secs) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    Duration::from_millis(300u64.saturating_mul(1u64 << attempt.min(4)))
+}
+
+/// Execute an HTTP request with Bearer token authentication, refreshing once on `401 Unauthorized`,
+/// and politely retrying up to 2 times on `429 Too Many Requests` / `503 Service Unavailable`.
 pub async fn send_with_bearer_refresh<F>(
     tokens: &Arc<dyn TokenProvider>,
     source_id: &SourceId,
@@ -146,33 +161,53 @@ pub async fn send_with_bearer_refresh<F>(
 where
     F: FnMut(&str) -> Result<RequestBuilder, SourceError>,
 {
-    let initial_token = tokens.get_access_token(source_id).await?;
-    let resp = build_req(&initial_token)?
-        .send()
-        .await
-        .map_err(|e| SourceError::Network(e.to_string()))?;
+    let mut token = tokens.get_access_token(source_id).await?;
+    let mut refreshed = false;
+    let mut rate_limit_retries = 0usize;
 
-    if resp.status() != StatusCode::UNAUTHORIZED {
+    loop {
+        let resp = build_req(&token)?
+            .send()
+            .await
+            .map_err(|e| SourceError::Network(e.to_string()))?;
+
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED {
+            if refreshed {
+                return Err(SourceError::Auth(format!(
+                    "HTTP {status} after token refresh"
+                )));
+            }
+            token = tokens.refresh_access_token(source_id).await?;
+            refreshed = true;
+            continue;
+        }
+
+        if refreshed && status == StatusCode::FORBIDDEN {
+            return Err(SourceError::Auth(format!(
+                "HTTP {status} after token refresh"
+            )));
+        }
+
+        if matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ) && rate_limit_retries < MAX_RATE_LIMIT_RETRIES
+        {
+            let delay = retry_after_delay(resp.headers(), rate_limit_retries);
+            tracing::debug!(
+                "cloud API HTTP {status} for source {source_id}; backing off {:?} (retry {}/{})",
+                delay,
+                rate_limit_retries + 1,
+                MAX_RATE_LIMIT_RETRIES
+            );
+            tokio::time::sleep(delay).await;
+            rate_limit_retries += 1;
+            continue;
+        }
+
         return Ok(resp);
     }
-
-    // Single refresh attempt per logical operation.
-    let refreshed_token = tokens.refresh_access_token(source_id).await?;
-    let retry_resp = build_req(&refreshed_token)?
-        .send()
-        .await
-        .map_err(|e| SourceError::Network(e.to_string()))?;
-
-    if matches!(
-        retry_resp.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) {
-        return Err(SourceError::Auth(format!(
-            "HTTP {} after token refresh",
-            retry_resp.status()
-        )));
-    }
-    Ok(retry_resp)
 }
 
 /// Interpret a Range response (`206`, `200`, `416`, `401`/`403`, `404`).

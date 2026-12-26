@@ -4,7 +4,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use core_model::{Playlist, PlaylistId, SourceId, SourceKind, SourceRecord, Track, TrackId};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -28,6 +28,34 @@ pub struct TrackScanState {
     pub mtime: Option<i64>,
     pub artwork_hash: Option<String>,
     pub rg_scanned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanNegativeEntry {
+    pub remote_key: String,
+    /// Negative-cache category: `"media_probe"` or `"sidecar_art"`.
+    pub kind: String,
+    pub file_size: Option<u64>,
+    pub etag: Option<String>,
+    pub mtime: Option<i64>,
+    pub reason: Option<String>,
+}
+
+impl ScanNegativeEntry {
+    /// Returns `true` when the remote object fingerprint still matches this cached failure
+    /// (same size and matching `etag` or `mtime`). If the remote file changes, returns `false`.
+    pub fn matches(&self, file_size: Option<u64>, etag: Option<&str>, mtime: Option<i64>) -> bool {
+        self.file_size == file_size
+            && ((etag.is_some() && self.etag.as_deref() == etag)
+                || (mtime.is_some() && self.mtime == mtime))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRgTrack {
+    pub id: TrackId,
+    pub remote_key: String,
+    pub file_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,7 +232,8 @@ impl LibraryDb {
                 DELETE FROM tracks_fts WHERE track_id = old.id;
             END;
 
-            CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE ON tracks BEGIN
+            DROP TRIGGER IF EXISTS tracks_au;
+            CREATE TRIGGER tracks_au AFTER UPDATE OF title, artist, album, genre ON tracks BEGIN
                 DELETE FROM tracks_fts WHERE track_id = old.id;
                 INSERT INTO tracks_fts(track_id, title, artist, album, genre)
                 VALUES (new.id, new.title, COALESCE(new.artist, ''), COALESCE(new.album, ''), COALESCE(new.genre, ''));
@@ -254,6 +283,20 @@ impl LibraryDb {
                 offset_ms INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
+
+            -- Phase 3 scanner negative cache (avoids repeatedly fetching corrupt/oversized files)
+            CREATE TABLE IF NOT EXISTS scan_negative_cache (
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                remote_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                file_size INTEGER,
+                etag TEXT,
+                mtime INTEGER,
+                reason TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (source_id, remote_key, kind)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_negative_source ON scan_negative_cache(source_id);
             "#,
         )?;
 
@@ -286,6 +329,8 @@ impl LibraryDb {
         ] {
             ensure_column_exists(&conn, "playback_session", col, def)?;
         }
+
+        ensure_column_exists(&conn, "sources", "sync_cursor", "TEXT")?;
 
         Ok(())
     }
@@ -397,6 +442,31 @@ impl LibraryDb {
         Ok(())
     }
 
+    pub fn get_source_sync_cursor(&self, id: &SourceId) -> Result<Option<String>, StorageError> {
+        let conn = self.conn.lock();
+        let cursor: Option<Option<String>> = conn
+            .query_row(
+                "SELECT sync_cursor FROM sources WHERE id = ?1",
+                params![id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(cursor.flatten().filter(|s| !s.trim().is_empty()))
+    }
+
+    pub fn set_source_sync_cursor(
+        &self,
+        id: &SourceId,
+        cursor: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE sources SET sync_cursor = ?1 WHERE id = ?2",
+            params![cursor, id.0],
+        )?;
+        Ok(())
+    }
+
     // ========================================================================
     // Tracks CRUD & FTS5 Search
     // ========================================================================
@@ -438,6 +508,46 @@ impl LibraryDb {
         )
         .optional()
         .map_err(StorageError::from)
+    }
+
+    /// Bulk-load incremental scan state for every track belonging to `source_id` in a single query,
+    /// eliminating per-file N+1 SQLite lookups during directory scans.
+    pub fn load_source_scan_states(
+        &self,
+        source_id: &SourceId,
+    ) -> Result<HashMap<String, TrackScanState>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT remote_key, id, file_size, etag, mtime, artwork_hash, COALESCE(rg_scanned, 0)
+             FROM tracks
+             WHERE source_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![source_id.0], |row| {
+            let remote_key: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let size: Option<i64> = row.get(2)?;
+            let etag: Option<String> = row.get(3)?;
+            let mtime: Option<i64> = row.get(4)?;
+            let artwork_hash: Option<String> = row.get(5)?;
+            let rg_scanned_int: i64 = row.get(6)?;
+            Ok((
+                remote_key,
+                TrackScanState {
+                    id: TrackId(id),
+                    file_size: size.map(|v| v as u64),
+                    etag,
+                    mtime,
+                    artwork_hash,
+                    rg_scanned: rg_scanned_int != 0,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            out.insert(k, v);
+        }
+        Ok(out)
     }
 
     pub fn update_track_artwork(
@@ -533,6 +643,291 @@ impl LibraryDb {
         }
         tx.commit()?;
         Ok(tracks.len())
+    }
+
+    /// Batch upsert freshly scanned tracks in a single SQLite transaction while setting
+    /// `rg_scanned = 1` atomically (avoiding a second per-track UPDATE and FTS5 rewrite).
+    pub fn upsert_tracks_batch_scanned(&self, tracks: &[Track]) -> Result<usize, StorageError> {
+        if tracks.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(UPSERT_TRACK_SCANNED_SQL)?;
+            for track in tracks {
+                execute_track_upsert(&mut stmt, track)?;
+            }
+        }
+        tx.commit()?;
+        Ok(tracks.len())
+    }
+
+    /// Batch update `artwork_hash` for multiple tracks in a single SQLite transaction.
+    pub fn update_track_artworks_batch(
+        &self,
+        updates: &[(TrackId, String)],
+    ) -> Result<usize, StorageError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE tracks SET artwork_hash = ?1, updated_at = ?2 WHERE id = ?3")?;
+            for (track_id, artwork_hash) in updates {
+                stmt.execute(params![artwork_hash, now, track_id.0])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updates.len())
+    }
+
+    /// Batch mark tracks as ReplayGain-scanned in a single SQLite transaction.
+    #[allow(clippy::type_complexity)]
+    pub fn mark_tracks_rg_scanned_batch(
+        &self,
+        updates: &[(TrackId, Option<f32>, Option<f32>, Option<f32>, Option<f32>)],
+    ) -> Result<usize, StorageError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE tracks SET
+                    rg_track_gain_db = COALESCE(?1, rg_track_gain_db),
+                    rg_track_peak = COALESCE(?2, rg_track_peak),
+                    rg_album_gain_db = COALESCE(?3, rg_album_gain_db),
+                    rg_album_peak = COALESCE(?4, rg_album_peak),
+                    rg_scanned = 1,
+                    updated_at = ?5
+                 WHERE id = ?6",
+            )?;
+            for (track_id, tg, tp, ag, ap) in updates {
+                stmt.execute(params![
+                    tg.map(|v| v as f64),
+                    tp.map(|v| v as f64),
+                    ag.map(|v| v as f64),
+                    ap.map(|v| v as f64),
+                    now,
+                    track_id.0,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updates.len())
+    }
+
+    /// Atomically rename `remote_key` values for a source (preserving `track.id`, playlists,
+    /// cached artwork, ReplayGain, and play history without re-probing remote media).
+    pub fn rename_track_remote_keys(
+        &self,
+        source_id: &SourceId,
+        renames: &[(String, String)],
+    ) -> Result<usize, StorageError> {
+        if renames.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut del_target =
+                tx.prepare("DELETE FROM tracks WHERE source_id = ?1 AND remote_key = ?2")?;
+            let mut upd = tx.prepare(
+                "UPDATE tracks SET remote_key = ?1, updated_at = ?2
+                 WHERE source_id = ?3 AND remote_key = ?4",
+            )?;
+            for (old_key, new_key) in renames {
+                if old_key == new_key {
+                    continue;
+                }
+                // Check if old_key exists before removing a colliding target row.
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM tracks WHERE source_id = ?1 AND remote_key = ?2",
+                        params![source_id.0, old_key],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !exists {
+                    continue;
+                }
+                del_target.execute(params![source_id.0, new_key])?;
+                updated += upd.execute(params![new_key, now, source_id.0, old_key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Batch-delete tracks for `source_id` whose `remote_key` is in `remote_keys`
+    /// (pruning tracks deleted or moved out of scope on remote cloud storage).
+    pub fn delete_tracks_by_remote_keys(
+        &self,
+        source_id: &SourceId,
+        remote_keys: &[String],
+    ) -> Result<usize, StorageError> {
+        if remote_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt =
+                tx.prepare("DELETE FROM tracks WHERE source_id = ?1 AND remote_key = ?2")?;
+            for key in remote_keys {
+                deleted += stmt.execute(params![source_id.0, key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    // ========================================================================
+    // Scanner Negative Cache & Deferred ReplayGain Backfill Queries
+    // ========================================================================
+
+    pub fn load_source_negative_cache(
+        &self,
+        source_id: &SourceId,
+    ) -> Result<HashMap<(String, String), ScanNegativeEntry>, StorageError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT remote_key, kind, file_size, etag, mtime, reason
+             FROM scan_negative_cache
+             WHERE source_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![source_id.0], |row| {
+            let remote_key: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            let size: Option<i64> = row.get(2)?;
+            let etag: Option<String> = row.get(3)?;
+            let mtime: Option<i64> = row.get(4)?;
+            let reason: Option<String> = row.get(5)?;
+            Ok((
+                (remote_key.clone(), kind.clone()),
+                ScanNegativeEntry {
+                    remote_key,
+                    kind,
+                    file_size: size.map(|v| v.max(0) as u64),
+                    etag,
+                    mtime,
+                    reason,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_negative_cache_batch(
+        &self,
+        source_id: &SourceId,
+        entries: &[ScanNegativeEntry],
+    ) -> Result<usize, StorageError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO scan_negative_cache (
+                    source_id, remote_key, kind, file_size, etag, mtime, reason, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(source_id, remote_key, kind) DO UPDATE SET
+                    file_size = excluded.file_size,
+                    etag = excluded.etag,
+                    mtime = excluded.mtime,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at",
+            )?;
+            for e in entries {
+                stmt.execute(params![
+                    source_id.0,
+                    e.remote_key,
+                    e.kind,
+                    e.file_size.map(|v| v as i64),
+                    e.etag,
+                    e.mtime,
+                    e.reason,
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(entries.len())
+    }
+
+    pub fn delete_negative_cache_batch(
+        &self,
+        source_id: &SourceId,
+        keys: &[(String, String)],
+    ) -> Result<usize, StorageError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM scan_negative_cache
+                 WHERE source_id = ?1 AND remote_key = ?2 AND kind = ?3",
+            )?;
+            for (remote_key, kind) in keys {
+                deleted += stmt.execute(params![source_id.0, remote_key, kind])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn list_tracks_pending_rg_scan(
+        &self,
+        source_id: &SourceId,
+        limit: usize,
+    ) -> Result<Vec<PendingRgTrack>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, remote_key, file_size
+             FROM tracks
+             WHERE source_id = ?1 AND COALESCE(rg_scanned, 0) = 0
+             ORDER BY created_at ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![source_id.0, limit as i64], |row| {
+            let id: String = row.get(0)?;
+            let remote_key: String = row.get(1)?;
+            let size: Option<i64> = row.get(2)?;
+            Ok(PendingRgTrack {
+                id: TrackId(id),
+                remote_key,
+                file_size: size.map(|v| v.max(0) as u64),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn get_track(&self, id: &TrackId) -> Result<Option<Track>, StorageError> {
@@ -1423,6 +1818,49 @@ ON CONFLICT(source_id, remote_key) DO UPDATE SET
     updated_at = excluded.updated_at
 "#;
 
+const UPSERT_TRACK_SCANNED_SQL: &str = r#"
+INSERT INTO tracks (
+    id, source_id, remote_key, title, artist, album, album_artist,
+    track_no, disc_no, year, genre, duration_ms, codec,
+    sample_rate, bit_depth, channels, bitrate_kbps,
+    file_size, etag, mtime, artwork_hash,
+    rg_track_gain_db, rg_track_peak, rg_album_gain_db, rg_album_peak,
+    rg_scanned, created_at, updated_at
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+    ?8, ?9, ?10, ?11, ?12, ?13,
+    ?14, ?15, ?16, ?17,
+    ?18, ?19, ?20, ?21,
+    ?22, ?23, ?24, ?25,
+    1, ?26, ?27
+)
+ON CONFLICT(source_id, remote_key) DO UPDATE SET
+    title = excluded.title,
+    artist = excluded.artist,
+    album = excluded.album,
+    album_artist = excluded.album_artist,
+    track_no = excluded.track_no,
+    disc_no = excluded.disc_no,
+    year = excluded.year,
+    genre = excluded.genre,
+    duration_ms = excluded.duration_ms,
+    codec = excluded.codec,
+    sample_rate = excluded.sample_rate,
+    bit_depth = excluded.bit_depth,
+    channels = excluded.channels,
+    bitrate_kbps = excluded.bitrate_kbps,
+    file_size = excluded.file_size,
+    etag = excluded.etag,
+    mtime = excluded.mtime,
+    artwork_hash = excluded.artwork_hash,
+    rg_track_gain_db = COALESCE(excluded.rg_track_gain_db, tracks.rg_track_gain_db),
+    rg_track_peak = COALESCE(excluded.rg_track_peak, tracks.rg_track_peak),
+    rg_album_gain_db = COALESCE(excluded.rg_album_gain_db, tracks.rg_album_gain_db),
+    rg_album_peak = COALESCE(excluded.rg_album_peak, tracks.rg_album_peak),
+    rg_scanned = 1,
+    updated_at = excluded.updated_at
+"#;
+
 fn execute_track_upsert(
     stmt: &mut rusqlite::Statement<'_>,
     track: &Track,
@@ -2306,5 +2744,204 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(remaining, vec![t3.id, t1.id]);
+    }
+
+    #[test]
+    fn test_load_source_scan_states_scanned_batch_upsert_and_fts_trigger() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        let src_a = SourceId::new();
+        let src_b = SourceId::new();
+        for (id, name) in [(&src_a, "Cloud A"), (&src_b, "Cloud B")] {
+            db.upsert_source(&SourceRecord {
+                id: id.clone(),
+                kind: SourceKind::GoogleDrive,
+                name: name.into(),
+                config_json: "{}".into(),
+                created_at: Utc::now(),
+                last_synced_at: None,
+            })
+            .unwrap();
+        }
+
+        let mut t1 = make_test_track(&src_a, "/Album1/01.flac", "Starlight");
+        t1.file_size = Some(1000);
+        t1.etag = Some("etag-1".into());
+        let mut t2 = make_test_track(&src_a, "/Album1/02.flac", "Moonbeam");
+        t2.file_size = Some(2000);
+        t2.etag = Some("etag-2".into());
+        let t_other = make_test_track(&src_b, "/Other/01.flac", "OtherSource");
+
+        // Batch upsert with rg_scanned=1 atomically
+        assert_eq!(
+            db.upsert_tracks_batch_scanned(&[t1.clone(), t2.clone()])
+                .unwrap(),
+            2
+        );
+        db.upsert_track(&t_other).unwrap();
+
+        // Bulk load returns only src_a tracks with rg_scanned=true
+        let states = db.load_source_scan_states(&src_a).unwrap();
+        assert_eq!(states.len(), 2);
+        assert!(states["/Album1/01.flac"].rg_scanned);
+        assert_eq!(states["/Album1/01.flac"].file_size, Some(1000));
+        assert!(states["/Album1/02.flac"].rg_scanned);
+        assert!(!states.contains_key("/Other/01.flac"));
+
+        // Non-FTS batch updates preserve FTS5 search integrity
+        assert_eq!(
+            db.update_track_artworks_batch(&[(t1.id.clone(), "hash-abc".into())])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.mark_tracks_rg_scanned_batch(&[(
+                t_other.id.clone(),
+                Some(-4.5),
+                Some(0.95),
+                None,
+                None
+            )])
+            .unwrap(),
+            1
+        );
+        let states_after = db.load_source_scan_states(&src_a).unwrap();
+        assert_eq!(
+            states_after["/Album1/01.flac"].artwork_hash.as_deref(),
+            Some("hash-abc")
+        );
+        let other_state = db
+            .find_track_scan_state(&src_b, "/Other/01.flac")
+            .unwrap()
+            .unwrap();
+        assert!(other_state.rg_scanned);
+
+        assert_eq!(db.search_tracks("Starlight", 10).unwrap().len(), 1);
+        assert_eq!(db.search_tracks("OtherSource", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_source_sync_cursor_and_track_rename_and_delete_by_remote_key() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        let src = SourceId::new();
+        db.upsert_source(&SourceRecord {
+            id: src.clone(),
+            kind: SourceKind::GoogleDrive,
+            name: "GDrive".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        })
+        .unwrap();
+
+        assert_eq!(db.get_source_sync_cursor(&src).unwrap(), None);
+        db.set_source_sync_cursor(&src, Some("page-tok-42"))
+            .unwrap();
+        assert_eq!(
+            db.get_source_sync_cursor(&src).unwrap().as_deref(),
+            Some("page-tok-42")
+        );
+
+        let t1 = make_test_track(&src, "/OldAlbum/01.flac", "Echoes");
+        let t2 = make_test_track(&src, "/OldAlbum/02.flac", "Time");
+        let t3 = make_test_track(&src, "/Keep/03.flac", "Money");
+        db.upsert_tracks_batch_scanned(&[t1.clone(), t2.clone(), t3.clone()])
+            .unwrap();
+
+        let pl = Playlist {
+            id: PlaylistId::new(),
+            name: "Favs".into(),
+            description: None,
+            source_id: None,
+            external_id: None,
+            artwork_hash: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        db.upsert_playlist(&pl).unwrap();
+        db.add_track_to_playlist(&pl.id, &t1.id).unwrap();
+
+        // Rename t1 in place -> TrackId & playlist association must survive
+        let renamed = db
+            .rename_track_remote_keys(
+                &src,
+                &[("/OldAlbum/01.flac".into(), "/NewAlbum/01.flac".into())],
+            )
+            .unwrap();
+        assert_eq!(renamed, 1);
+        let t1_after = db.get_track(&t1.id).unwrap().unwrap();
+        assert_eq!(t1_after.remote_key, "/NewAlbum/01.flac");
+        let pl_tracks = db.list_playlist_tracks(&pl.id).unwrap();
+        assert_eq!(pl_tracks.len(), 1);
+        assert_eq!(pl_tracks[0].id, t1.id);
+
+        // Delete t2 by remote_key -> removed from tracks & FTS5, others intact
+        let deleted = db
+            .delete_tracks_by_remote_keys(&src, &["/OldAlbum/02.flac".into()])
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(db.get_track(&t2.id).unwrap().is_none());
+        assert!(db.search_tracks("Time", 10).unwrap().is_empty());
+        assert_eq!(db.list_tracks(10, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_negative_cache_and_pending_rg_scan_queries() {
+        let dir = tempdir().unwrap();
+        let db = LibraryDb::open_in_memory(dir.path()).unwrap();
+
+        let src = SourceId::new();
+        db.upsert_source(&SourceRecord {
+            id: src.clone(),
+            kind: SourceKind::GoogleDrive,
+            name: "GDrive".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        })
+        .unwrap();
+
+        let neg = ScanNegativeEntry {
+            remote_key: "/Bad/Cover.jpg".into(),
+            kind: "sidecar_art".into(),
+            file_size: Some(128),
+            etag: Some("etag-bad".into()),
+            mtime: Some(1_700_000_000),
+            reason: Some("invalid signature".into()),
+        };
+        assert_eq!(
+            db.upsert_negative_cache_batch(&src, std::slice::from_ref(&neg))
+                .unwrap(),
+            1
+        );
+
+        let loaded = db.load_source_negative_cache(&src).unwrap();
+        let cached = &loaded[&("/Bad/Cover.jpg".to_string(), "sidecar_art".to_string())];
+        assert!(cached.matches(Some(128), Some("etag-bad"), Some(1_700_000_000)));
+        assert!(!cached.matches(Some(256), Some("etag-good"), Some(1_700_000_001)));
+
+        assert_eq!(
+            db.delete_negative_cache_batch(
+                &src,
+                &[("/Bad/Cover.jpg".into(), "sidecar_art".into())]
+            )
+            .unwrap(),
+            1
+        );
+        assert!(db.load_source_negative_cache(&src).unwrap().is_empty());
+
+        // Legacy track with rg_scanned=0 vs freshly scanned track with rg_scanned=1
+        let t_legacy = make_test_track(&src, "/Legacy.flac", "Legacy");
+        let t_fresh = make_test_track(&src, "/Fresh.flac", "Fresh");
+        db.upsert_track(&t_legacy).unwrap();
+        db.upsert_tracks_batch_scanned(&[t_fresh]).unwrap();
+
+        let pending = db.list_tracks_pending_rg_scan(&src, 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, t_legacy.id);
+        assert_eq!(pending[0].remote_key, "/Legacy.flac");
     }
 }

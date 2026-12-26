@@ -254,6 +254,11 @@ struct OpenMusicAppInner {
     /// Long-lived `FileSystemSource` cache keyed by `SourceId` (preserving HTTP/2 connection pools
     /// and Google Drive `path -> file_id` caches across tracks). Value is `(config_json, source)`.
     source_cache: parking_lot::RwLock<CachedSourceMap>,
+    /// Typed references to cached `GoogleDriveSource` instances so scans can batch `path_cache`
+    /// persistence once at scan completion instead of serializing on every directory page.
+    gdrive_sources: parking_lot::RwLock<HashMap<SourceId, Arc<source_cloud::GoogleDriveSource>>>,
+    /// Tracks sources that currently have a background low-priority ReplayGain backfill task running.
+    rg_backfill_in_flight: Mutex<HashSet<SourceId>>,
     /// Shared network recovery gate notified whenever connectivity transitions back online.
     network_gate: Arc<NetworkRecoveryGate>,
 }
@@ -333,6 +338,8 @@ impl OpenMusicApp {
                 cloud_auth,
                 pending_oauth_meta: Mutex::new(HashMap::new()),
                 source_cache: parking_lot::RwLock::new(HashMap::new()),
+                gdrive_sources: parking_lot::RwLock::new(HashMap::new()),
+                rg_backfill_in_flight: Mutex::new(HashSet::new()),
                 network_gate: Arc::new(NetworkRecoveryGate::new()),
             }),
         };
@@ -521,10 +528,15 @@ impl OpenMusicApp {
         self.inner.db.delete_source(source_id)?;
         self.inner.token_provider.remove_tokens(source_id);
         self.inner.source_cache.write().remove(source_id);
+        self.inner.gdrive_sources.write().remove(source_id);
         let _ = self
             .inner
             .db
             .delete_setting(&gdrive_path_cache_setting_key(source_id));
+        let _ = self
+            .inner
+            .db
+            .delete_setting(&gdrive_tree_index_setting_key(source_id));
 
         // Prune any queued tracks belonging to the deleted source and stop active playback if affected.
         let (stop_active, updated_snap) = {
@@ -954,11 +966,34 @@ impl OpenMusicApp {
         }
 
         let source = self.inner.build_fs_source(&record)?;
-        Ok(self
+        let _gdrive_batch_guard = if record.kind == SourceKind::GoogleDrive {
+            self.inner
+                .gdrive_sources
+                .read()
+                .get(&record.id)
+                .map(|g| g.begin_path_cache_batch())
+        } else {
+            None
+        };
+        let progress = self
             .inner
             .scanner
-            .scan_source(source, "/", progress_tx)
-            .await?)
+            .scan_source(Arc::clone(&source), "/", progress_tx)
+            .await?;
+
+        // If legacy (`rg_scanned = 0`) tracks were deferred from the interactive scan,
+        // schedule a single deduplicated low-priority background backfill worker.
+        if !self
+            .inner
+            .db
+            .list_tracks_pending_rg_scan(&record.id, 1)?
+            .is_empty()
+        {
+            self.inner
+                .spawn_background_rg_backfill(record.id.clone(), record.kind, source);
+        }
+
+        Ok(progress)
     }
 
     pub fn list_tracks(&self, limit: u32, offset: u32) -> Result<Vec<Track>, AppError> {
@@ -1983,6 +2018,24 @@ impl OpenMusicAppInner {
                         let _ = db_ref.set_setting(&persist_key, &json);
                     }
                 }));
+
+                let tree_key = gdrive_tree_index_setting_key(&record.id);
+                if let Ok(Some(raw)) = self.db.get_setting(&tree_key) {
+                    if let Ok(tree) = serde_json::from_str::<source_cloud::DriveTreeIndex>(&raw) {
+                        gdrive.seed_tree_index(tree);
+                    }
+                }
+                let db_ref_tree = Arc::clone(&self.db);
+                let persist_tree_key = tree_key;
+                gdrive.set_on_tree_index_changed(Arc::new(move |tree| {
+                    if let Ok(json) = serde_json::to_string(&tree) {
+                        let _ = db_ref_tree.set_setting(&persist_tree_key, &json);
+                    }
+                }));
+
+                self.gdrive_sources
+                    .write()
+                    .insert(record.id.clone(), Arc::clone(&gdrive));
                 gdrive
             }
             SourceKind::OneDrive | SourceKind::Dropbox | SourceKind::S3 => {
@@ -2017,6 +2070,70 @@ impl OpenMusicAppInner {
             );
         }
         Ok(built)
+    }
+
+    fn spawn_background_rg_backfill(
+        self: &Arc<Self>,
+        source_id: SourceId,
+        kind: SourceKind,
+        source: Arc<dyn FileSystemSource>,
+    ) {
+        if !self.rg_backfill_in_flight.lock().insert(source_id.clone()) {
+            return;
+        }
+        let inner_weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            struct BackfillGuard {
+                inner: Weak<OpenMusicAppInner>,
+                source_id: SourceId,
+            }
+            impl Drop for BackfillGuard {
+                fn drop(&mut self) {
+                    if let Some(inner) = self.inner.upgrade() {
+                        inner.rg_backfill_in_flight.lock().remove(&self.source_id);
+                    }
+                }
+            }
+            let _guard = BackfillGuard {
+                inner: inner_weak.clone(),
+                source_id: source_id.clone(),
+            };
+
+            loop {
+                let Some(inner) = inner_weak.upgrade() else {
+                    break;
+                };
+                if kind != SourceKind::Local && !inner.network_policy.allows_remote_metadata_scan()
+                {
+                    tracing::debug!(
+                        source_id = %source_id,
+                        "pausing background ReplayGain backfill due to network policy"
+                    );
+                    break;
+                }
+                let scanner = MetadataScanner::new(Arc::clone(&inner.db));
+                match scanner
+                    .backfill_replay_gain_for_source(Arc::clone(&source), 50)
+                    .await
+                {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        tracing::debug!(
+                            source_id = %source_id,
+                            processed = n,
+                            "background ReplayGain backfill batch completed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            source_id = %source_id,
+                            "background ReplayGain backfill stopped on error: {err}"
+                        );
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     fn resolve_direct_local_path(
@@ -2732,6 +2849,10 @@ impl OpenMusicAppInner {
 
 fn gdrive_path_cache_setting_key(source_id: &SourceId) -> String {
     format!("gdrive.path_cache.{}", source_id.0)
+}
+
+fn gdrive_tree_index_setting_key(source_id: &SourceId) -> String {
+    format!("gdrive.tree_index.{}", source_id.0)
 }
 
 fn export_source_tokens_with(

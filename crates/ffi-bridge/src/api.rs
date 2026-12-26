@@ -962,7 +962,7 @@ pub async fn scan_source(
     sink: StreamSink<ScanProgressDto>,
 ) -> Result<ScanProgressDto, String> {
     let app = require_app()?;
-    let (tx, mut rx) = mpsc::channel::<ScanProgress>(32);
+    let (tx, mut rx) = mpsc::channel::<ScanProgress>(128);
     let forwarder = tokio::spawn(async move {
         while let Some(progress) = rx.recv().await {
             if sink.add(ScanProgressDto::from(progress)).is_err() {

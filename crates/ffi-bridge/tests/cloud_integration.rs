@@ -1637,3 +1637,520 @@ async fn test_google_drive_persisted_path_cache_skips_directory_queries_and_reco
         );
     }
 }
+
+#[tokio::test]
+async fn test_google_drive_delta_sync_end_to_end_across_restarts() {
+    use axum::body::Body;
+    use axum::extract::Path as AxumPath;
+    use ffi_bridge::cloud::TokenBundle;
+    use ffi_bridge::{OpenMusicApp, TokenHydrationEntry};
+    use parking_lot::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    let wav = Arc::new(build_demo_wav());
+    let wav_len = wav.len();
+    let cover_jpg: Arc<Vec<u8>> = Arc::new(
+        [
+            &[0xFFu8, 0xD8, 0xFF, 0xE0][..],
+            b"DELTA_SIDECAR_COVER",
+            &[0xFF, 0xD9],
+        ]
+        .concat(),
+    );
+
+    #[derive(Default)]
+    struct MockDriveState {
+        stage: usize,
+        files_list_calls: usize,
+        changes_calls: usize,
+        range_calls_by_id: HashMap<String, usize>,
+        force_410_once: bool,
+    }
+
+    let state = Arc::new(Mutex::new(MockDriveState::default()));
+    let st_token = state.clone();
+    let st_files = state.clone();
+    let st_changes = state.clone();
+    let st_dl = state.clone();
+    let wav_dl = wav.clone();
+    let cover_dl = cover_jpg.clone();
+    let cover_len = cover_jpg.len();
+    let recovered_410 = Arc::new(AtomicBool::new(false));
+    let recovered_410_srv = recovered_410.clone();
+
+    let app_router = Router::new()
+        .route(
+            "/drive/v3/changes/startPageToken",
+            get(move || {
+                let st = st_token.clone();
+                async move {
+                    let s = st.lock();
+                    let tok = if s.stage >= 4 { "tok-200" } else { "tok-100" };
+                    (StatusCode::OK, Json(json!({ "startPageToken": tok })))
+                }
+            }),
+        )
+        .route(
+            "/drive/v3/files/root",
+            get(|| async { (StatusCode::OK, Json(json!({ "id": "0AMyDriveRealRoot" }))) }),
+        )
+        .route(
+            "/drive/v3/files",
+            get(move |Query(_q): Query<HashMap<String, String>>| {
+                let st = st_files.clone();
+                async move {
+                    let stage = {
+                        let mut s = st.lock();
+                        s.files_list_calls += 1;
+                        s.stage
+                    };
+                    if stage < 4 {
+                        // Initial flat snapshot: 3 nested folders + 2 WAVs + 1 out-of-scope file
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "files": [
+                                    {
+                                        "id": "f-music",
+                                        "name": "Music",
+                                        "parents": ["0AMyDriveRealRoot"],
+                                        "mimeType": "application/vnd.google-apps.folder"
+                                    },
+                                    {
+                                        "id": "f-pf",
+                                        "name": "PinkFloyd",
+                                        "parents": ["f-music"],
+                                        "mimeType": "application/vnd.google-apps.folder"
+                                    },
+                                    {
+                                        "id": "f-miles",
+                                        "name": "MilesDavis",
+                                        "parents": ["f-music"],
+                                        "mimeType": "application/vnd.google-apps.folder"
+                                    },
+                                    {
+                                        "id": "t-echoes",
+                                        "name": "01_Echoes.wav",
+                                        "parents": ["f-pf"],
+                                        "mimeType": "audio/wav",
+                                        "size": wav_len.to_string(),
+                                        "md5Checksum": "md5-echoes",
+                                        "modifiedTime": "2026-12-20T00:00:00Z"
+                                    },
+                                    {
+                                        "id": "t-miles-1",
+                                        "name": "01_SoWhat.wav",
+                                        "parents": ["f-miles"],
+                                        "mimeType": "audio/wav",
+                                        "size": wav_len.to_string(),
+                                        "md5Checksum": "md5-sowhat",
+                                        "modifiedTime": "2026-12-20T00:00:00Z"
+                                    },
+                                    {
+                                        "id": "t-orphan",
+                                        "name": "OutsideRoot.wav",
+                                        "parents": ["some-other-shared-folder"],
+                                        "mimeType": "audio/wav",
+                                        "size": wav_len.to_string(),
+                                        "md5Checksum": "md5-orphan"
+                                    }
+                                ]
+                            })),
+                        )
+                    } else {
+                        // Stage 4 snapshot after 410 Gone recovery: only PinkFloyd_HiRes/01_Echoes.wav remains
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "files": [
+                                    {
+                                        "id": "f-music",
+                                        "name": "Music",
+                                        "parents": ["0AMyDriveRealRoot"],
+                                        "mimeType": "application/vnd.google-apps.folder"
+                                    },
+                                    {
+                                        "id": "f-pf",
+                                        "name": "PinkFloyd_HiRes",
+                                        "parents": ["f-music"],
+                                        "mimeType": "application/vnd.google-apps.folder"
+                                    },
+                                    {
+                                        "id": "t-echoes",
+                                        "name": "01_Echoes.wav",
+                                        "parents": ["f-pf"],
+                                        "mimeType": "audio/wav",
+                                        "size": wav_len.to_string(),
+                                        "md5Checksum": "md5-echoes",
+                                        "modifiedTime": "2026-12-20T00:00:00Z"
+                                    }
+                                ]
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/drive/v3/changes",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let st = st_changes.clone();
+                let rec410 = recovered_410_srv.clone();
+                async move {
+                    let page_token = q.get("pageToken").cloned().unwrap_or_default();
+                    let (stage, do_410) = {
+                        let mut s = st.lock();
+                        s.changes_calls += 1;
+                        let f = s.force_410_once;
+                        s.force_410_once = false;
+                        (s.stage, f)
+                    };
+
+                    if do_410 {
+                        rec410.store(true, Ordering::SeqCst);
+                        return (StatusCode::GONE, Json(json!({ "error": "expired_token" })));
+                    }
+
+                    match stage {
+                        // Stage 1: zero changes
+                        1 => {
+                            assert_eq!(page_token, "tok-100");
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "newStartPageToken": "tok-101",
+                                    "changes": []
+                                })),
+                            )
+                        }
+                        // Stage 2: folder renamed + sidecar added + new track added + old track trashed
+                        2 => {
+                            assert_eq!(page_token, "tok-101");
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "newStartPageToken": "tok-102",
+                                    "changes": [
+                                        {
+                                            "fileId": "f-pf",
+                                            "removed": false,
+                                            "file": {
+                                                "id": "f-pf",
+                                                "name": "PinkFloyd_HiRes",
+                                                "parents": ["f-music"],
+                                                "mimeType": "application/vnd.google-apps.folder",
+                                                "trashed": false
+                                            }
+                                        },
+                                        {
+                                            "fileId": "img-echoes",
+                                            "removed": false,
+                                            "file": {
+                                                "id": "img-echoes",
+                                                "name": "01_Echoes.jpg",
+                                                "parents": ["f-pf"],
+                                                "mimeType": "image/jpeg",
+                                                "size": cover_len.to_string(),
+                                                "md5Checksum": "md5-cover"
+                                            }
+                                        },
+                                        {
+                                            "fileId": "t-miles-1",
+                                            "removed": false,
+                                            "file": {
+                                                "id": "t-miles-1",
+                                                "name": "01_SoWhat.wav",
+                                                "parents": ["f-miles"],
+                                                "mimeType": "audio/wav",
+                                                "trashed": true
+                                            }
+                                        },
+                                        {
+                                            "fileId": "t-miles-2",
+                                            "removed": false,
+                                            "file": {
+                                                "id": "t-miles-2",
+                                                "name": "02_Freddie.wav",
+                                                "parents": ["f-miles"],
+                                                "mimeType": "audio/wav",
+                                                "size": wav_len.to_string(),
+                                                "md5Checksum": "md5-freddie",
+                                                "modifiedTime": "2026-12-21T00:00:00Z"
+                                            }
+                                        }
+                                    ]
+                                })),
+                            )
+                        }
+                        // Stage 3: entire MilesDavis folder trashed (descendant t-miles-2 must be pruned!)
+                        3 => {
+                            assert_eq!(page_token, "tok-102");
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "newStartPageToken": "tok-103",
+                                    "changes": [
+                                        {
+                                            "fileId": "f-miles",
+                                            "removed": true
+                                        }
+                                    ]
+                                })),
+                            )
+                        }
+                        _ => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "newStartPageToken": page_token,
+                                "changes": []
+                            })),
+                        ),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/drive/v3/files/:id",
+            get(move |AxumPath(id): AxumPath<String>, headers: HeaderMap| {
+                let st = st_dl.clone();
+                let wav = wav_dl.clone();
+                let cover = cover_dl.clone();
+                async move {
+                    *st.lock().range_calls_by_id.entry(id.clone()).or_insert(0) += 1;
+                    let bytes = if id == "img-echoes" {
+                        cover.as_slice()
+                    } else if matches!(id.as_str(), "t-echoes" | "t-miles-1" | "t-miles-2") {
+                        wav.as_slice()
+                    } else {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    };
+                    if let Some((s, e)) = parse_range_header(&headers, bytes.len()) {
+                        Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header("content-range", format!("bytes {s}-{e}/{}", bytes.len()))
+                            .body(Body::from(bytes[s..=e].to_vec()))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Body::from(bytes.to_vec()))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_router).await.unwrap();
+    });
+
+    let dir = tempdir().unwrap();
+    let source_id = SourceId::new();
+    let now = Utc::now();
+    let token_entry = TokenEntry::OAuth(TokenBundle {
+        oauth_config: Some(OAuthConfig {
+            client_id: "gd-delta".into(),
+            auth_endpoint: format!("http://{addr}/oauth/authorize"),
+            token_endpoint: format!("http://{addr}/oauth/token"),
+            redirect_uri: "openmusic://oauth".into(),
+            scopes: vec!["drive.readonly".into()],
+        }),
+        tokens: OAuthTokens {
+            access_token: "gd-valid-token".into(),
+            refresh_token: Some("gd-refresh".into()),
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            token_type: "Bearer".into(),
+        },
+    });
+    let token_json = serde_json::to_string(&token_entry).unwrap();
+
+    // 1. Initial scan: single flat /files request indexes all 2 in-scope tracks and persists cursor + tree
+    let (echoes_id, playlist_id) = {
+        let app1 = OpenMusicApp::open(dir.path()).unwrap();
+        let rec = SourceRecord {
+            id: source_id.clone(),
+            kind: SourceKind::GoogleDrive,
+            name: "GDrive Delta".into(),
+            config_json: serde_json::to_string(&GoogleDriveConfig {
+                client_id: "gd-delta".into(),
+                root_folder_id: Some("root".into()),
+                api_base_url: Some(format!("http://{addr}/drive/v3")),
+            })
+            .unwrap(),
+            created_at: now,
+            last_synced_at: None,
+        };
+        app1.db().upsert_source(&rec).unwrap();
+        app1.hydrate_source_tokens(vec![TokenHydrationEntry {
+            source_id: source_id.0.clone(),
+            token_json: token_json.clone(),
+        }])
+        .unwrap();
+
+        let scan1 = app1.scan_source(&source_id, None).await.unwrap();
+        assert_eq!(scan1.scanned_files, 2);
+        assert_eq!(scan1.updated_tracks, 2);
+        assert_eq!(scan1.failed_files, 0);
+        assert_eq!(
+            state.lock().files_list_calls,
+            1,
+            "initial flat snapshot must use 1 /files page instead of per-folder list_dir"
+        );
+        assert_eq!(
+            app1.db()
+                .get_source_sync_cursor(&source_id)
+                .unwrap()
+                .as_deref(),
+            Some("tok-100")
+        );
+
+        let tracks = app1.list_tracks(20, 0).unwrap();
+        assert_eq!(tracks.len(), 2);
+        let echoes = tracks
+            .iter()
+            .find(|t| t.remote_key == "/Music/PinkFloyd/01_Echoes.wav")
+            .unwrap()
+            .clone();
+        let pl = app1.create_playlist("Favorites".into(), None).unwrap();
+        app1.add_track_to_playlist(&pl.id, &echoes.id).unwrap();
+        (echoes.id, pl.id)
+    };
+
+    // 2. Cold restart + zero changes -> 1 single /changes call, 0 /files calls, 0 Range reads!
+    {
+        let mut s = state.lock();
+        s.stage = 1;
+        s.files_list_calls = 0;
+        s.changes_calls = 0;
+        s.range_calls_by_id.clear();
+    }
+    let app2 = OpenMusicApp::open(dir.path()).unwrap();
+    app2.hydrate_source_tokens(vec![TokenHydrationEntry {
+        source_id: source_id.0.clone(),
+        token_json: token_json.clone(),
+    }])
+    .unwrap();
+
+    let scan2 = app2.scan_source(&source_id, None).await.unwrap();
+    assert_eq!(scan2.scanned_files, 0);
+    assert_eq!(scan2.updated_tracks, 0);
+    assert_eq!(state.lock().changes_calls, 1);
+    assert_eq!(state.lock().files_list_calls, 0);
+    assert!(state.lock().range_calls_by_id.is_empty());
+    assert_eq!(
+        app2.db()
+            .get_source_sync_cursor(&source_id)
+            .unwrap()
+            .as_deref(),
+        Some("tok-101")
+    );
+
+    // 3. Delta with folder rename + sidecar cover backfill + file add + file delete
+    {
+        let mut s = state.lock();
+        s.stage = 2;
+        s.files_list_calls = 0;
+        s.changes_calls = 0;
+        s.range_calls_by_id.clear();
+    }
+    let scan3 = app2.scan_source(&source_id, None).await.unwrap();
+    assert_eq!(scan3.failed_files, 0);
+    assert_eq!(state.lock().changes_calls, 1);
+    assert_eq!(state.lock().files_list_calls, 0);
+    // Renamed track's WAV must NOT be re-read! Only the new track and new sidecar cover are read.
+    assert_eq!(
+        *state.lock().range_calls_by_id.get("t-echoes").unwrap_or(&0),
+        0,
+        "folder rename + sidecar backfill must not re-probe unchanged WAV audio"
+    );
+    assert!(
+        *state
+            .lock()
+            .range_calls_by_id
+            .get("img-echoes")
+            .unwrap_or(&0)
+            >= 1
+    );
+    assert!(
+        *state
+            .lock()
+            .range_calls_by_id
+            .get("t-miles-2")
+            .unwrap_or(&0)
+            >= 1
+    );
+
+    let echoes_after = app2.db().get_track(&echoes_id).unwrap().unwrap();
+    assert_eq!(
+        echoes_after.remote_key,
+        "/Music/PinkFloyd_HiRes/01_Echoes.wav"
+    );
+    assert_eq!(
+        echoes_after.artwork_hash.as_deref(),
+        Some(blake3::hash(&cover_jpg).to_hex().as_str())
+    );
+    // Playlist still points to the preserved TrackId!
+    let pl_tracks = app2.list_playlist_tracks(&playlist_id).unwrap();
+    assert_eq!(pl_tracks.len(), 1);
+    assert_eq!(pl_tracks[0].id, echoes_id);
+
+    let keys: Vec<String> = app2
+        .list_tracks(20, 0)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.remote_key)
+        .collect();
+    assert!(keys.contains(&"/Music/PinkFloyd_HiRes/01_Echoes.wav".to_string()));
+    assert!(keys.contains(&"/Music/MilesDavis/02_Freddie.wav".to_string()));
+    assert!(!keys.contains(&"/Music/MilesDavis/01_SoWhat.wav".to_string()));
+
+    // Verify path_cache updated for renamed path -> 0 /files queries on playback read_range
+    let rec = app2.db().get_source(&source_id).unwrap().unwrap();
+    let src = app2.build_fs_source(&rec).unwrap();
+    let slice = src
+        .read_range("/Music/PinkFloyd_HiRes/01_Echoes.wav", 0, 16)
+        .await
+        .unwrap();
+    assert_eq!(&slice[..], &wav[..16]);
+    assert_eq!(state.lock().files_list_calls, 0);
+
+    // 4. Folder deletion prunes all descendant tracks with 0 extra /files requests
+    {
+        let mut s = state.lock();
+        s.stage = 3;
+        s.files_list_calls = 0;
+        s.changes_calls = 0;
+    }
+    let scan4 = app2.scan_source(&source_id, None).await.unwrap();
+    assert_eq!(scan4.updated_tracks, 1); // 1 pruned track
+    assert_eq!(state.lock().files_list_calls, 0);
+    let remaining = app2.list_tracks(20, 0).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, echoes_id);
+
+    // 5. Expired token (410 Gone) auto-recovers via fresh snapshot without failing scan
+    {
+        let mut s = state.lock();
+        s.stage = 4;
+        s.force_410_once = true;
+        s.files_list_calls = 0;
+        s.range_calls_by_id.clear();
+    }
+    let scan5 = app2.scan_source(&source_id, None).await.unwrap();
+    assert!(recovered_410.load(Ordering::SeqCst));
+    assert_eq!(scan5.skipped_files, 1);
+    assert_eq!(scan5.updated_tracks, 0);
+    assert!(state.lock().range_calls_by_id.is_empty());
+    assert_eq!(
+        app2.db()
+            .get_source_sync_cursor(&source_id)
+            .unwrap()
+            .as_deref(),
+        Some("tok-200")
+    );
+}

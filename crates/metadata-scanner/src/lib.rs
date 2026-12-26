@@ -6,8 +6,8 @@
 use bytes::Bytes;
 use chrono::Utc;
 use core_model::{
-    is_supported_media_path, path_extension_lower, FileSystemSource, RemoteEntry, ScanProgress,
-    SourceError, Track, TrackId, SUPPORTED_IMAGE_EXTENSIONS,
+    is_supported_media_path, path_extension_lower, FileSystemSource, RemoteEntry, RemoteSyncDelta,
+    ScanProgress, SourceError, SourceKind, Track, TrackId, SUPPORTED_IMAGE_EXTENSIONS,
 };
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
@@ -16,9 +16,9 @@ use lofty::tag::{Accessor, ItemKey};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
-use std::time::Duration;
-use storage_db::{LibraryDb, StorageError};
-use stream_cache::SparseRangeReader;
+use std::time::{Duration, Instant};
+use storage_db::{LibraryDb, ScanNegativeEntry, StorageError};
+use stream_cache::{RetryPolicy, SparseRangeReader, DEFAULT_SCAN_SPARSE_PAGE_SIZE};
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::{MediaSource, MediaSourceStream};
@@ -27,11 +27,39 @@ use symphonia::core::probe::Hint;
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 const MAX_SIDECAR_ARTWORK_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap
 const SIDECAR_READ_CHUNK_BYTES: u64 = 512 * 1024; // 512 KiB per range request
 const MAX_SIDECAR_RETRIES: usize = 3;
 const SIDECAR_RETRY_BASE_DELAY_MS: u64 = 20;
+
+const REMOTE_DIR_CONCURRENCY: usize = 6;
+const REMOTE_PROBE_CONCURRENCY: usize = 6;
+const LOCAL_DIR_CONCURRENCY: usize = 4;
+const LOCAL_PROBE_CONCURRENCY: usize = 4;
+const DB_BATCH_SIZE: usize = 50;
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(150);
+const PROGRESS_FILE_STEP: u64 = 50;
+const NEG_KIND_MEDIA_PROBE: &str = "media_probe";
+const NEG_KIND_SIDECAR_ART: &str = "sidecar_art";
+const DEFAULT_REMOTE_INLINE_RG_CAP: usize = 16;
+const BG_RG_BACKFILL_CONCURRENCY: usize = 2;
+
+/// Tuning options for `MetadataScanner::scan_source_with_options`.
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    /// Maximum number of legacy (`rg_scanned = 0`) unchanged tracks to probe for ReplayGain
+    /// inline during the main scan before deferring remaining tracks to background backfill.
+    /// When `None`, defaults to `16` for remote/cloud sources and unlimited for local sources.
+    pub max_inline_rg_backfill: Option<usize>,
+}
+
+enum SidecarFetchResult {
+    Ok(Vec<u8>),
+    PermanentInvalid(String),
+    TransientError,
+}
 
 #[derive(Debug, Error)]
 pub enum ScanError {
@@ -123,6 +151,90 @@ impl MediaSource for SparseMediaSource {
     }
 }
 
+enum ProbeJob {
+    ExtractTrack {
+        entry: RemoteEntry,
+        track_id: TrackId,
+        sidecar_entry: Option<RemoteEntry>,
+    },
+    BackfillUnchanged {
+        entry: RemoteEntry,
+        track_id: TrackId,
+        known_size: Option<u64>,
+        sidecar_entry: Option<RemoteEntry>,
+        needs_rg: bool,
+    },
+}
+
+enum ProbeOutcome {
+    Extracted {
+        path: String,
+        entry: RemoteEntry,
+        #[allow(clippy::type_complexity)]
+        result: Result<
+            (
+                Box<Track>,
+                Option<ScanNegativeEntry>,
+                Option<(String, String)>,
+            ),
+            (String, bool),
+        >,
+    },
+    Backfilled {
+        path: String,
+        track_id: TrackId,
+        artwork_hash: Option<String>,
+        rg: Option<ReplayGainTags>,
+        neg_upsert: Option<ScanNegativeEntry>,
+        neg_clear: Option<(String, String)>,
+    },
+}
+
+struct ProgressEmitter {
+    tx: Option<mpsc::Sender<ScanProgress>>,
+    last_emit_at: Option<Instant>,
+    last_emit_scanned: u64,
+}
+
+impl ProgressEmitter {
+    fn new(tx: Option<mpsc::Sender<ScanProgress>>) -> Self {
+        Self {
+            tx,
+            last_emit_at: None,
+            last_emit_scanned: 0,
+        }
+    }
+
+    async fn maybe_emit(&mut self, progress: &ScanProgress, force: bool) {
+        let Some(sender) = &self.tx else {
+            return;
+        };
+        let now = Instant::now();
+        let should_emit = force
+            || self.last_emit_at.is_none()
+            || progress
+                .scanned_files
+                .saturating_sub(self.last_emit_scanned)
+                >= PROGRESS_FILE_STEP
+            || self
+                .last_emit_at
+                .map(|t| now.duration_since(t) >= PROGRESS_MIN_INTERVAL)
+                .unwrap_or(true);
+        if !should_emit {
+            return;
+        }
+        if force {
+            let _ = sender.send(progress.clone()).await;
+        } else {
+            // Non-blocking best-effort send for intermediate ticks so slow UI listeners
+            // can never backpressure the background scanner.
+            let _ = sender.try_send(progress.clone());
+        }
+        self.last_emit_at = Some(now);
+        self.last_emit_scanned = progress.scanned_files;
+    }
+}
+
 pub struct MetadataScanner {
     db: Arc<LibraryDb>,
 }
@@ -132,14 +244,62 @@ impl MetadataScanner {
         Self { db }
     }
 
-    /// Recursively scan a `FileSystemSource` starting at `root_path`, incrementally updating SQLite.
+    /// Recursively scan a `FileSystemSource` starting at `root_path`, incrementally updating SQLite
+    /// using native delta sync when supported (or bounded concurrent directory listing), concurrent
+    /// sparse metadata probing, negative caching for corrupt/oversized files, batched SQLite writes,
+    /// and throttled progress updates.
     pub async fn scan_source(
         &self,
         source: Arc<dyn FileSystemSource>,
         root_path: &str,
         progress_tx: Option<mpsc::Sender<ScanProgress>>,
     ) -> Result<ScanProgress, ScanError> {
+        self.scan_source_with_options(source, root_path, progress_tx, ScanOptions::default())
+            .await
+    }
+
+    pub async fn scan_source_with_options(
+        &self,
+        source: Arc<dyn FileSystemSource>,
+        root_path: &str,
+        progress_tx: Option<mpsc::Sender<ScanProgress>>,
+        options: ScanOptions,
+    ) -> Result<ScanProgress, ScanError> {
+        let started_at = Instant::now();
         let source_id = source.source_id().clone();
+        let kind = source.kind();
+        let (dir_concurrency, probe_concurrency) = match kind {
+            SourceKind::Local => (LOCAL_DIR_CONCURRENCY, LOCAL_PROBE_CONCURRENCY),
+            _ => (REMOTE_DIR_CONCURRENCY, REMOTE_PROBE_CONCURRENCY),
+        };
+        let inline_rg_cap = options.max_inline_rg_backfill.unwrap_or(match kind {
+            SourceKind::Local => usize::MAX,
+            _ => DEFAULT_REMOTE_INLINE_RG_CAP,
+        });
+
+        let existing_states = self.db.load_source_scan_states(&source_id)?;
+        let negative_cache = self.db.load_source_negative_cache(&source_id)?;
+
+        let start = if root_path.is_empty() { "/" } else { root_path };
+        // Prefer native cloud incremental/flat sync (e.g. Google Drive `changes.list`) when scanning root.
+        if start == "/" {
+            let saved_cursor = self.db.get_source_sync_cursor(&source_id)?;
+            if let Some(delta) = source.list_changes(saved_cursor.as_deref()).await? {
+                return self
+                    .apply_sync_delta(
+                        source,
+                        delta,
+                        existing_states,
+                        negative_cache,
+                        probe_concurrency,
+                        inline_rg_cap,
+                        progress_tx,
+                        started_at,
+                    )
+                    .await;
+            }
+        }
+
         let mut progress = ScanProgress {
             source_id: source_id.clone(),
             scanned_files: 0,
@@ -150,394 +310,1186 @@ impl MetadataScanner {
             is_done: false,
         };
 
+        let mut emitter = ProgressEmitter::new(progress_tx);
         let mut dirs = VecDeque::new();
         let mut visited = HashSet::new();
-        let start = if root_path.is_empty() { "/" } else { root_path };
+        let mut seen_files = HashSet::new();
         dirs.push_back(start.to_string());
         visited.insert(start.to_string());
 
-        while let Some(dir) = dirs.pop_front() {
-            let entries = match source.list_dir(&dir).await {
-                Ok(e) => e,
-                Err(err) => {
-                    tracing::warn!("failed to list dir '{dir}': {err}");
-                    progress.failed_files += 1;
-                    continue;
+        let mut dir_tasks: JoinSet<(String, Result<Vec<RemoteEntry>, SourceError>, Duration)> =
+            JoinSet::new();
+        let mut probe_queue: VecDeque<ProbeJob> = VecDeque::new();
+        let mut probe_tasks: JoinSet<(ProbeOutcome, Duration)> = JoinSet::new();
+
+        let mut pending_tracks: Vec<Track> = Vec::with_capacity(DB_BATCH_SIZE);
+        let mut pending_artworks: Vec<(TrackId, String)> = Vec::new();
+        #[allow(clippy::type_complexity)]
+        let mut pending_rg_updates: Vec<(
+            TrackId,
+            Option<f32>,
+            Option<f32>,
+            Option<f32>,
+            Option<f32>,
+        )> = Vec::new();
+        let mut pending_neg_upserts: Vec<ScanNegativeEntry> = Vec::new();
+        let mut pending_neg_deletes: Vec<(String, String)> = Vec::new();
+
+        let mut dir_calls: u64 = 0;
+        let mut dir_accum_ms: u128 = 0;
+        let mut probe_accum_ms: u128 = 0;
+        let mut db_accum_ms: u128 = 0;
+        let mut neg_cache_hits: u64 = 0;
+        let mut inline_rg_used: usize = 0;
+        let mut rg_backfill_deferred: u64 = 0;
+        let max_queued_probes = probe_concurrency * 16;
+
+        loop {
+            while dir_tasks.len() < dir_concurrency && probe_queue.len() < max_queued_probes {
+                let Some(dir) = dirs.pop_front() else {
+                    break;
+                };
+                let src = Arc::clone(&source);
+                dir_tasks.spawn(async move {
+                    let t0 = Instant::now();
+                    let res = src.list_dir(&dir).await;
+                    (dir, res, t0.elapsed())
+                });
+            }
+
+            while probe_tasks.len() < probe_concurrency {
+                let Some(job) = probe_queue.pop_front() else {
+                    break;
+                };
+                let src = Arc::clone(&source);
+                let db = Arc::clone(&self.db);
+                probe_tasks.spawn(async move {
+                    let t0 = Instant::now();
+                    let outcome = execute_probe_job(&db, src, job).await;
+                    (outcome, t0.elapsed())
+                });
+            }
+
+            if dir_tasks.is_empty() && probe_tasks.is_empty() {
+                if dirs.is_empty() && probe_queue.is_empty() {
+                    break;
                 }
-            };
+                continue;
+            }
 
-            let sidecars = SidecarImageIndex::from_entries(&entries);
+            tokio::select! {
+                Some(joined) = dir_tasks.join_next(), if !dir_tasks.is_empty() => {
+                    match joined {
+                        Ok((dir, Ok(entries), elapsed)) => {
+                            dir_calls += 1;
+                            dir_accum_ms += elapsed.as_millis();
+                            let sidecars = SidecarImageIndex::from_entries(&entries);
 
-            for entry in entries {
-                if entry.is_dir {
-                    if visited.insert(entry.path.clone()) {
-                        dirs.push_back(entry.path);
+                            for entry in entries {
+                                if entry.is_dir {
+                                    if visited.insert(entry.path.clone()) {
+                                        dirs.push_back(entry.path);
+                                    }
+                                    continue;
+                                }
+
+                                if !is_supported_media_path(&entry.name) {
+                                    continue;
+                                }
+                                if !seen_files.insert(entry.path.clone()) {
+                                    continue;
+                                }
+
+                                progress.scanned_files += 1;
+                                progress.current_path = Some(entry.path.clone());
+
+                                if let Some(state) = existing_states.get(&entry.path) {
+                                    let unchanged = state.file_size == entry.size
+                                        && ((entry.etag.is_some() && state.etag == entry.etag)
+                                            || (entry.mtime.is_some() && state.mtime == entry.mtime));
+                                    if unchanged {
+                                        let sidecar_for_backfill = if state.artwork_hash.is_none() {
+                                            match sidecars.find(&entry.name) {
+                                                Some(sc)
+                                                    if is_neg_cached(
+                                                        &negative_cache,
+                                                        &sc.path,
+                                                        NEG_KIND_SIDECAR_ART,
+                                                        sc,
+                                                    ) =>
+                                                {
+                                                    neg_cache_hits += 1;
+                                                    None
+                                                }
+                                                other => other.cloned(),
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        let needs_rg = if !state.rg_scanned {
+                                            if inline_rg_used < inline_rg_cap {
+                                                inline_rg_used += 1;
+                                                true
+                                            } else {
+                                                rg_backfill_deferred += 1;
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        };
+                                        if sidecar_for_backfill.is_none() && !needs_rg {
+                                            progress.skipped_files += 1;
+                                            emitter.maybe_emit(&progress, false).await;
+                                            continue;
+                                        }
+                                        probe_queue.push_back(ProbeJob::BackfillUnchanged {
+                                            entry,
+                                            track_id: state.id.clone(),
+                                            known_size: state.file_size,
+                                            sidecar_entry: sidecar_for_backfill,
+                                            needs_rg,
+                                        });
+                                        continue;
+                                    }
+                                } else if is_neg_cached(
+                                    &negative_cache,
+                                    &entry.path,
+                                    NEG_KIND_MEDIA_PROBE,
+                                    &entry,
+                                ) {
+                                    neg_cache_hits += 1;
+                                    progress.skipped_files += 1;
+                                    emitter.maybe_emit(&progress, false).await;
+                                    continue;
+                                }
+
+                                let track_id = existing_states
+                                    .get(&entry.path)
+                                    .map(|s| s.id.clone())
+                                    .unwrap_or_default();
+                                let sidecar_entry = match sidecars.find(&entry.name) {
+                                    Some(sc)
+                                        if is_neg_cached(
+                                            &negative_cache,
+                                            &sc.path,
+                                            NEG_KIND_SIDECAR_ART,
+                                            sc,
+                                        ) =>
+                                    {
+                                        neg_cache_hits += 1;
+                                        None
+                                    }
+                                    other => other.cloned(),
+                                };
+                                probe_queue.push_back(ProbeJob::ExtractTrack {
+                                    entry,
+                                    track_id,
+                                    sidecar_entry,
+                                });
+                            }
+                            let _ = dir;
+                        }
+                        Ok((dir, Err(err), elapsed)) => {
+                            dir_calls += 1;
+                            dir_accum_ms += elapsed.as_millis();
+                            tracing::warn!("failed to list dir '{dir}': {err}");
+                            progress.failed_files += 1;
+                        }
+                        Err(err) => {
+                            tracing::warn!("dir listing task panicked/cancelled: {err}");
+                            progress.failed_files += 1;
+                        }
                     }
-                    continue;
                 }
+                Some(joined) = probe_tasks.join_next(), if !probe_tasks.is_empty() => {
+                    match joined {
+                        Ok((outcome, elapsed)) => {
+                            probe_accum_ms += elapsed.as_millis();
+                            handle_probe_outcome(
+                                &self.db,
+                                &source_id,
+                                outcome,
+                                &negative_cache,
+                                &mut progress,
+                                &mut pending_tracks,
+                                &mut pending_artworks,
+                                &mut pending_rg_updates,
+                                &mut pending_neg_upserts,
+                                &mut pending_neg_deletes,
+                                &mut db_accum_ms,
+                            )?;
+                            emitter.maybe_emit(&progress, false).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!("metadata probe task panicked/cancelled: {err}");
+                            progress.failed_files += 1;
+                        }
+                    }
+                }
+            }
+        }
 
+        // Flush any remaining batched SQLite updates
+        let t_db = Instant::now();
+        if !pending_tracks.is_empty() {
+            self.db.upsert_tracks_batch_scanned(&pending_tracks)?;
+        }
+        if !pending_artworks.is_empty() {
+            self.db.update_track_artworks_batch(&pending_artworks)?;
+        }
+        if !pending_rg_updates.is_empty() {
+            self.db.mark_tracks_rg_scanned_batch(&pending_rg_updates)?;
+        }
+        if !pending_neg_upserts.is_empty() {
+            self.db
+                .upsert_negative_cache_batch(&source_id, &pending_neg_upserts)?;
+        }
+        if !pending_neg_deletes.is_empty() {
+            self.db
+                .delete_negative_cache_batch(&source_id, &pending_neg_deletes)?;
+        }
+        self.db.mark_source_synced(&source_id)?;
+        db_accum_ms += t_db.elapsed().as_millis();
+
+        tracing::info!(
+            source_id = %source_id,
+            source_kind = kind.as_str(),
+            mode = "concurrent_bfs",
+            elapsed_ms = started_at.elapsed().as_millis() as u64,
+            dir_calls,
+            dir_accum_ms = dir_accum_ms as u64,
+            probe_accum_ms = probe_accum_ms as u64,
+            db_accum_ms = db_accum_ms as u64,
+            neg_cache_hits,
+            rg_backfill_deferred,
+            scanned = progress.scanned_files,
+            updated = progress.updated_tracks,
+            skipped = progress.skipped_files,
+            failed = progress.failed_files,
+            "metadata scan completed"
+        );
+
+        progress.current_path = None;
+        progress.is_done = true;
+        emitter.maybe_emit(&progress, true).await;
+        Ok(progress)
+    }
+
+    /// Background low-concurrency ReplayGain backfill for legacy (`rg_scanned = 0`) tracks
+    /// deferred out of the interactive incremental scan path. Returns number of tracks processed.
+    pub async fn backfill_replay_gain_for_source(
+        &self,
+        source: Arc<dyn FileSystemSource>,
+        max_tracks: usize,
+    ) -> Result<usize, ScanError> {
+        let source_id = source.source_id().clone();
+        let pending = self
+            .db
+            .list_tracks_pending_rg_scan(&source_id, max_tracks)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        let mut queue: VecDeque<storage_db::PendingRgTrack> = pending.into();
+        let mut tasks: JoinSet<(TrackId, ReplayGainTags)> = JoinSet::new();
+        #[allow(clippy::type_complexity)]
+        let mut updates: Vec<(
+            TrackId,
+            Option<f32>,
+            Option<f32>,
+            Option<f32>,
+            Option<f32>,
+        )> = Vec::new();
+        let mut processed = 0usize;
+
+        loop {
+            while tasks.len() < BG_RG_BACKFILL_CONCURRENCY {
+                let Some(item) = queue.pop_front() else {
+                    break;
+                };
+                let src = Arc::clone(&source);
+                tasks.spawn(async move {
+                    let name = item
+                        .remote_key
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&item.remote_key)
+                        .to_string();
+                    let entry = RemoteEntry {
+                        path: item.remote_key,
+                        name,
+                        is_dir: false,
+                        size: item.file_size,
+                        etag: None,
+                        mtime: None,
+                        content_type: None,
+                    };
+                    let rg = probe_replay_gain_sparse(src, &entry, item.file_size).await;
+                    (item.id, rg)
+                });
+            }
+
+            let Some(joined) = tasks.join_next().await else {
+                break;
+            };
+            if let Ok((track_id, rg)) = joined {
+                updates.push((
+                    track_id,
+                    rg.track_gain_db,
+                    rg.track_peak,
+                    rg.album_gain_db,
+                    rg.album_peak,
+                ));
+                processed += 1;
+                if updates.len() >= 25 {
+                    self.db.mark_tracks_rg_scanned_batch(&updates)?;
+                    updates.clear();
+                }
+            }
+        }
+
+        if !updates.is_empty() {
+            self.db.mark_tracks_rg_scanned_batch(&updates)?;
+        }
+        Ok(processed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_sync_delta(
+        &self,
+        source: Arc<dyn FileSystemSource>,
+        delta: RemoteSyncDelta,
+        mut existing_states: HashMap<String, storage_db::TrackScanState>,
+        negative_cache: HashMap<(String, String), ScanNegativeEntry>,
+        probe_concurrency: usize,
+        inline_rg_cap: usize,
+        progress_tx: Option<mpsc::Sender<ScanProgress>>,
+        started_at: Instant,
+    ) -> Result<ScanProgress, ScanError> {
+        let source_id = source.source_id().clone();
+        let kind = source.kind();
+        let mut progress = ScanProgress {
+            source_id: source_id.clone(),
+            scanned_files: 0,
+            updated_tracks: 0,
+            skipped_files: 0,
+            failed_files: 0,
+            current_path: None,
+            is_done: false,
+        };
+        let mut emitter = ProgressEmitter::new(progress_tx);
+        let mut db_accum_ms: u128 = 0;
+        let mut probe_accum_ms: u128 = 0;
+        let mut neg_cache_hits: u64 = 0;
+        let mut inline_rg_used: usize = 0;
+        let mut rg_backfill_deferred: u64 = 0;
+        let mut pending_neg_upserts: Vec<ScanNegativeEntry> = Vec::new();
+        let mut pending_neg_deletes: Vec<(String, String)> = Vec::new();
+
+        // 1. Apply in-place renames/moves first so `existing_states` reflects updated keys
+        //    with zero remote Range reads and full track ID / playlist preservation.
+        let mut renamed_count: u64 = 0;
+        if !delta.renamed_paths.is_empty() {
+            let t_db = Instant::now();
+            renamed_count = self
+                .db
+                .rename_track_remote_keys(&source_id, &delta.renamed_paths)?
+                as u64;
+            db_accum_ms += t_db.elapsed().as_millis();
+            for (old_key, new_key) in &delta.renamed_paths {
+                if let Some(st) = existing_states.remove(old_key) {
+                    existing_states.insert(new_key.clone(), st);
+                }
+            }
+            progress.updated_tracks += renamed_count;
+        }
+
+        // 2. Apply explicit deletions/out-of-scope removals from incremental delta.
+        let mut removed_count: u64 = 0;
+        if !delta.removed_paths.is_empty() {
+            let t_db = Instant::now();
+            removed_count = self
+                .db
+                .delete_tracks_by_remote_keys(&source_id, &delta.removed_paths)?
+                as u64;
+            db_accum_ms += t_db.elapsed().as_millis();
+            for key in &delta.removed_paths {
+                existing_states.remove(key);
+                pending_neg_deletes.push((key.clone(), NEG_KIND_MEDIA_PROBE.to_string()));
+                pending_neg_deletes.push((key.clone(), NEG_KIND_SIDECAR_ART.to_string()));
+            }
+            progress.updated_tracks += removed_count;
+        }
+
+        // 3. Group delta entries by parent directory for sidecar artwork matching.
+        let mut entries_by_dir: HashMap<String, Vec<RemoteEntry>> = HashMap::new();
+        for entry in delta.entries {
+            if entry.is_dir {
+                continue;
+            }
+            let dir = parent_dir_of(&entry.path);
+            entries_by_dir.entry(dir).or_default().push(entry);
+        }
+
+        let mut probe_queue: VecDeque<ProbeJob> = VecDeque::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut snapshot_media_keys: HashSet<String> = HashSet::new();
+
+        for entries in entries_by_dir.into_values() {
+            let sidecars = SidecarImageIndex::from_entries(&entries);
+            for entry in entries {
                 if !is_supported_media_path(&entry.name) {
                     continue;
+                }
+                if !seen_files.insert(entry.path.clone()) {
+                    continue;
+                }
+                if delta.is_full_snapshot {
+                    snapshot_media_keys.insert(entry.path.clone());
                 }
 
                 progress.scanned_files += 1;
                 progress.current_path = Some(entry.path.clone());
 
-                let sidecar_entry = sidecars.find(&entry.name);
-
-                // Incremental check: skip if size + etag/mtime unchanged,
-                // unless artwork is currently missing with a matching sidecar image
-                // or the track was migrated from Phase 2 and has not been RG-scanned yet.
-                let existing = self.db.find_track_scan_state(&source_id, &entry.path)?;
-                if let Some(state) = &existing {
+                if let Some(state) = existing_states.get(&entry.path) {
                     let unchanged = state.file_size == entry.size
                         && ((entry.etag.is_some() && state.etag == entry.etag)
                             || (entry.mtime.is_some() && state.mtime == entry.mtime));
                     if unchanged {
-                        let mut updated_any = false;
-                        if state.artwork_hash.is_none() {
-                            if let Some(sidecar) = sidecar_entry {
-                                if let Some(bytes) =
-                                    fetch_sidecar_artwork(source.as_ref(), sidecar).await
+                        let sidecar_for_backfill = if state.artwork_hash.is_none() {
+                            match sidecars.find(&entry.name) {
+                                Some(sc)
+                                    if is_neg_cached(
+                                        &negative_cache,
+                                        &sc.path,
+                                        NEG_KIND_SIDECAR_ART,
+                                        sc,
+                                    ) =>
                                 {
-                                    if let Ok(hash) = self.db.save_artwork(&bytes) {
-                                        self.db.update_track_artwork(&state.id, &hash)?;
-                                        updated_any = true;
-                                    }
+                                    neg_cache_hits += 1;
+                                    None
                                 }
+                                other => other.cloned(),
                             }
-                        }
-                        if !state.rg_scanned {
-                            let rg = self
-                                .probe_replay_gain_sparse(source.clone(), &entry, state.file_size)
-                                .await;
-                            let has_new_rg = rg.track_gain_db.is_some()
-                                || rg.track_peak.is_some()
-                                || rg.album_gain_db.is_some()
-                                || rg.album_peak.is_some();
-                            self.db.mark_track_rg_scanned(
-                                &state.id,
-                                rg.track_gain_db,
-                                rg.track_peak,
-                                rg.album_gain_db,
-                                rg.album_peak,
-                            )?;
-                            if has_new_rg {
-                                updated_any = true;
-                            }
-                        }
-                        if updated_any {
-                            progress.updated_tracks += 1;
                         } else {
+                            None
+                        };
+                        let needs_rg = if !state.rg_scanned {
+                            if inline_rg_used < inline_rg_cap {
+                                inline_rg_used += 1;
+                                true
+                            } else {
+                                rg_backfill_deferred += 1;
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if sidecar_for_backfill.is_none() && !needs_rg {
                             progress.skipped_files += 1;
+                            emitter.maybe_emit(&progress, false).await;
+                            continue;
                         }
-                        emit(&progress_tx, &progress).await;
+                        probe_queue.push_back(ProbeJob::BackfillUnchanged {
+                            entry,
+                            track_id: state.id.clone(),
+                            known_size: state.file_size,
+                            sidecar_entry: sidecar_for_backfill,
+                            needs_rg,
+                        });
                         continue;
                     }
-                }
-
-                let track_id = existing.map(|s| s.id).unwrap_or_else(TrackId::new);
-
-                match self
-                    .extract_track_sparse(source.clone(), &entry, track_id, sidecar_entry)
-                    .await
+                } else if is_neg_cached(&negative_cache, &entry.path, NEG_KIND_MEDIA_PROBE, &entry)
                 {
-                    Ok(track) => {
-                        self.db.upsert_track(&track)?;
-                        self.db
-                            .mark_track_rg_scanned(&track.id, None, None, None, None)?;
-                        progress.updated_tracks += 1;
-                    }
-                    Err(err) => {
-                        tracing::warn!("failed to probe '{}': {err}", entry.path);
-                        progress.failed_files += 1;
-                    }
+                    neg_cache_hits += 1;
+                    progress.skipped_files += 1;
+                    emitter.maybe_emit(&progress, false).await;
+                    continue;
                 }
 
-                emit(&progress_tx, &progress).await;
+                let track_id = existing_states
+                    .get(&entry.path)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default();
+                let sidecar_entry = match sidecars.find(&entry.name) {
+                    Some(sc)
+                        if is_neg_cached(&negative_cache, &sc.path, NEG_KIND_SIDECAR_ART, sc) =>
+                    {
+                        neg_cache_hits += 1;
+                        None
+                    }
+                    other => other.cloned(),
+                };
+                probe_queue.push_back(ProbeJob::ExtractTrack {
+                    entry,
+                    track_id,
+                    sidecar_entry,
+                });
             }
         }
 
+        // 4. Execute metadata/sidecar/RG probe jobs concurrently with batched SQLite commits.
+        let mut probe_tasks: JoinSet<(ProbeOutcome, Duration)> = JoinSet::new();
+        let mut pending_tracks: Vec<Track> = Vec::with_capacity(DB_BATCH_SIZE);
+        let mut pending_artworks: Vec<(TrackId, String)> = Vec::new();
+        #[allow(clippy::type_complexity)]
+        let mut pending_rg_updates: Vec<(
+            TrackId,
+            Option<f32>,
+            Option<f32>,
+            Option<f32>,
+            Option<f32>,
+        )> = Vec::new();
+
+        loop {
+            while probe_tasks.len() < probe_concurrency {
+                let Some(job) = probe_queue.pop_front() else {
+                    break;
+                };
+                let src = Arc::clone(&source);
+                let db = Arc::clone(&self.db);
+                probe_tasks.spawn(async move {
+                    let t0 = Instant::now();
+                    let outcome = execute_probe_job(&db, src, job).await;
+                    (outcome, t0.elapsed())
+                });
+            }
+
+            let Some(joined) = probe_tasks.join_next().await else {
+                break;
+            };
+            match joined {
+                Ok((outcome, elapsed)) => {
+                    probe_accum_ms += elapsed.as_millis();
+                    handle_probe_outcome(
+                        &self.db,
+                        &source_id,
+                        outcome,
+                        &negative_cache,
+                        &mut progress,
+                        &mut pending_tracks,
+                        &mut pending_artworks,
+                        &mut pending_rg_updates,
+                        &mut pending_neg_upserts,
+                        &mut pending_neg_deletes,
+                        &mut db_accum_ms,
+                    )?;
+                    emitter.maybe_emit(&progress, false).await;
+                }
+                Err(err) => {
+                    tracing::warn!("metadata probe task panicked/cancelled: {err}");
+                    progress.failed_files += 1;
+                }
+            }
+        }
+
+        // 5. Flush remaining DB batches, prune stale tracks on full snapshot, and save cursor.
+        let t_db = Instant::now();
+        if !pending_tracks.is_empty() {
+            self.db.upsert_tracks_batch_scanned(&pending_tracks)?;
+        }
+        if !pending_artworks.is_empty() {
+            self.db.update_track_artworks_batch(&pending_artworks)?;
+        }
+        if !pending_rg_updates.is_empty() {
+            self.db.mark_tracks_rg_scanned_batch(&pending_rg_updates)?;
+        }
+        if !pending_neg_upserts.is_empty() {
+            self.db
+                .upsert_negative_cache_batch(&source_id, &pending_neg_upserts)?;
+        }
+        if !pending_neg_deletes.is_empty() {
+            self.db
+                .delete_negative_cache_batch(&source_id, &pending_neg_deletes)?;
+        }
+
+        if delta.is_full_snapshot {
+            let missing_keys: Vec<String> = existing_states
+                .keys()
+                .filter(|k| !snapshot_media_keys.contains(*k))
+                .cloned()
+                .collect();
+            if !missing_keys.is_empty() {
+                let pruned = self
+                    .db
+                    .delete_tracks_by_remote_keys(&source_id, &missing_keys)?
+                    as u64;
+                removed_count += pruned;
+                progress.updated_tracks += pruned;
+            }
+        }
+
+        if !delta.next_cursor.trim().is_empty() {
+            self.db
+                .set_source_sync_cursor(&source_id, Some(&delta.next_cursor))?;
+        }
         self.db.mark_source_synced(&source_id)?;
+        db_accum_ms += t_db.elapsed().as_millis();
+
+        tracing::info!(
+            source_id = %source_id,
+            source_kind = kind.as_str(),
+            mode = if delta.is_full_snapshot { "delta_snapshot" } else { "delta_incremental" },
+            elapsed_ms = started_at.elapsed().as_millis() as u64,
+            probe_accum_ms = probe_accum_ms as u64,
+            db_accum_ms = db_accum_ms as u64,
+            neg_cache_hits,
+            rg_backfill_deferred,
+            renamed = renamed_count,
+            removed = removed_count,
+            scanned = progress.scanned_files,
+            updated = progress.updated_tracks,
+            skipped = progress.skipped_files,
+            failed = progress.failed_files,
+            "metadata scan completed"
+        );
+
         progress.current_path = None;
         progress.is_done = true;
-        emit(&progress_tx, &progress).await;
+        emitter.maybe_emit(&progress, true).await;
         Ok(progress)
     }
+}
 
-    async fn extract_track_sparse(
-        &self,
-        source: Arc<dyn FileSystemSource>,
-        entry: &RemoteEntry,
-        track_id: TrackId,
-        sidecar_entry: Option<&RemoteEntry>,
-    ) -> Result<Track, String> {
-        let size = match entry.size {
-            Some(s) if s > 0 => s,
-            _ => source
-                .stat(&entry.path)
-                .await
-                .map_err(|e| e.to_string())?
-                .size
-                .ok_or_else(|| format!("unknown size for {}", entry.path))?,
-        };
+fn is_neg_cached(
+    cache: &HashMap<(String, String), ScanNegativeEntry>,
+    remote_key: &str,
+    kind: &str,
+    entry: &RemoteEntry,
+) -> bool {
+    cache
+        .get(&(remote_key.to_string(), kind.to_string()))
+        .map(|neg| neg.matches(entry.size, entry.etag.as_deref(), entry.mtime))
+        .unwrap_or(false)
+}
 
-        let rt = Handle::current();
-        let source_id = source.source_id().clone();
-        let entry_cloned = entry.clone();
-        let source_for_probe = source.clone();
-
-        let (mut track, embedded_artwork) = tokio::task::spawn_blocking(move || {
-            let mut reader =
-                SparseRangeReader::new(source_for_probe, entry_cloned.path.clone(), size, rt);
-            let ext_lower = path_extension_lower(&entry_cloned.name);
-            let is_iso_bmff = matches!(
-                ext_lower.as_deref(),
-                Some("mp4" | "m4v" | "mov" | "m4a" | "alac")
-            );
-
-            let fallback_title = stem_from_filename(&entry_cloned.name);
-            let fallback_codec = ext_lower.as_deref().map(|s| s.to_ascii_uppercase());
-
-            // Step 1: Primary lofty sparse parse (with read_properties(false) retry for ISO-BMFF video)
-            let lofty_result = probe_with_lofty(&mut reader, is_iso_bmff, ParseOptions::new())
-                .or_else(|_| {
-                    if is_iso_bmff {
-                        probe_with_lofty(
-                            &mut reader,
-                            true,
-                            ParseOptions::new().read_properties(false),
-                        )
-                    } else {
-                        Err("lofty read failed".to_string())
-                    }
-                });
-
-            let (mut track, mut artwork_bytes) = match lofty_result {
-                Ok(tagged_file) => {
-                    let props = tagged_file.properties();
-                    let tag = tagged_file
-                        .primary_tag()
-                        .or_else(|| tagged_file.first_tag());
-
-                    let title = tag
-                        .and_then(|t| t.title().map(|s| s.into_owned()))
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| fallback_title.clone());
-                    let artist = tag.and_then(|t| t.artist().map(|s| s.into_owned()));
-                    let album = tag.and_then(|t| t.album().map(|s| s.into_owned()));
-                    let genre = tag.and_then(|t| t.genre().map(|s| s.into_owned()));
-                    let track_number = tag.and_then(|t| t.track());
-                    let disc_number = tag.and_then(|t| t.disk());
-                    let year = tag.and_then(|t| t.year().map(|y| y as i32));
-                    let art = extract_lofty_picture(&tagged_file);
-                    let rg = extract_lofty_replay_gain(&tagged_file);
-
-                    let dur_ms = props.duration().as_millis() as u64;
-                    let duration_ms = if dur_ms > 0 { Some(dur_ms) } else { None };
-
-                    let now = Utc::now();
-                    let track = Track {
-                        id: track_id,
-                        source_id,
-                        remote_key: entry_cloned.path.clone(),
-                        title,
-                        artist,
-                        album,
-                        album_artist: None,
-                        track_number,
-                        disc_number,
-                        year,
-                        genre,
-                        duration_ms,
-                        codec: Some(format!("{:?}", tagged_file.file_type()).to_ascii_uppercase()),
-                        sample_rate: props.sample_rate(),
-                        bit_depth: props.bit_depth(),
-                        channels: props.channels(),
-                        bitrate_kbps: props.audio_bitrate(),
-                        file_size: Some(size),
-                        etag: entry_cloned.etag.clone(),
-                        mtime: entry_cloned.mtime,
-                        artwork_hash: None,
-                        rg_track_gain_db: rg.track_gain_db,
-                        rg_track_peak: rg.track_peak,
-                        rg_album_gain_db: rg.album_gain_db,
-                        rg_album_peak: rg.album_peak,
-                        created_at: now,
-                        updated_at: now,
-                    };
-                    (track, art)
-                }
-                Err(_) => {
-                    // Fallback to filename metadata if container has non-standard tags
-                    let now = Utc::now();
-                    let track = Track {
-                        id: track_id,
-                        source_id,
-                        remote_key: entry_cloned.path.clone(),
-                        title: fallback_title.clone(),
-                        artist: None,
-                        album: None,
-                        album_artist: None,
-                        track_number: None,
-                        disc_number: None,
-                        year: None,
-                        genre: None,
-                        duration_ms: None,
-                        codec: fallback_codec,
-                        sample_rate: None,
-                        bit_depth: None,
-                        channels: None,
-                        bitrate_kbps: None,
-                        file_size: Some(size),
-                        etag: entry_cloned.etag.clone(),
-                        mtime: entry_cloned.mtime,
-                        artwork_hash: None,
-                        rg_track_gain_db: None,
-                        rg_track_peak: None,
-                        rg_album_gain_db: None,
-                        rg_album_peak: None,
-                        created_at: now,
-                        updated_at: now,
-                    };
-                    (track, None)
-                }
-            };
-
-            // Step 2: Symphonia sparse fallback over the same cached SparseRangeReader
-            // when audio properties are missing or ISO-BMFF cover art was not found by lofty.
-            let needs_audio_props = track.duration_ms.is_none() || track.sample_rate.is_none();
-            let needs_iso_art = is_iso_bmff && artwork_bytes.is_none();
-            if needs_audio_props || needs_iso_art {
-                enrich_with_symphonia(
-                    reader,
-                    ext_lower.as_deref(),
-                    &fallback_title,
-                    &mut track,
-                    &mut artwork_bytes,
-                );
-            }
-
-            Ok::<(Track, Option<Vec<u8>>), String>((track, artwork_bytes))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-
-        // Step 3: Prefer embedded artwork; fall back to same-directory same-name image.
-        let artwork_bytes = match embedded_artwork {
-            Some(bytes) => Some(bytes),
-            None => match sidecar_entry {
-                Some(sidecar) => fetch_sidecar_artwork(source.as_ref(), sidecar).await,
-                None => None,
-            },
-        };
-
-        if let Some(bytes) = artwork_bytes {
-            if let Ok(hash) = self.db.save_artwork(&bytes) {
-                track.artwork_hash = Some(hash);
+async fn execute_probe_job(
+    db: &LibraryDb,
+    src: Arc<dyn FileSystemSource>,
+    job: ProbeJob,
+) -> ProbeOutcome {
+    match job {
+        ProbeJob::ExtractTrack {
+            entry,
+            track_id,
+            sidecar_entry,
+        } => {
+            let path = entry.path.clone();
+            let result =
+                extract_track_sparse_with_db(db, src, &entry, track_id, sidecar_entry.as_ref())
+                    .await
+                    .map(|(t, neg_up, neg_clr)| (Box::new(t), neg_up, neg_clr));
+            ProbeOutcome::Extracted {
+                path,
+                entry,
+                result,
             }
         }
-        Ok(track)
+        ProbeJob::BackfillUnchanged {
+            entry,
+            track_id,
+            known_size,
+            sidecar_entry,
+            needs_rg,
+        } => {
+            let path = entry.path.clone();
+            let mut neg_upsert = None;
+            let mut neg_clear = None;
+            let artwork_hash = if let Some(sidecar) = sidecar_entry.as_ref() {
+                match fetch_sidecar_artwork(src.as_ref(), sidecar).await {
+                    SidecarFetchResult::Ok(bytes) => {
+                        neg_clear = Some((sidecar.path.clone(), NEG_KIND_SIDECAR_ART.to_string()));
+                        db.save_artwork(&bytes).ok()
+                    }
+                    SidecarFetchResult::PermanentInvalid(reason) => {
+                        if sidecar.etag.is_some() || sidecar.mtime.is_some() {
+                            neg_upsert = Some(ScanNegativeEntry {
+                                remote_key: sidecar.path.clone(),
+                                kind: NEG_KIND_SIDECAR_ART.to_string(),
+                                file_size: sidecar.size,
+                                etag: sidecar.etag.clone(),
+                                mtime: sidecar.mtime,
+                                reason: Some(reason),
+                            });
+                        }
+                        None
+                    }
+                    SidecarFetchResult::TransientError => None,
+                }
+            } else {
+                None
+            };
+            let rg = if needs_rg {
+                Some(probe_replay_gain_sparse(src, &entry, known_size).await)
+            } else {
+                None
+            };
+            ProbeOutcome::Backfilled {
+                path,
+                track_id,
+                artwork_hash,
+                rg,
+                neg_upsert,
+                neg_clear,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn handle_probe_outcome(
+    db: &LibraryDb,
+    source_id: &core_model::SourceId,
+    outcome: ProbeOutcome,
+    negative_cache: &HashMap<(String, String), ScanNegativeEntry>,
+    progress: &mut ScanProgress,
+    pending_tracks: &mut Vec<Track>,
+    pending_artworks: &mut Vec<(TrackId, String)>,
+    pending_rg_updates: &mut Vec<(TrackId, Option<f32>, Option<f32>, Option<f32>, Option<f32>)>,
+    pending_neg_upserts: &mut Vec<ScanNegativeEntry>,
+    pending_neg_deletes: &mut Vec<(String, String)>,
+    db_accum_ms: &mut u128,
+) -> Result<(), ScanError> {
+    match outcome {
+        ProbeOutcome::Extracted {
+            path,
+            entry,
+            result,
+        } => {
+            progress.current_path = Some(path.clone());
+            match result {
+                Ok((track, sidecar_neg, sidecar_clear)) => {
+                    if let Some(neg) = sidecar_neg {
+                        pending_neg_upserts.push(neg);
+                    }
+                    if let Some(clr) = sidecar_clear {
+                        if negative_cache.contains_key(&clr) {
+                            pending_neg_deletes.push(clr);
+                        }
+                    }
+                    let media_neg_key = (path.clone(), NEG_KIND_MEDIA_PROBE.to_string());
+                    if negative_cache.contains_key(&media_neg_key) {
+                        pending_neg_deletes.push(media_neg_key);
+                    }
+                    pending_tracks.push(*track);
+                    progress.updated_tracks += 1;
+                    if pending_tracks.len() >= DB_BATCH_SIZE {
+                        let t_db = Instant::now();
+                        db.upsert_tracks_batch_scanned(pending_tracks)?;
+                        pending_tracks.clear();
+                        *db_accum_ms += t_db.elapsed().as_millis();
+                    }
+                }
+                Err((err, is_permanent)) => {
+                    tracing::warn!("failed to probe '{path}': {err}");
+                    if is_permanent && (entry.etag.is_some() || entry.mtime.is_some()) {
+                        pending_neg_upserts.push(ScanNegativeEntry {
+                            remote_key: path,
+                            kind: NEG_KIND_MEDIA_PROBE.to_string(),
+                            file_size: entry.size,
+                            etag: entry.etag,
+                            mtime: entry.mtime,
+                            reason: Some(err),
+                        });
+                    }
+                    progress.failed_files += 1;
+                }
+            }
+        }
+        ProbeOutcome::Backfilled {
+            path,
+            track_id,
+            artwork_hash,
+            rg,
+            neg_upsert,
+            neg_clear,
+        } => {
+            progress.current_path = Some(path);
+            if let Some(neg) = neg_upsert {
+                pending_neg_upserts.push(neg);
+            }
+            if let Some(clr) = neg_clear {
+                if negative_cache.contains_key(&clr) {
+                    pending_neg_deletes.push(clr);
+                }
+            }
+            let mut updated_any = false;
+            if let Some(hash) = artwork_hash {
+                pending_artworks.push((track_id.clone(), hash));
+                updated_any = true;
+                if pending_artworks.len() >= DB_BATCH_SIZE {
+                    let t_db = Instant::now();
+                    db.update_track_artworks_batch(pending_artworks)?;
+                    pending_artworks.clear();
+                    *db_accum_ms += t_db.elapsed().as_millis();
+                }
+            }
+            if let Some(rg_tags) = rg {
+                let has_new_rg = rg_tags.track_gain_db.is_some()
+                    || rg_tags.track_peak.is_some()
+                    || rg_tags.album_gain_db.is_some()
+                    || rg_tags.album_peak.is_some();
+                if has_new_rg {
+                    updated_any = true;
+                }
+                pending_rg_updates.push((
+                    track_id,
+                    rg_tags.track_gain_db,
+                    rg_tags.track_peak,
+                    rg_tags.album_gain_db,
+                    rg_tags.album_peak,
+                ));
+                if pending_rg_updates.len() >= DB_BATCH_SIZE {
+                    let t_db = Instant::now();
+                    db.mark_tracks_rg_scanned_batch(pending_rg_updates)?;
+                    pending_rg_updates.clear();
+                    *db_accum_ms += t_db.elapsed().as_millis();
+                }
+            }
+            if updated_any {
+                progress.updated_tracks += 1;
+            } else {
+                progress.skipped_files += 1;
+            }
+        }
     }
 
-    async fn probe_replay_gain_sparse(
-        &self,
-        source: Arc<dyn FileSystemSource>,
-        entry: &RemoteEntry,
-        known_size: Option<u64>,
-    ) -> ReplayGainTags {
-        let size = match known_size.or(entry.size) {
-            Some(s) if s > 0 => s,
-            _ => match source.stat(&entry.path).await {
-                Ok(st) => match st.size {
-                    Some(s) if s > 0 => s,
-                    _ => return ReplayGainTags::default(),
-                },
-                Err(_) => return ReplayGainTags::default(),
+    if pending_neg_upserts.len() >= DB_BATCH_SIZE {
+        let t_db = Instant::now();
+        db.upsert_negative_cache_batch(source_id, pending_neg_upserts)?;
+        pending_neg_upserts.clear();
+        *db_accum_ms += t_db.elapsed().as_millis();
+    }
+    if pending_neg_deletes.len() >= DB_BATCH_SIZE {
+        let t_db = Instant::now();
+        db.delete_negative_cache_batch(source_id, pending_neg_deletes)?;
+        pending_neg_deletes.clear();
+        *db_accum_ms += t_db.elapsed().as_millis();
+    }
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+async fn extract_track_sparse_with_db(
+    db: &LibraryDb,
+    source: Arc<dyn FileSystemSource>,
+    entry: &RemoteEntry,
+    track_id: TrackId,
+    sidecar_entry: Option<&RemoteEntry>,
+) -> Result<(Track, Option<ScanNegativeEntry>, Option<(String, String)>), (String, bool)> {
+    let size = match entry.size {
+        Some(s) if s > 0 => s,
+        Some(0) => {
+            return Err((format!("zero-byte media file {}", entry.path), true));
+        }
+        _ => match source.stat(&entry.path).await {
+            Ok(st) => match st.size {
+                Some(0) => return Err((format!("zero-byte media file {}", entry.path), true)),
+                Some(s) => s,
+                None => return Err((format!("unknown size for {}", entry.path), true)),
             },
+            Err(err) => {
+                let permanent = matches!(
+                    err,
+                    SourceError::NotFound(_)
+                        | SourceError::InvalidConfig(_)
+                        | SourceError::RangeNotSupported(_)
+                );
+                return Err((err.to_string(), permanent));
+            }
+        },
+    };
+
+    let rt = Handle::current();
+    let source_id = source.source_id().clone();
+    let entry_cloned = entry.clone();
+    let source_for_probe = source.clone();
+
+    let (mut track, embedded_artwork) = tokio::task::spawn_blocking(move || {
+        let mut reader = SparseRangeReader::new_with_options(
+            source_for_probe,
+            entry_cloned.path.clone(),
+            size,
+            rt,
+            DEFAULT_SCAN_SPARSE_PAGE_SIZE,
+            RetryPolicy::for_metadata_scan(),
+        );
+        let ext_lower = path_extension_lower(&entry_cloned.name);
+        let is_iso_bmff = matches!(
+            ext_lower.as_deref(),
+            Some("mp4" | "m4v" | "mov" | "m4a" | "alac")
+        );
+
+        let fallback_title = stem_from_filename(&entry_cloned.name);
+        let fallback_codec = ext_lower.as_deref().map(|s| s.to_ascii_uppercase());
+
+        // Step 1: Primary lofty sparse parse (with read_properties(false) retry for ISO-BMFF video)
+        let lofty_result =
+            probe_with_lofty(&mut reader, is_iso_bmff, ParseOptions::new()).or_else(|_| {
+                if is_iso_bmff {
+                    probe_with_lofty(
+                        &mut reader,
+                        true,
+                        ParseOptions::new().read_properties(false),
+                    )
+                } else {
+                    Err("lofty read failed".to_string())
+                }
+            });
+
+        let (mut track, mut artwork_bytes, lofty_ok) = match lofty_result {
+            Ok(tagged_file) => {
+                let props = tagged_file.properties();
+                let tag = tagged_file
+                    .primary_tag()
+                    .or_else(|| tagged_file.first_tag());
+
+                let title = tag
+                    .and_then(|t| t.title().map(|s| s.into_owned()))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| fallback_title.clone());
+                let artist = tag.and_then(|t| t.artist().map(|s| s.into_owned()));
+                let album = tag.and_then(|t| t.album().map(|s| s.into_owned()));
+                let genre = tag.and_then(|t| t.genre().map(|s| s.into_owned()));
+                let track_number = tag.and_then(|t| t.track());
+                let disc_number = tag.and_then(|t| t.disk());
+                let year = tag.and_then(|t| t.year().map(|y| y as i32));
+                let art = extract_lofty_picture(&tagged_file);
+                let rg = extract_lofty_replay_gain(&tagged_file);
+
+                let dur_ms = props.duration().as_millis() as u64;
+                let duration_ms = if dur_ms > 0 { Some(dur_ms) } else { None };
+
+                let now = Utc::now();
+                let track = Track {
+                    id: track_id,
+                    source_id,
+                    remote_key: entry_cloned.path.clone(),
+                    title,
+                    artist,
+                    album,
+                    album_artist: None,
+                    track_number,
+                    disc_number,
+                    year,
+                    genre,
+                    duration_ms,
+                    codec: Some(format!("{:?}", tagged_file.file_type()).to_ascii_uppercase()),
+                    sample_rate: props.sample_rate(),
+                    bit_depth: props.bit_depth(),
+                    channels: props.channels(),
+                    bitrate_kbps: props.audio_bitrate(),
+                    file_size: Some(size),
+                    etag: entry_cloned.etag.clone(),
+                    mtime: entry_cloned.mtime,
+                    artwork_hash: None,
+                    rg_track_gain_db: rg.track_gain_db,
+                    rg_track_peak: rg.track_peak,
+                    rg_album_gain_db: rg.album_gain_db,
+                    rg_album_peak: rg.album_peak,
+                    created_at: now,
+                    updated_at: now,
+                };
+                (track, art, true)
+            }
+            Err(_) => {
+                // Fallback to filename metadata if container has non-standard tags
+                let now = Utc::now();
+                let track = Track {
+                    id: track_id,
+                    source_id,
+                    remote_key: entry_cloned.path.clone(),
+                    title: fallback_title.clone(),
+                    artist: None,
+                    album: None,
+                    album_artist: None,
+                    track_number: None,
+                    disc_number: None,
+                    year: None,
+                    genre: None,
+                    duration_ms: None,
+                    codec: fallback_codec,
+                    sample_rate: None,
+                    bit_depth: None,
+                    channels: None,
+                    bitrate_kbps: None,
+                    file_size: Some(size),
+                    etag: entry_cloned.etag.clone(),
+                    mtime: entry_cloned.mtime,
+                    artwork_hash: None,
+                    rg_track_gain_db: None,
+                    rg_track_peak: None,
+                    rg_album_gain_db: None,
+                    rg_album_peak: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                (track, None, false)
+            }
         };
 
-        let rt = Handle::current();
-        let entry_path = entry.path.clone();
-        let entry_name = entry.name.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut reader = SparseRangeReader::new(source, entry_path.clone(), size, rt);
-            let ext_lower = path_extension_lower(&entry_name);
-            let is_iso_bmff = matches!(
+        // Step 2: Symphonia sparse fallback over the same cached SparseRangeReader
+        // when audio properties are missing or lofty failed on an ISO-BMFF container.
+        let needs_audio_props = track.duration_ms.is_none() || track.sample_rate.is_none();
+        let needs_iso_art = is_iso_bmff && artwork_bytes.is_none() && !lofty_ok;
+        if needs_audio_props || needs_iso_art {
+            enrich_with_symphonia(
+                reader,
                 ext_lower.as_deref(),
-                Some("mp4" | "m4v" | "mov" | "m4a" | "alac")
+                &fallback_title,
+                &mut track,
+                &mut artwork_bytes,
             );
-            let opts = ParseOptions::new().read_properties(false);
-            if let Ok(tagged) = probe_with_lofty(&mut reader, is_iso_bmff, opts) {
-                return extract_lofty_replay_gain(&tagged);
-            }
+        }
 
-            if reader.seek(SeekFrom::Start(0)).is_err() {
-                return ReplayGainTags::default();
-            }
-            let mut hint = Hint::new();
-            if let Some(ext) = ext_lower.as_deref() {
-                hint.with_extension(ext);
-            }
-            let mss = MediaSourceStream::new(
-                Box::new(SparseMediaSource { inner: reader }),
-                Default::default(),
-            );
-            let Ok(mut probed) = symphonia::default::get_probe().format(
-                &hint,
-                mss,
-                &FormatOptions::default(),
-                &MetadataOptions::default(),
-            ) else {
-                return ReplayGainTags::default();
-            };
-            let now = Utc::now();
-            let mut temp_track = Track {
-                id: TrackId(String::new()),
-                source_id: core_model::SourceId(String::new()),
-                remote_key: entry_path,
-                title: String::new(),
-                artist: None,
-                album: None,
-                album_artist: None,
-                track_number: None,
-                disc_number: None,
-                year: None,
-                genre: None,
-                duration_ms: None,
-                codec: None,
-                sample_rate: None,
-                bit_depth: None,
-                channels: None,
-                bitrate_kbps: None,
-                file_size: Some(size),
-                etag: None,
-                mtime: None,
-                artwork_hash: None,
-                rg_track_gain_db: None,
-                rg_track_peak: None,
-                rg_album_gain_db: None,
-                rg_album_peak: None,
-                created_at: now,
-                updated_at: now,
-            };
-            let mut art_opt = None;
-            if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current()) {
-                apply_symphonia_metadata(rev, "", &mut temp_track, &mut art_opt);
-            }
-            if let Some(rev) = probed.format.metadata().current() {
-                apply_symphonia_metadata(rev, "", &mut temp_track, &mut art_opt);
-            }
-            ReplayGainTags {
-                track_gain_db: temp_track.rg_track_gain_db,
-                track_peak: temp_track.rg_track_peak,
-                album_gain_db: temp_track.rg_album_gain_db,
-                album_peak: temp_track.rg_album_peak,
-            }
-        })
-        .await
-        .unwrap_or_default()
+        Ok::<(Track, Option<Vec<u8>>), String>((track, artwork_bytes))
+    })
+    .await
+    .map_err(|e| (e.to_string(), false))?
+    .map_err(|e| (e, false))?;
+
+    // Step 3: Prefer embedded artwork; fall back to same-directory same-name image.
+    let mut sidecar_neg_upsert = None;
+    let mut sidecar_neg_clear = None;
+    let artwork_bytes = match embedded_artwork {
+        Some(bytes) => Some(bytes),
+        None => match sidecar_entry {
+            Some(sidecar) => match fetch_sidecar_artwork(source.as_ref(), sidecar).await {
+                SidecarFetchResult::Ok(bytes) => {
+                    sidecar_neg_clear =
+                        Some((sidecar.path.clone(), NEG_KIND_SIDECAR_ART.to_string()));
+                    Some(bytes)
+                }
+                SidecarFetchResult::PermanentInvalid(reason) => {
+                    if sidecar.etag.is_some() || sidecar.mtime.is_some() {
+                        sidecar_neg_upsert = Some(ScanNegativeEntry {
+                            remote_key: sidecar.path.clone(),
+                            kind: NEG_KIND_SIDECAR_ART.to_string(),
+                            file_size: sidecar.size,
+                            etag: sidecar.etag.clone(),
+                            mtime: sidecar.mtime,
+                            reason: Some(reason),
+                        });
+                    }
+                    None
+                }
+                SidecarFetchResult::TransientError => None,
+            },
+            None => None,
+        },
+    };
+
+    if let Some(bytes) = artwork_bytes {
+        if let Ok(hash) = db.save_artwork(&bytes) {
+            track.artwork_hash = Some(hash);
+        }
     }
+    Ok((track, sidecar_neg_upsert, sidecar_neg_clear))
+}
+
+async fn probe_replay_gain_sparse(
+    source: Arc<dyn FileSystemSource>,
+    entry: &RemoteEntry,
+    known_size: Option<u64>,
+) -> ReplayGainTags {
+    let size = match known_size.or(entry.size) {
+        Some(s) if s > 0 => s,
+        _ => match source.stat(&entry.path).await {
+            Ok(st) => match st.size {
+                Some(s) if s > 0 => s,
+                _ => return ReplayGainTags::default(),
+            },
+            Err(_) => return ReplayGainTags::default(),
+        },
+    };
+
+    let rt = Handle::current();
+    let entry_path = entry.path.clone();
+    let entry_name = entry.name.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut reader = SparseRangeReader::new_with_options(
+            source,
+            entry_path.clone(),
+            size,
+            rt,
+            DEFAULT_SCAN_SPARSE_PAGE_SIZE,
+            RetryPolicy::for_metadata_scan(),
+        );
+        let ext_lower = path_extension_lower(&entry_name);
+        let is_iso_bmff = matches!(
+            ext_lower.as_deref(),
+            Some("mp4" | "m4v" | "mov" | "m4a" | "alac")
+        );
+        let opts = ParseOptions::new().read_properties(false);
+        if let Ok(tagged) = probe_with_lofty(&mut reader, is_iso_bmff, opts) {
+            return extract_lofty_replay_gain(&tagged);
+        }
+
+        if reader.seek(SeekFrom::Start(0)).is_err() {
+            return ReplayGainTags::default();
+        }
+        let mut hint = Hint::new();
+        if let Some(ext) = ext_lower.as_deref() {
+            hint.with_extension(ext);
+        }
+        let mss = MediaSourceStream::new(
+            Box::new(SparseMediaSource { inner: reader }),
+            Default::default(),
+        );
+        let Ok(mut probed) = symphonia::default::get_probe().format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        ) else {
+            return ReplayGainTags::default();
+        };
+        let now = Utc::now();
+        let mut temp_track = Track {
+            id: TrackId(String::new()),
+            source_id: core_model::SourceId(String::new()),
+            remote_key: entry_path,
+            title: String::new(),
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+            duration_ms: None,
+            codec: None,
+            sample_rate: None,
+            bit_depth: None,
+            channels: None,
+            bitrate_kbps: None,
+            file_size: Some(size),
+            etag: None,
+            mtime: None,
+            artwork_hash: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut art_opt = None;
+        if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current()) {
+            apply_symphonia_metadata(rev, "", &mut temp_track, &mut art_opt);
+        }
+        if let Some(rev) = probed.format.metadata().current() {
+            apply_symphonia_metadata(rev, "", &mut temp_track, &mut art_opt);
+        }
+        ReplayGainTags {
+            track_gain_db: temp_track.rg_track_gain_db,
+            track_peak: temp_track.rg_track_peak,
+            album_gain_db: temp_track.rg_album_gain_db,
+            album_peak: temp_track.rg_album_peak,
+        }
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn probe_with_lofty(
@@ -946,7 +1898,7 @@ async fn read_range_with_retry(
 async fn fetch_sidecar_artwork(
     source: &dyn FileSystemSource,
     image_entry: &RemoteEntry,
-) -> Option<Vec<u8>> {
+) -> SidecarFetchResult {
     let size = match image_entry.size {
         Some(s) => s,
         None => match source.stat(&image_entry.path).await {
@@ -956,7 +1908,11 @@ async fn fetch_sidecar_artwork(
                     "failed to stat sidecar artwork '{}': {err}",
                     image_entry.path
                 );
-                return None;
+                return if is_transient_source_error(&err) {
+                    SidecarFetchResult::TransientError
+                } else {
+                    SidecarFetchResult::PermanentInvalid(err.to_string())
+                };
             }
         },
     };
@@ -967,7 +1923,9 @@ async fn fetch_sidecar_artwork(
             size,
             MAX_SIDECAR_ARTWORK_BYTES
         );
-        return None;
+        return SidecarFetchResult::PermanentInvalid(format!(
+            "sidecar artwork size {size} out of bounds (1..={MAX_SIDECAR_ARTWORK_BYTES})"
+        ));
     }
 
     let mut out = Vec::with_capacity(size as usize);
@@ -981,7 +1939,11 @@ async fn fetch_sidecar_artwork(
                     "failed to download sidecar artwork '{}': {err}",
                     image_entry.path
                 );
-                return None;
+                return if is_transient_source_error(&err) {
+                    SidecarFetchResult::TransientError
+                } else {
+                    SidecarFetchResult::PermanentInvalid(err.to_string())
+                };
             }
         };
         if chunk.is_empty() {
@@ -998,7 +1960,7 @@ async fn fetch_sidecar_artwork(
             size,
             out.len()
         );
-        return None;
+        return SidecarFetchResult::TransientError;
     }
 
     if !is_valid_image_bytes(&out) {
@@ -1006,10 +1968,12 @@ async fn fetch_sidecar_artwork(
             "sidecar artwork '{}' failed JPEG/PNG/WebP signature validation",
             image_entry.path
         );
-        return None;
+        return SidecarFetchResult::PermanentInvalid(
+            "invalid JPEG/PNG/WebP image signature".to_string(),
+        );
     }
 
-    Some(out)
+    SidecarFetchResult::Ok(out)
 }
 
 fn is_valid_image_bytes(bytes: &[u8]) -> bool {
@@ -1026,9 +1990,10 @@ fn stem_from_filename(name: &str) -> String {
     }
 }
 
-async fn emit(tx: &Option<mpsc::Sender<ScanProgress>>, progress: &ScanProgress) {
-    if let Some(sender) = tx {
-        let _ = sender.send(progress.clone()).await;
+fn parent_dir_of(logical_path: &str) -> String {
+    match logical_path.rsplit_once('/') {
+        Some(("", _)) | None => "/".to_string(),
+        Some((parent, _)) => parent.to_string(),
     }
 }
 
@@ -1940,5 +2905,401 @@ mod tests {
         assert_eq!(second.updated_tracks, 0);
         assert_eq!(second.skipped_files, 1);
         assert_eq!(counting.bytes_read("/Legacy.m4a"), reads_after_first);
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_cloud_scan_parallelizes_dirs_and_probes_and_throttles_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LatencyCloudSource {
+            source_id: SourceId,
+            dirs: HashMap<String, Vec<RemoteEntry>>,
+            wav: Arc<Vec<u8>>,
+            list_delay: Duration,
+            range_delay: Duration,
+            active_dirs: AtomicUsize,
+            peak_dirs: AtomicUsize,
+            active_ranges: AtomicUsize,
+            peak_ranges: AtomicUsize,
+            total_ranges: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl FileSystemSource for LatencyCloudSource {
+            fn source_id(&self) -> &SourceId {
+                &self.source_id
+            }
+            fn kind(&self) -> SourceKind {
+                SourceKind::GoogleDrive
+            }
+            async fn test_connection(&self) -> Result<(), SourceError> {
+                Ok(())
+            }
+            async fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+                let cur = self.active_dirs.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_dirs.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(self.list_delay).await;
+                self.active_dirs.fetch_sub(1, Ordering::SeqCst);
+                Ok(self.dirs.get(path).cloned().unwrap_or_default())
+            }
+            async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+                Ok(RemoteEntry {
+                    path: path.to_string(),
+                    name: path.rsplit('/').next().unwrap_or(path).to_string(),
+                    is_dir: false,
+                    size: Some(self.wav.len() as u64),
+                    etag: Some("etag-const".into()),
+                    mtime: Some(1_700_000_000),
+                    content_type: Some("audio/wav".into()),
+                })
+            }
+            async fn read_range(
+                &self,
+                _path: &str,
+                offset: u64,
+                len: u64,
+            ) -> Result<Bytes, SourceError> {
+                self.total_ranges.fetch_add(1, Ordering::SeqCst);
+                let cur = self.active_ranges.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_ranges.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(self.range_delay).await;
+                self.active_ranges.fetch_sub(1, Ordering::SeqCst);
+                let start = (offset as usize).min(self.wav.len());
+                let end = start.saturating_add(len as usize).min(self.wav.len());
+                Ok(Bytes::copy_from_slice(&self.wav[start..end]))
+            }
+        }
+
+        let wav = Arc::new(build_test_wav());
+        let wav_size = wav.len() as u64;
+        let dir_count = 12usize;
+        let tracks_per_dir = 10usize;
+
+        let mut dirs: HashMap<String, Vec<RemoteEntry>> = HashMap::new();
+        let mut root_entries = Vec::new();
+        for d in 0..dir_count {
+            let dir_path = format!("/Album_{d:02}");
+            root_entries.push(RemoteEntry {
+                path: dir_path.clone(),
+                name: format!("Album_{d:02}"),
+                is_dir: true,
+                size: None,
+                etag: None,
+                mtime: None,
+                content_type: None,
+            });
+            let mut files = Vec::new();
+            for t in 0..tracks_per_dir {
+                let name = format!("Track_{d:02}_{t:02}.wav");
+                files.push(RemoteEntry {
+                    path: format!("{dir_path}/{name}"),
+                    name,
+                    is_dir: false,
+                    size: Some(wav_size),
+                    etag: Some(format!("etag-{d}-{t}")),
+                    mtime: Some(1_700_000_000),
+                    content_type: Some("audio/wav".into()),
+                });
+            }
+            dirs.insert(dir_path, files);
+        }
+        dirs.insert("/".to_string(), root_entries);
+
+        let art_dir = tempdir().unwrap();
+        let db = Arc::new(LibraryDb::open_in_memory(art_dir.path()).unwrap());
+        let src_id = SourceId::new();
+        db.upsert_source(&SourceRecord {
+            id: src_id.clone(),
+            kind: SourceKind::GoogleDrive,
+            name: "Simulated Cloud".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        })
+        .unwrap();
+
+        let mock = Arc::new(LatencyCloudSource {
+            source_id: src_id.clone(),
+            dirs,
+            wav,
+            list_delay: Duration::from_millis(35),
+            range_delay: Duration::from_millis(20),
+            active_dirs: AtomicUsize::new(0),
+            peak_dirs: AtomicUsize::new(0),
+            active_ranges: AtomicUsize::new(0),
+            peak_ranges: AtomicUsize::new(0),
+            total_ranges: AtomicUsize::new(0),
+        });
+
+        let scanner = MetadataScanner::new(db.clone());
+        let first = scanner.scan_source(mock.clone(), "/", None).await.unwrap();
+        let total_tracks = (dir_count * tracks_per_dir) as u64;
+        assert_eq!(first.scanned_files, total_tracks);
+        assert_eq!(first.updated_tracks, total_tracks);
+        assert_eq!(first.failed_files, 0);
+        assert!(
+            mock.peak_dirs.load(Ordering::SeqCst) >= 3,
+            "expected concurrent dir listing (>= 3), got {}",
+            mock.peak_dirs.load(Ordering::SeqCst)
+        );
+        assert!(
+            mock.peak_ranges.load(Ordering::SeqCst) >= 3,
+            "expected concurrent metadata probing (>= 3), got {}",
+            mock.peak_ranges.load(Ordering::SeqCst)
+        );
+
+        // Incremental scan: 0 Range reads, concurrent dir listing, throttled progress notifications
+        mock.peak_dirs.store(0, Ordering::SeqCst);
+        mock.total_ranges.store(0, Ordering::SeqCst);
+        let (tx, mut rx) = mpsc::channel(128);
+        let second = scanner
+            .scan_source(mock.clone(), "/", Some(tx))
+            .await
+            .unwrap();
+        assert_eq!(second.scanned_files, total_tracks);
+        assert_eq!(second.updated_tracks, 0);
+        assert_eq!(second.skipped_files, total_tracks);
+        assert_eq!(
+            mock.total_ranges.load(Ordering::SeqCst),
+            0,
+            "unchanged incremental scan must perform zero Range reads"
+        );
+        assert!(
+            mock.peak_dirs.load(Ordering::SeqCst) >= 3,
+            "incremental scan should still list directories concurrently"
+        );
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(!events.is_empty());
+        assert!(events.last().unwrap().is_done);
+        assert_eq!(events.last().unwrap().skipped_files, total_tracks);
+        assert!(
+            events.len() < (total_tracks as usize) / 2,
+            "expected throttled progress updates (< {} events), got {}",
+            total_tracks / 2,
+            events.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_negative_cache_skips_corrupt_sidecar_and_zero_byte_media_until_modified() {
+        let media_dir = tempdir().unwrap();
+        let art_dir = tempdir().unwrap();
+
+        let mp4 = build_test_mp4(Some("Clip"), None, None, 0, false);
+        std::fs::write(media_dir.path().join("Clip.mp4"), &mp4).unwrap();
+        std::fs::write(
+            media_dir.path().join("Clip.jpg"),
+            b"<html>not-an-image</html>",
+        )
+        .unwrap();
+        std::fs::write(media_dir.path().join("Empty.flac"), b"").unwrap();
+
+        let db = Arc::new(LibraryDb::open_in_memory(art_dir.path()).unwrap());
+        let src_id = SourceId::new();
+        db.upsert_source(&SourceRecord {
+            id: src_id.clone(),
+            kind: SourceKind::Local,
+            name: "Local NegCache".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        })
+        .unwrap();
+
+        let counting = Arc::new(CountingSource::new(Arc::new(LocalSource::new(
+            src_id.clone(),
+            media_dir.path(),
+        ))));
+        let scanner = MetadataScanner::new(db.clone());
+
+        // Scan 1: Clip.jpg fails validation & Empty.flac is 0 bytes -> both negative-cached
+        let scan1 = scanner
+            .scan_source(counting.clone(), "/", None)
+            .await
+            .unwrap();
+        assert_eq!(scan1.updated_tracks, 1);
+        assert_eq!(scan1.failed_files, 1);
+        let jpg_reads_after_1 = counting.bytes_read("/Clip.jpg");
+        assert!(jpg_reads_after_1 > 0);
+        let neg = db.load_source_negative_cache(&src_id).unwrap();
+        assert!(neg.contains_key(&("/Clip.jpg".to_string(), NEG_KIND_SIDECAR_ART.to_string())));
+        assert!(neg.contains_key(&("/Empty.flac".to_string(), NEG_KIND_MEDIA_PROBE.to_string())));
+
+        // Scan 2 (unchanged): Clip.jpg and Empty.flac are skipped with ZERO additional reads or failures!
+        let scan2 = scanner
+            .scan_source(counting.clone(), "/", None)
+            .await
+            .unwrap();
+        assert_eq!(scan2.updated_tracks, 0);
+        assert_eq!(scan2.failed_files, 0);
+        assert_eq!(scan2.skipped_files, 2);
+        assert_eq!(
+            counting.bytes_read("/Clip.jpg"),
+            jpg_reads_after_1,
+            "negative-cached corrupt sidecar must not be re-downloaded on incremental scan"
+        );
+
+        // Replace Clip.jpg with a valid JPEG (new size -> fingerprint invalidated) -> auto-backfills & clears neg cache
+        let valid_jpg = fake_jpeg(b"REPAIRED_VALID_JPEG_COVER_DATA");
+        std::fs::write(media_dir.path().join("Clip.jpg"), &valid_jpg).unwrap();
+        let scan3 = scanner
+            .scan_source(counting.clone(), "/", None)
+            .await
+            .unwrap();
+        assert_eq!(scan3.updated_tracks, 1);
+        assert_eq!(scan3.failed_files, 0);
+        let tracks = db.list_tracks(10, 0).unwrap();
+        assert_eq!(
+            tracks[0].artwork_hash.as_deref(),
+            Some(blake3::hash(&valid_jpg).to_hex().as_str())
+        );
+        let neg_after = db.load_source_negative_cache(&src_id).unwrap();
+        assert!(
+            !neg_after.contains_key(&("/Clip.jpg".to_string(), NEG_KIND_SIDECAR_ART.to_string())),
+            "repaired sidecar must be evicted from negative cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remote_rg_backfill_cap_defers_excess_to_background_backfill() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(LibraryDb::open_in_memory(dir.path()).unwrap());
+        let src_id = SourceId::new();
+        db.upsert_source(&SourceRecord {
+            id: src_id.clone(),
+            kind: SourceKind::GoogleDrive,
+            name: "Legacy Cloud".into(),
+            config_json: "{}".into(),
+            created_at: Utc::now(),
+            last_synced_at: None,
+        })
+        .unwrap();
+
+        let wav = Arc::new(build_test_wav());
+        let wav_size = wav.len() as u64;
+        let total = 25usize;
+        let mut entries = Vec::with_capacity(total);
+        for i in 0..total {
+            let key = format!("/Legacy_{i:02}.wav");
+            entries.push(RemoteEntry {
+                path: key.clone(),
+                name: format!("Legacy_{i:02}.wav"),
+                is_dir: false,
+                size: Some(wav_size),
+                etag: Some(format!("etag-{i}")),
+                mtime: Some(1_700_000_000),
+                content_type: Some("audio/wav".into()),
+            });
+            // Insert legacy track with rg_scanned = 0
+            db.upsert_track(&Track {
+                id: TrackId::new(),
+                source_id: src_id.clone(),
+                remote_key: key,
+                title: format!("Legacy {i}"),
+                artist: None,
+                album: None,
+                album_artist: None,
+                track_number: None,
+                disc_number: None,
+                year: None,
+                genre: None,
+                duration_ms: Some(500),
+                codec: Some("WAV".into()),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                bitrate_kbps: None,
+                file_size: Some(wav_size),
+                etag: Some(format!("etag-{i}")),
+                mtime: Some(1_700_000_000),
+                artwork_hash: Some("art-ok".into()),
+                rg_track_gain_db: None,
+                rg_track_peak: None,
+                rg_album_gain_db: None,
+                rg_album_peak: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+        }
+
+        struct LegacyCloudSource {
+            source_id: SourceId,
+            entries: Vec<RemoteEntry>,
+            wav: Arc<Vec<u8>>,
+        }
+
+        #[async_trait::async_trait]
+        impl FileSystemSource for LegacyCloudSource {
+            fn source_id(&self) -> &SourceId {
+                &self.source_id
+            }
+            fn kind(&self) -> SourceKind {
+                SourceKind::GoogleDrive
+            }
+            async fn test_connection(&self) -> Result<(), SourceError> {
+                Ok(())
+            }
+            async fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>, SourceError> {
+                if path == "/" {
+                    Ok(self.entries.clone())
+                } else {
+                    Ok(vec![])
+                }
+            }
+            async fn stat(&self, path: &str) -> Result<RemoteEntry, SourceError> {
+                self.entries
+                    .iter()
+                    .find(|e| e.path == path)
+                    .cloned()
+                    .ok_or_else(|| SourceError::NotFound(path.to_string()))
+            }
+            async fn read_range(
+                &self,
+                _path: &str,
+                offset: u64,
+                len: u64,
+            ) -> Result<Bytes, SourceError> {
+                let start = (offset as usize).min(self.wav.len());
+                let end = start.saturating_add(len as usize).min(self.wav.len());
+                Ok(Bytes::copy_from_slice(&self.wav[start..end]))
+            }
+        }
+
+        let source = Arc::new(LegacyCloudSource {
+            source_id: src_id.clone(),
+            entries,
+            wav,
+        });
+        let scanner = MetadataScanner::new(db.clone());
+
+        // Interactive scan caps inline RG backfill at DEFAULT_REMOTE_INLINE_RG_CAP (16)
+        let scan = scanner
+            .scan_source(source.clone(), "/", None)
+            .await
+            .unwrap();
+        assert_eq!(scan.scanned_files, total as u64);
+        assert_eq!(scan.failed_files, 0);
+        let remaining_after_scan = db.list_tracks_pending_rg_scan(&src_id, 100).unwrap();
+        assert_eq!(
+            remaining_after_scan.len(),
+            total - DEFAULT_REMOTE_INLINE_RG_CAP,
+            "interactive remote scan should defer excess legacy RG backfill"
+        );
+
+        // Background backfill finishes all remaining tracks cleanly
+        let processed = scanner
+            .backfill_replay_gain_for_source(source, 50)
+            .await
+            .unwrap();
+        assert_eq!(processed, total - DEFAULT_REMOTE_INLINE_RG_CAP);
+        assert!(db
+            .list_tracks_pending_rg_scan(&src_id, 100)
+            .unwrap()
+            .is_empty());
     }
 }

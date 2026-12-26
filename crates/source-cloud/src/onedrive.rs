@@ -11,10 +11,16 @@ use core_model::{FileSystemSource, RemoteEntry, SourceError, SourceId, SourceKin
 use reqwest::header::RANGE;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use url::Url;
 
 const DEFAULT_ONEDRIVE_API_BASE: &str = "https://graph.microsoft.com/v1.0";
+const ONEDRIVE_LIST_QUERY: &str = "$top=999&$select=id,name,size,eTag,lastModifiedDateTime,folder,file,@microsoft.graph.downloadUrl";
+/// Microsoft Graph pre-authenticated `@microsoft.graph.downloadUrl` tokens typically live ~1 hour.
+const DOWNLOAD_URL_TTL: Duration = Duration::from_secs(45 * 60);
+const MAX_CACHED_DOWNLOAD_URLS: usize = 4096;
 
 /// Non-secret OneDrive configuration persisted in `SourceRecord.config_json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +37,7 @@ pub struct OneDriveSource {
     root_prefix: String,
     tokens: Arc<dyn TokenProvider>,
     client: Client,
+    download_urls: RwLock<HashMap<String, (String, Instant)>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +62,8 @@ struct GraphDriveItem {
     folder: Option<serde_json::Value>,
     #[serde(default)]
     file: Option<GraphFileFacet>,
+    #[serde(rename = "@microsoft.graph.downloadUrl", default)]
+    download_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,11 +109,48 @@ impl OneDriveSource {
             root_prefix,
             tokens,
             client,
+            download_urls: RwLock::new(HashMap::new()),
         })
     }
 
     pub fn config(&self) -> &OneDriveConfig {
         &self.config
+    }
+
+    fn cache_download_url(&self, logical_path: &str, url: Option<String>) {
+        let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
+            return;
+        };
+        let norm = normalize_logical_path(logical_path);
+        let now = Instant::now();
+        let expires_at = now + DOWNLOAD_URL_TTL;
+        let mut cache = self
+            .download_urls
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHED_DOWNLOAD_URLS {
+            cache.retain(|_, (_, exp)| *exp > now);
+            if cache.len() >= MAX_CACHED_DOWNLOAD_URLS {
+                cache.clear();
+            }
+        }
+        cache.insert(norm, (url, expires_at));
+    }
+
+    fn get_cached_download_url(&self, norm_path: &str) -> Option<String> {
+        let now = Instant::now();
+        let cache = self.download_urls.read().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(norm_path)
+            .filter(|(_, exp)| *exp > now)
+            .map(|(u, _)| u.clone())
+    }
+
+    fn invalidate_download_url(&self, norm_path: &str) {
+        self.download_urls
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(norm_path);
     }
 
     fn effective_path(&self, logical_path: &str) -> String {
@@ -144,12 +190,16 @@ impl OneDriveSource {
     fn children_url(&self, logical_path: &str) -> String {
         let eff = self.effective_path(logical_path);
         if eff == "/" {
-            format!("{}/me/drive/root/children", self.api_base)
+            format!(
+                "{}/me/drive/root/children?{}",
+                self.api_base, ONEDRIVE_LIST_QUERY
+            )
         } else {
             format!(
-                "{}/me/drive/root:/{}:/children",
+                "{}/me/drive/root:/{}:/children?{}",
                 self.api_base,
-                self.encoded_item_suffix(&eff)
+                self.encoded_item_suffix(&eff),
+                ONEDRIVE_LIST_QUERY
             )
         }
     }
@@ -235,6 +285,9 @@ impl FileSystemSource for OneDriveSource {
 
             for item in page.value {
                 let child_path = join_logical_path(&norm, &item.name);
+                if item.folder.is_none() {
+                    self.cache_download_url(&child_path, item.download_url.clone());
+                }
                 entries.push(Self::item_to_entry(child_path, item));
             }
             next_url = page.next_link.filter(|s| !s.is_empty());
@@ -269,6 +322,9 @@ impl FileSystemSource for OneDriveSource {
                     .json::<GraphDriveItem>()
                     .await
                     .map_err(|e| SourceError::Network(format!("invalid OneDrive JSON: {e}")))?;
+                if item.folder.is_none() {
+                    self.cache_download_url(&norm, item.download_url.clone());
+                }
                 Ok(Self::item_to_entry(norm, item))
             }
         }
@@ -279,10 +335,37 @@ impl FileSystemSource for OneDriveSource {
             return Ok(Bytes::new());
         }
         let norm = normalize_logical_path(path);
-        let url = self.content_url(&norm)?;
         let end = offset.saturating_add(len - 1);
         let range_header = format!("bytes={offset}-{end}");
 
+        // Fast path: hit cached pre-authenticated `@microsoft.graph.downloadUrl` directly,
+        // avoiding a Microsoft Graph 302 redirect RTT on every Range request.
+        if let Some(direct_url) = self.get_cached_download_url(&norm) {
+            match self
+                .client
+                .get(&direct_url)
+                .header(RANGE, &range_header)
+                .send()
+                .await
+            {
+                Ok(resp)
+                    if matches!(
+                        resp.status(),
+                        StatusCode::PARTIAL_CONTENT
+                            | StatusCode::OK
+                            | StatusCode::RANGE_NOT_SATISFIABLE
+                    ) =>
+                {
+                    return parse_range_response(resp, &norm, offset, len).await;
+                }
+                _ => {
+                    // Download URL may have expired or been invalidated; evict and fall back.
+                    self.invalidate_download_url(&norm);
+                }
+            }
+        }
+
+        let url = self.content_url(&norm)?;
         let resp = send_with_bearer_refresh(&self.tokens, &self.id, |token| {
             Ok(self
                 .client
